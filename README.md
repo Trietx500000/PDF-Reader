@@ -50,6 +50,16 @@ bun run tauri android dev
 bun run tauri android build -- --apk
 ```
 
+### Automated Cross-Platform Releases (GitHub Actions)
+- **CI (`.github/workflows/ci.yml`):** Automatically runs `audit:paths`, `typecheck`, `vite build`, and `cargo check` across Ubuntu, Windows, and macOS on every push and PR to `main`.
+- **Release Installers (`.github/workflows/release.yml`):** Automatically builds Windows (`.msi`, `-setup.exe`), macOS Apple Silicon & Intel (`.dmg`, `.app`), and Linux (`.deb`, `.rpm`, `.AppImage`) installers.
+  - Trigger a full GitHub Release with attached installers:
+    ```bash
+    git tag v1.0.0
+    git push origin v1.0.0
+    ```
+  - Or run **Release Desktop Installers → Run workflow** manually in the GitHub Actions tab to download installers as workflow artifacts.
+
 ### Portability Audit
 ```bash
 bun run audit:paths
