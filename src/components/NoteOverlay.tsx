@@ -1,0 +1,132 @@
+import React, { useMemo, useRef, useState } from 'react';
+import { GripVertical, Trash2 } from 'lucide-react';
+import type { NoteBoxItem } from '@/types/folio';
+import { renderMarkdownWithKatex } from '@/lib/mathRender';
+import { useFolioStore } from '@/store/useFolioStore';
+
+interface NoteOverlayProps {
+  docHash: string;
+  note: NoteBoxItem;
+  containerRef: React.RefObject<HTMLDivElement | null>;
+}
+
+export const NoteOverlay: React.FC<NoteOverlayProps> = ({
+  docHash,
+  note,
+  containerRef,
+}) => {
+  const updateNoteBox = useFolioStore((s) => s.updateNoteBox);
+  const removeNoteBox = useFolioStore((s) => s.removeNoteBox);
+
+  const [editing, setEditing] = useState(note.content.trim() === '');
+  const [draft, setDraft] = useState(note.content);
+  const dragOrigin = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(
+    null
+  );
+
+  const renderedHtml = useMemo(() => renderMarkdownWithKatex(note.content || '*Empty note*'), [
+    note.content,
+  ]);
+
+  const startDrag = (e: React.PointerEvent) => {
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragOrigin.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: note.x,
+      origY: note.y,
+    };
+  };
+
+  const onDrag = (e: React.PointerEvent) => {
+    if (!dragOrigin.current || !containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    const dx = (e.clientX - dragOrigin.current.startX) / Math.max(1, rect.width);
+    const dy = (e.clientY - dragOrigin.current.startY) / Math.max(1, rect.height);
+    updateNoteBox(docHash, note.id, {
+      x: Math.max(0.01, Math.min(0.85, dragOrigin.current.origX + dx)),
+      y: Math.max(0.01, Math.min(0.9, dragOrigin.current.origY + dy)),
+    });
+  };
+
+  const endDrag = () => {
+    dragOrigin.current = null;
+  };
+
+  return (
+    <div
+      className="absolute z-20 group border folio-radius-ui p-2 text-xs transition-shadow"
+      style={{
+        left: `${note.x * 100}%`,
+        top: `${note.y * 100}%`,
+        width: 'max-content',
+        minWidth: 190,
+        maxWidth: '86%',
+        backgroundColor: 'color-mix(in srgb, var(--bg-paper) 92%, transparent)',
+        borderColor: editing ? 'var(--accent)' : 'var(--border-subtle)',
+        color: 'var(--text-ink)',
+        boxShadow: '0 2px 10px rgba(30, 29, 26, 0.08)',
+      }}
+      onClick={(e) => e.stopPropagation()}
+    >
+      <div className="flex items-center justify-between gap-1 mb-1">
+        <button
+          type="button"
+          onPointerDown={startDrag}
+          onPointerMove={onDrag}
+          onPointerUp={endDrag}
+          className="cursor-grab active:cursor-grabbing opacity-45 group-hover:opacity-100"
+          style={{ color: 'var(--text-muted)' }}
+          title="Drag note"
+        >
+          <GripVertical size={12} />
+        </button>
+        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+          <button
+            type="button"
+            onClick={() => setEditing(!editing)}
+            className="text-[10px] px-1.5 py-0.5 folio-radius-ui cursor-pointer"
+            style={{ color: 'var(--accent)' }}
+          >
+            {editing ? 'Done' : 'Edit'}
+          </button>
+          <button
+            type="button"
+            onClick={() => removeNoteBox(docHash, note.id)}
+            className="p-0.5 folio-radius-ui cursor-pointer"
+            style={{ color: 'var(--ink-correct)' }}
+            title="Delete note"
+          >
+            <Trash2 size={11} />
+          </button>
+        </div>
+      </div>
+
+      {editing ? (
+        <textarea
+          autoFocus
+          rows={3}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={() => {
+            updateNoteBox(docHash, note.id, { content: draft });
+            setEditing(false);
+          }}
+          placeholder="Write Markdown or LaTeX ($...$ / $$...$$)"
+          className="w-full bg-transparent outline-none resize-y text-xs leading-relaxed"
+          style={{ fontFamily: 'var(--font-mono)' }}
+        />
+      ) : (
+        <div
+          onDoubleClick={() => {
+            setDraft(note.content);
+            setEditing(true);
+          }}
+          className="leading-relaxed cursor-text prose-sm overflow-x-auto"
+          dangerouslySetInnerHTML={{ __html: renderedHtml }}
+        />
+      )}
+    </div>
+  );
+};

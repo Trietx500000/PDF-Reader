@@ -1,0 +1,717 @@
+import React, { useMemo, useState } from 'react';
+import { ArrowLeft, RotateCcw, Search, ShieldCheck } from 'lucide-react';
+import type {
+  AppPreferences,
+  CornerGeometryId,
+  EraserMode,
+  OpticalFilterId,
+  PaperTemplateId,
+  PenSetId,
+  ReadViewLayout,
+  ThemeId,
+  TypographyPairingId,
+} from '@/types/folio';
+import {
+  CORNER_GEOMETRIES,
+  DEFAULT_PREFERENCES,
+  FOLIO_THEMES,
+  PAPER_TEMPLATES,
+  PEN_SETS,
+  TYPOGRAPHY_PAIRINGS,
+} from '@/lib/themes';
+import { clearSearchStorage } from '@/lib/storage';
+import { ensureSampleLibrary } from '@/lib/samplePdfs';
+import { usePlatform } from '@/lib/platform';
+import { useFolioStore } from '@/store/useFolioStore';
+import { WindowControls } from '@/components/WindowControls';
+
+const SHORTCUTS = [
+  { keys: 'j / k', desc: 'Next / previous page' },
+  { keys: 's', desc: 'Toggle pull-out scratchpad' },
+  { keys: 'i', desc: 'Insert grid solution page below' },
+  { keys: 'z', desc: 'Toggle Book Zen mode' },
+  { keys: '1 – 4', desc: 'Select pen / coral / highlighter / eraser' },
+  { keys: '/', desc: 'Search in document' },
+  { keys: 'Ctrl+Shift+F', desc: 'Cross-lecture search across all PDFs' },
+  { keys: 'Ctrl+K', desc: 'Open Command Palette' },
+  { keys: 'Ctrl+,', desc: 'Open Settings' },
+  { keys: 'Ctrl+Z / Ctrl+Shift+Z', desc: 'Undo / Redo (or two-finger tap on touch)' },
+];
+
+export const SettingsView: React.FC = () => {
+  const preferences = useFolioStore((s) => s.preferences);
+  const updatePreference = useFolioStore((s) => s.updatePreference);
+  const resetPreference = useFolioStore((s) => s.resetPreference);
+  const resetAllPreferences = useFolioStore((s) => s.resetAllPreferences);
+  const setScreen = useFolioStore((s) => s.setScreen);
+  const activeDocHash = useFolioStore((s) => s.activeDocHash);
+  const setLibrary = useFolioStore((s) => s.setLibrary);
+  const showToast = useFolioStore((s) => s.showToast);
+
+  const [filter, setFilter] = useState('');
+  const { isDesktopTauri } = usePlatform();
+  const dragProps = isDesktopTauri ? { 'data-tauri-drag-region': true } : {};
+  const q = filter.trim().toLowerCase();
+
+  const matches = (...keywords: string[]) => {
+    if (!q) return true;
+    return keywords.some((k) => k.toLowerCase().includes(q));
+  };
+
+  const isModified = <K extends keyof AppPreferences>(key: K) =>
+    preferences[key] !== DEFAULT_PREFERENCES[key];
+
+  const modifiedCount = useMemo(
+    () =>
+      (Object.keys(DEFAULT_PREFERENCES) as (keyof AppPreferences)[]).filter(
+        (k) => preferences[k] !== DEFAULT_PREFERENCES[k]
+      ).length,
+    [preferences]
+  );
+
+  return (
+    <div
+      className="h-full w-full flex flex-col overflow-hidden"
+      style={{ backgroundColor: 'var(--bg-desk)', color: 'var(--text-ink)' }}
+    >
+      {/* Top Bar */}
+      <header
+        {...dragProps}
+        className="min-h-11 px-4 sm:px-8 border-b flex items-center justify-between shrink-0"
+        style={{
+          backgroundColor: 'var(--bg-chrome)',
+          borderColor: 'var(--divider-hairline)',
+          paddingTop: 'var(--safe-top)',
+        }}
+      >
+        <div className="flex items-center gap-3" {...dragProps}>
+          <button
+            type="button"
+            onClick={() => setScreen(activeDocHash ? 'reader' : 'desk')}
+            className="h-8 px-2.5 flex items-center gap-1.5 text-xs font-medium folio-radius-ui hover:bg-black/5 cursor-pointer"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            <ArrowLeft size={14} />
+            <span>Back</span>
+          </button>
+          <h1 className="text-sm font-semibold" {...dragProps}>
+            Settings
+          </h1>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {modifiedCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                resetAllPreferences();
+                showToast('All settings restored to defaults');
+              }}
+              className="h-7 px-2.5 flex items-center gap-1 text-xs border folio-radius-ui cursor-pointer"
+              style={{
+                backgroundColor: 'var(--bg-paper)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-muted)',
+              }}
+            >
+              <RotateCcw size={12} />
+              <span>Reset All ({modifiedCount})</span>
+            </button>
+          )}
+          <WindowControls />
+        </div>
+      </header>
+
+      <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-6">
+        <div className="max-w-3xl mx-auto space-y-8 pb-16">
+          {/* Instant Filter Bar */}
+          <div
+            className="h-10 px-3 flex items-center gap-2 border folio-radius-ui"
+            style={{
+              backgroundColor: 'var(--bg-paper)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            <Search size={14} style={{ color: 'var(--text-muted)' }} />
+            <input
+              type="text"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder="Filter settings…"
+              className="flex-1 bg-transparent text-sm outline-none"
+            />
+          </div>
+
+          {/* 1. Appearance & Comfort */}
+          {matches(
+            'appearance',
+            'comfort',
+            'theme',
+            'paper',
+            'warmth',
+            'scan',
+            'night',
+            'typography',
+            'corner'
+          ) && (
+            <SettingsSection title="1. Appearance & Comfort">
+              <SettingRow
+                label="Color Palette"
+                description="Choose from 10 warm daylight, dark, or e-ink palettes."
+                modified={isModified('themeId')}
+                onReset={() => resetPreference('themeId')}
+              >
+                <select
+                  value={preferences.themeId}
+                  onChange={(e) => updatePreference('themeId', e.target.value as ThemeId)}
+                  className="h-8 px-2 text-xs border folio-radius-ui outline-none"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  {FOLIO_THEMES.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+              </SettingRow>
+
+              <SettingRow
+                label="Sync page to theme"
+                description="Automatically adapt page paper look to your chosen palette."
+                modified={isModified('syncPageToTheme')}
+                onReset={() => resetPreference('syncPageToTheme')}
+              >
+                <Switch
+                  checked={preferences.syncPageToTheme}
+                  onChange={(v) => updatePreference('syncPageToTheme', v)}
+                />
+              </SettingRow>
+
+              <SettingRow
+                label="Paper Look"
+                description="Mix any page look independently when Sync is turned off."
+                modified={isModified('opticalFilter')}
+                onReset={() => resetPreference('opticalFilter')}
+              >
+                <select
+                  value={preferences.opticalFilter}
+                  onChange={(e) => {
+                    updatePreference('syncPageToTheme', false);
+                    updatePreference('opticalFilter', e.target.value as OpticalFilterId);
+                  }}
+                  className="h-8 px-2 text-xs border folio-radius-ui outline-none"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  <option value="original">Original Print</option>
+                  <option value="warm">Warm Paper Tint</option>
+                  <option value="smartDark">Smart Dark Invert</option>
+                  <option value="cleanScans">Clean up messy scans</option>
+                  <option value="grayscale">True Grayscale</option>
+                </select>
+              </SettingRow>
+
+              <SettingRow
+                label="Warmth"
+                description="Continuous warm-paper tint strength."
+                modified={isModified('warmth')}
+                onReset={() => resetPreference('warmth')}
+              >
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={preferences.warmth}
+                  onChange={(e) => updatePreference('warmth', Number(e.target.value))}
+                  className="w-32 accent-[var(--accent)]"
+                />
+              </SettingRow>
+
+              <SettingRow
+                label="Clean up messy scans"
+                description="Whiten shadowed yellow/gray scan backgrounds and sharpen faint ink."
+                modified={isModified('cleanScans')}
+                onReset={() => resetPreference('cleanScans')}
+              >
+                <Switch
+                  checked={preferences.cleanScans}
+                  onChange={(v) => updatePreference('cleanScans', v)}
+                />
+              </SettingRow>
+
+              <SettingRow
+                label="Warm up at night"
+                description="Automatically add extra evening warmth after 9 PM."
+                modified={isModified('warmAtNight')}
+                onReset={() => resetPreference('warmAtNight')}
+              >
+                <Switch
+                  checked={preferences.warmAtNight}
+                  onChange={(v) => updatePreference('warmAtNight', v)}
+                />
+              </SettingRow>
+
+              <SettingRow
+                label="Typography Pairing"
+                description="Font pairing for interface, reading notes, and math."
+                modified={isModified('typography')}
+                onReset={() => resetPreference('typography')}
+              >
+                <select
+                  value={preferences.typography}
+                  onChange={(e) =>
+                    updatePreference('typography', e.target.value as TypographyPairingId)
+                  }
+                  className="h-8 px-2 text-xs border folio-radius-ui outline-none"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  {TYPOGRAPHY_PAIRINGS.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+              </SettingRow>
+
+              <SettingRow
+                label="Corner Geometry"
+                description="Tactile rounded corners, micro-chamfer, or strict 0px."
+                modified={isModified('cornerGeometry')}
+                onReset={() => resetPreference('cornerGeometry')}
+              >
+                <select
+                  value={preferences.cornerGeometry}
+                  onChange={(e) =>
+                    updatePreference('cornerGeometry', e.target.value as CornerGeometryId)
+                  }
+                  className="h-8 px-2 text-xs border folio-radius-ui outline-none"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  {CORNER_GEOMETRIES.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}
+                    </option>
+                  ))}
+                </select>
+              </SettingRow>
+            </SettingsSection>
+          )}
+
+          {/* 2. Study & Scratchpad */}
+          {matches('study', 'scratchpad', 'template', 'split', 'pen', 'slides') && (
+            <SettingsSection title="2. Study & Scratchpad">
+              <SettingRow
+                label="Default Paper Template"
+                description="Default stationery ruling for scratchpads and inserted sheets."
+                modified={isModified('paperTemplate')}
+                onReset={() => resetPreference('paperTemplate')}
+              >
+                <select
+                  value={preferences.paperTemplate}
+                  onChange={(e) =>
+                    updatePreference('paperTemplate', e.target.value as PaperTemplateId)
+                  }
+                  className="h-8 px-2 text-xs border folio-radius-ui outline-none"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  {PAPER_TEMPLATES.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </SettingRow>
+
+              <SettingRow
+                label="Split Ratio"
+                description="Default slide vs scratchpad width ratio on desktop."
+                modified={isModified('scratchpadSplitRatio')}
+                onReset={() => resetPreference('scratchpadSplitRatio')}
+              >
+                <select
+                  value={preferences.scratchpadSplitRatio}
+                  onChange={(e) =>
+                    updatePreference(
+                      'scratchpadSplitRatio',
+                      Number(e.target.value) as 50 | 60 | 70
+                    )
+                  }
+                  className="h-8 px-2 text-xs border folio-radius-ui outline-none"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  <option value={50}>50 / 50</option>
+                  <option value={60}>60 / 40</option>
+                  <option value={70}>70 / 30</option>
+                </select>
+              </SettingRow>
+
+              <SettingRow
+                label="4-Pen Ink Set"
+                description="Curated palette mapped to hotkeys 1–4."
+                modified={isModified('penSet')}
+                onReset={() => resetPreference('penSet')}
+              >
+                <select
+                  value={preferences.penSet}
+                  onChange={(e) => updatePreference('penSet', e.target.value as PenSetId)}
+                  className="h-8 px-2 text-xs border folio-radius-ui outline-none"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  {PEN_SETS.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              </SettingRow>
+
+              <SettingRow
+                label="Auto-open scratchpad for slide decks"
+                description="Slide out the notebook automatically when opening landscape slides."
+                modified={isModified('autoOpenScratchpadForSlides')}
+                onReset={() => resetPreference('autoOpenScratchpadForSlides')}
+              >
+                <Switch
+                  checked={preferences.autoOpenScratchpadForSlides}
+                  onChange={(v) => updatePreference('autoOpenScratchpadForSlides', v)}
+                />
+              </SettingRow>
+            </SettingsSection>
+          )}
+
+          {/* 3. Pen, Stylus & Touch */}
+          {matches('pen', 'stylus', 'touch', 'finger', 'eraser', 'undo', 'smooth') && (
+            <SettingsSection title="3. Pen, Stylus & Touch">
+              <SettingRow
+                label="Finger scrolls, pen writes"
+                description="Prevent accidental finger scribbles when using an active stylus."
+                modified={isModified('stylusOnly')}
+                onReset={() => resetPreference('stylusOnly')}
+              >
+                <Switch
+                  checked={preferences.stylusOnly}
+                  onChange={(v) => updatePreference('stylusOnly', v)}
+                />
+              </SettingRow>
+
+              <SettingRow
+                label="Eraser Mode"
+                description="Erase entire ink strokes at once or trim individual segments."
+                modified={isModified('eraserMode')}
+                onReset={() => resetPreference('eraserMode')}
+              >
+                <select
+                  value={preferences.eraserMode}
+                  onChange={(e) => updatePreference('eraserMode', e.target.value as EraserMode)}
+                  className="h-8 px-2 text-xs border folio-radius-ui outline-none"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  <option value="whole">Whole Stroke</option>
+                  <option value="precision">Precision</option>
+                </select>
+              </SettingRow>
+
+              <SettingRow
+                label="Two-finger tap to undo"
+                description="Tap anywhere on touchscreens with two fingers to undo."
+                modified={isModified('twoFingerTapUndo')}
+                onReset={() => resetPreference('twoFingerTapUndo')}
+              >
+                <Switch
+                  checked={preferences.twoFingerTapUndo}
+                  onChange={(v) => updatePreference('twoFingerTapUndo', v)}
+                />
+              </SettingRow>
+
+              <SettingRow
+                label="Ink Smoothing"
+                description="Smooth out hand jitter in freehand curves."
+                modified={isModified('penSmoothing')}
+                onReset={() => resetPreference('penSmoothing')}
+              >
+                <input
+                  type="range"
+                  min={10}
+                  max={100}
+                  value={preferences.penSmoothing}
+                  onChange={(e) => updatePreference('penSmoothing', Number(e.target.value))}
+                  className="w-32 accent-[var(--accent)]"
+                />
+              </SettingRow>
+            </SettingsSection>
+          )}
+
+          {/* 4. Book Reading */}
+          {matches('book', 'read', 'spread', 'margin', 'ruler', 'hud', 'auto-hide') && (
+            <SettingsSection title="4. Book Reading">
+              <SettingRow
+                label="Page Layout"
+                description="Choose Single Page, Continuous Scroll, or Double-Page Book Spread."
+                modified={isModified('readLayout')}
+                onReset={() => resetPreference('readLayout')}
+              >
+                <select
+                  value={preferences.readLayout}
+                  onChange={(e) =>
+                    updatePreference('readLayout', e.target.value as ReadViewLayout)
+                  }
+                  className="h-8 px-2 text-xs border folio-radius-ui outline-none"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  <option value="continuous">Continuous Scroll</option>
+                  <option value="single">Single Page</option>
+                  <option value="spread">Double-Page Spread</option>
+                </select>
+              </SettingRow>
+
+              <SettingRow
+                label="Generous Margins"
+                description="Horizontal breathing room around pages in Read mode."
+                modified={isModified('readMarginsPx')}
+                onReset={() => resetPreference('readMarginsPx')}
+              >
+                <input
+                  type="range"
+                  min={0}
+                  max={80}
+                  step={4}
+                  value={preferences.readMarginsPx}
+                  onChange={(e) => updatePreference('readMarginsPx', Number(e.target.value))}
+                  className="w-32 accent-[var(--accent)]"
+                />
+              </SettingRow>
+
+              <SettingRow
+                label="Reading Ruler"
+                description="Soft tinted horizontal band following your pointer while reading."
+                modified={isModified('readingRuler')}
+                onReset={() => resetPreference('readingRuler')}
+              >
+                <Switch
+                  checked={preferences.readingRuler}
+                  onChange={(v) => updatePreference('readingRuler', v)}
+                />
+              </SettingRow>
+
+              <SettingRow
+                label="Auto-hide top bar while reading"
+                description="Gently retract chrome on scroll so the page floats peacefully."
+                modified={isModified('autoHideTopBarInRead')}
+                onReset={() => resetPreference('autoHideTopBarInRead')}
+              >
+                <Switch
+                  checked={preferences.autoHideTopBarInRead}
+                  onChange={(v) => updatePreference('autoHideTopBarInRead', v)}
+                />
+              </SettingRow>
+            </SettingsSection>
+          )}
+
+          {/* 5. Library, Search & Sync */}
+          {matches('library', 'search', 'sync', 'original', 'sample', 'index') && (
+            <SettingsSection title="5. Library, Search & Sync">
+              <div
+                className="py-3.5 pl-3 flex items-center justify-between gap-3 border-b"
+                style={{ borderColor: 'var(--hairline-settings)' }}
+              >
+                <div className="flex items-center gap-2.5">
+                  <ShieldCheck size={16} style={{ color: 'var(--accent)' }} />
+                  <div>
+                    <p className="text-xs font-medium">Keep original PDF untouched</p>
+                    <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      Always enabled — annotations live in lightweight companion notes until
+                      Export PDF.
+                    </p>
+                  </div>
+                </div>
+                <span className="text-[11px] font-medium" style={{ color: 'var(--accent)' }}>
+                  Active
+                </span>
+              </div>
+
+              <div
+                className="py-3.5 pl-3 flex items-center justify-between gap-3 border-b"
+                style={{ borderColor: 'var(--hairline-settings)' }}
+              >
+                <div>
+                  <p className="text-xs font-medium">Clear Search Index</p>
+                  <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    Reset cached full-text search entries.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await clearSearchStorage();
+                    showToast('Search index cleared');
+                  }}
+                  className="h-8 px-3 text-xs border folio-radius-ui cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  Clear Index
+                </button>
+              </div>
+
+              <div className="py-3.5 pl-3 flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-xs font-medium">Restore Sample Folios</p>
+                  <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    Recreate the bundled CS204 lecture and typography book samples if removed.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const docs = await ensureSampleLibrary();
+                    setLibrary(docs);
+                    showToast('Sample library verified');
+                  }}
+                  className="h-8 px-3 text-xs border folio-radius-ui cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  Verify Samples
+                </button>
+              </div>
+            </SettingsSection>
+          )}
+
+          {/* 6. Keyboard Shortcuts */}
+          {matches('keyboard', 'shortcut', 'hotkey', 'command') && (
+            <SettingsSection title="6. Keyboard Shortcuts">
+              {SHORTCUTS.map((sc) => (
+                <div
+                  key={sc.keys}
+                  className="min-h-[48px] py-3.5 pl-3 flex items-center justify-between gap-4 border-b last:border-b-0"
+                  style={{ borderColor: 'var(--hairline-settings)' }}
+                >
+                  <span className="text-xs">{sc.desc}</span>
+                  <kbd
+                    className="px-2 py-0.5 text-[11px] border folio-radius-ui tabular-nums shrink-0"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border-subtle)',
+                      fontFamily: 'var(--font-mono)',
+                    }}
+                  >
+                    {sc.keys}
+                  </kbd>
+                </div>
+              ))}
+            </SettingsSection>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const SettingsSection: React.FC<{ title: string; children: React.ReactNode }> = ({
+  title,
+  children,
+}) => (
+  <section className="pt-2">
+    <h2
+      className="text-xs font-semibold tracking-tight pb-2 border-b"
+      style={{
+        color: 'var(--text-muted)',
+        borderColor: 'var(--hairline-settings)',
+      }}
+    >
+      {title}
+    </h2>
+    <div>{children}</div>
+  </section>
+);
+
+const SettingRow: React.FC<{
+  label: string;
+  description: string;
+  modified: boolean;
+  onReset: () => void;
+  children: React.ReactNode;
+}> = ({ label, description, modified, onReset, children }) => (
+  <div
+    className="relative min-h-[54px] py-3.5 pl-3 flex flex-wrap items-center justify-between gap-3 border-b last:border-b-0"
+    style={{ borderColor: 'var(--hairline-settings)' }}
+  >
+    {modified && (
+      <span
+        className="absolute left-0 top-3 bottom-3 w-[2px]"
+        style={{ backgroundColor: 'var(--accent)' }}
+      />
+    )}
+    <div className="min-w-0 flex-1">
+      <p className="text-xs font-medium">{label}</p>
+      <p className="text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+        {description}
+      </p>
+    </div>
+    <div className="flex items-center gap-2 shrink-0">
+      {modified && (
+        <button
+          type="button"
+          onClick={onReset}
+          className="text-[11px] px-1.5 py-0.5 folio-radius-ui hover:bg-black/5 cursor-pointer"
+          style={{ color: 'var(--accent)' }}
+        >
+          Reset
+        </button>
+      )}
+      {children}
+    </div>
+  </div>
+);
+
+const Switch: React.FC<{ checked: boolean; onChange: (v: boolean) => void }> = ({
+  checked,
+  onChange,
+}) => (
+  <button
+    type="button"
+    role="switch"
+    aria-checked={checked}
+    onClick={() => onChange(!checked)}
+    className="relative w-9 h-5 rounded-full transition-colors cursor-pointer"
+    style={{ backgroundColor: checked ? 'var(--accent)' : 'var(--border-subtle)' }}
+  >
+    <span
+      className="absolute top-0.5 left-0.5 w-4 h-4 rounded-full transition-transform"
+      style={{
+        backgroundColor: '#FCFBF8',
+        transform: checked ? 'translateX(16px)' : 'translateX(0)',
+      }}
+    />
+  </button>
+);

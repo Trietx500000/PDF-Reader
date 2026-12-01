@@ -1,0 +1,1103 @@
+import { create } from 'zustand';
+import type {
+  AppMode,
+  AppPreferences,
+  AppScreen,
+  DocumentSidecar,
+  EditToolId,
+  FolioDocumentMeta,
+  FormulaPeekItem,
+  HighlightItem,
+  InkStroke,
+  InsertedPageItem,
+  MathNodeItem,
+  NoteBoxItem,
+  PageEntry,
+  PaperTemplateId,
+  PastedImageItem,
+  SelectedElement,
+  StampItem,
+  StampKind,
+  StudyToolId,
+  TextBoxItem,
+  WhiteoutItem,
+} from '@/types/folio';
+import {
+  applyThemeToDocument,
+  DEFAULT_PREFERENCES,
+  getPenSet,
+  getThemeById,
+} from '@/lib/themes';
+import {
+  createEmptySidecar,
+  deleteDocumentCompletely,
+  loadAllDocumentMetas,
+  loadCollections,
+  loadPreferences,
+  loadSidecar,
+  saveCollections,
+  saveDocumentMeta,
+  savePreferences,
+  saveSidecar,
+} from '@/lib/storage';
+
+const MAX_HISTORY = 80;
+
+interface SidecarHistory {
+  past: DocumentSidecar[];
+  future: DocumentSidecar[];
+}
+
+interface ToastMessage {
+  id: number;
+  text: string;
+}
+
+interface FolioState {
+  initialized: boolean;
+  screen: AppScreen;
+  mode: AppMode;
+  library: FolioDocumentMeta[];
+  collections: string[];
+  activeCollection: string;
+  openTabs: string[]; // docHashes
+  activeDocHash: string | null;
+  sidecars: Record<string, DocumentSidecar>;
+  history: Record<string, SidecarHistory>;
+  preferences: AppPreferences;
+
+  // Tool & UI panel states
+  studyTool: StudyToolId;
+  editTool: EditToolId;
+  activeStamp: StampKind;
+  scratchpadOpen: boolean;
+  tocOpen: boolean;
+  comfortOpen: boolean;
+  appearanceStudioOpen: boolean;
+  searchOpen: boolean;
+  searchGlobalMode: boolean;
+  commandPaletteOpen: boolean;
+  pageOrganizerOpen: boolean;
+  bookZenMode: boolean;
+  hudVisible: boolean;
+  selectedTextBoxId: string | null;
+  selectedElement: SelectedElement | null;
+  draftTextSnapshots: Record<string, DocumentSidecar>;
+  pendingSearchJump: { docHash: string; pageNum: number; query: string } | null;
+  toast: ToastMessage | null;
+
+  // Actions
+  setInitialized: (val: boolean) => void;
+  setScreen: (screen: AppScreen) => void;
+  setMode: (mode: AppMode) => void;
+  setActiveCollection: (collection: string) => void;
+  setCollections: (collections: string[]) => void;
+  addCollection: (name: string) => void;
+  renameCollection: (oldName: string, newName: string) => void;
+  deleteCollection: (name: string) => void;
+  moveDocumentToCollection: (docHash: string, collection: string) => void;
+  setLibrary: (docs: FolioDocumentMeta[]) => void;
+  upsertLibraryDoc: (doc: FolioDocumentMeta) => void;
+  removeLibraryDoc: (docHash: string) => Promise<void>;
+
+  openDocument: (docHash: string, targetPage?: number) => Promise<void>;
+  closeTab: (docHash: string) => void;
+  goToDesk: () => void;
+
+  // Sidecar mutations (undoable)
+  getActiveSidecar: () => DocumentSidecar | null;
+  mutateSidecar: (
+    docHash: string,
+    updater: (prev: DocumentSidecar) => DocumentSidecar,
+    recordHistory?: boolean
+  ) => void;
+  undo: () => void;
+  redo: () => void;
+  canUndo: () => boolean;
+  canRedo: () => boolean;
+
+  setCurrentPage: (docHash: string, pageNum: number, totalPages?: number) => void;
+  setZoom: (docHash: string, zoom: number) => void;
+  adjustZoom: (docHash: string, delta: number) => void;
+  toggleBookmark: (docHash: string, pdfPageNum: number) => void;
+
+  addHighlight: (docHash: string, item: HighlightItem) => void;
+  removeHighlight: (docHash: string, id: string) => void;
+  addStroke: (docHash: string, stroke: InkStroke) => void;
+  removeStroke: (docHash: string, id: string) => void;
+  replacePageStrokes: (docHash: string, pageId: string, strokes: InkStroke[]) => void;
+
+  recordHistorySnapshot: (docHash: string) => void;
+  createDraftTextBox: (docHash: string, item: TextBoxItem) => void;
+  discardIfEmptyTextBox: (docHash: string, id: string) => void;
+  addTextBox: (docHash: string, item: TextBoxItem) => void;
+  updateTextBox: (docHash: string, id: string, patch: Partial<TextBoxItem>, record?: boolean) => void;
+  removeTextBox: (docHash: string, id: string) => void;
+
+  addMathNode: (docHash: string, item: MathNodeItem) => void;
+  updateMathNode: (docHash: string, id: string, patch: Partial<MathNodeItem>, record?: boolean) => void;
+  removeMathNode: (docHash: string, id: string) => void;
+
+  addNoteBox: (docHash: string, item: NoteBoxItem) => void;
+  updateNoteBox: (docHash: string, id: string, patch: Partial<NoteBoxItem>, record?: boolean) => void;
+  removeNoteBox: (docHash: string, id: string) => void;
+
+  addStamp: (docHash: string, item: StampItem) => void;
+  updateStamp: (docHash: string, id: string, patch: Partial<StampItem>, record?: boolean) => void;
+  removeStamp: (docHash: string, id: string) => void;
+
+  addWhiteout: (docHash: string, item: WhiteoutItem) => void;
+  updateWhiteout: (docHash: string, id: string, patch: Partial<WhiteoutItem>, record?: boolean) => void;
+  removeWhiteout: (docHash: string, id: string) => void;
+
+  addPastedImage: (docHash: string, item: PastedImageItem) => void;
+  updatePastedImage: (docHash: string, id: string, patch: Partial<PastedImageItem>, record?: boolean) => void;
+  removePastedImage: (docHash: string, id: string) => void;
+
+  translateStroke: (docHash: string, id: string, dx: number, dy: number, record?: boolean) => void;
+  deleteElement: (docHash: string, el: SelectedElement) => void;
+  duplicateElement: (docHash: string, el: SelectedElement) => void;
+  reorderElement: (docHash: string, el: SelectedElement, dir: 'front' | 'back') => void;
+  nudgeSelectedElement: (dxNorm: number, dyNorm: number) => void;
+
+  insertScratchPage: (docHash: string, afterPdfPageIndex: number, template?: PaperTemplateId) => void;
+  setPageOrder: (docHash: string, order: PageEntry[]) => void;
+  addFormulaPeek: (docHash: string, peek: FormulaPeekItem) => void;
+  updateFormulaPeek: (docHash: string, id: string, patch: Partial<FormulaPeekItem>) => void;
+  removeFormulaPeek: (docHash: string, id: string) => void;
+  setScratchpadTemplate: (docHash: string, template: PaperTemplateId) => void;
+
+  // Preferences
+  loadInitialPreferences: () => Promise<void>;
+  updatePreference: <K extends keyof AppPreferences>(key: K, value: AppPreferences[K]) => void;
+  resetPreference: <K extends keyof AppPreferences>(key: K) => void;
+  resetAllPreferences: () => void;
+
+  // UI toggles
+  setStudyTool: (tool: StudyToolId) => void;
+  setEditTool: (tool: EditToolId) => void;
+  setActiveStamp: (stamp: StampKind) => void;
+  setScratchpadOpen: (open: boolean) => void;
+  setTocOpen: (open: boolean) => void;
+  setComfortOpen: (open: boolean) => void;
+  setAppearanceStudioOpen: (open: boolean) => void;
+  openSearch: (globalMode: boolean) => void;
+  setSearchOpen: (open: boolean) => void;
+  setCommandPaletteOpen: (open: boolean) => void;
+  setPageOrganizerOpen: (open: boolean) => void;
+  setBookZenMode: (zen: boolean) => void;
+  setHudVisible: (visible: boolean) => void;
+  setSelectedTextBoxId: (id: string | null) => void;
+  setSelectedElement: (el: SelectedElement | null) => void;
+  setPendingSearchJump: (jump: { docHash: string; pageNum: number; query: string } | null) => void;
+  showToast: (text: string) => void;
+  getActiveInkColor: (tool?: 'fine' | 'coral' | 'highlighter' | 'pen') => string;
+}
+
+let sidecarSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let toastCounter = 1;
+
+function scheduleSaveSidecar(sidecar: DocumentSidecar) {
+  if (sidecarSaveTimer) clearTimeout(sidecarSaveTimer);
+  sidecarSaveTimer = setTimeout(() => {
+    void saveSidecar(sidecar);
+  }, 180);
+}
+
+export const useFolioStore = create<FolioState>((set, get) => ({
+  initialized: false,
+  screen: 'desk',
+  mode: 'read',
+  library: [],
+  collections: [],
+  activeCollection: 'All',
+  openTabs: [],
+  activeDocHash: null,
+  sidecars: {},
+  history: {},
+  preferences: DEFAULT_PREFERENCES,
+
+  studyTool: 'fine',
+  editTool: 'select',
+  activeStamp: 'check',
+  scratchpadOpen: false,
+  tocOpen: false,
+  comfortOpen: false,
+  appearanceStudioOpen: false,
+  searchOpen: false,
+  searchGlobalMode: true,
+  commandPaletteOpen: false,
+  pageOrganizerOpen: false,
+  bookZenMode: false,
+  hudVisible: true,
+  selectedTextBoxId: null,
+  selectedElement: null,
+  draftTextSnapshots: {},
+  pendingSearchJump: null,
+  toast: null,
+
+  setInitialized: (initialized) => set({ initialized }),
+  setScreen: (screen) => set({ screen }),
+  setMode: (mode) =>
+    set((s) => ({
+      mode,
+      selectedTextBoxId: null,
+      selectedElement: null,
+      hudVisible: true,
+      bookZenMode: mode === 'read' ? s.bookZenMode : false,
+    })),
+  setActiveCollection: (activeCollection) => set({ activeCollection }),
+  setCollections: (collections) => {
+    void saveCollections(collections);
+    set({ collections });
+  },
+  addCollection: (name) => {
+    const trimmed = name.trim();
+    if (!trimmed || trimmed.toLowerCase() === 'all') return;
+    set((s) => {
+      if (s.collections.some((c) => c.toLowerCase() === trimmed.toLowerCase())) {
+        return { activeCollection: trimmed };
+      }
+      const next = [...s.collections, trimmed];
+      void saveCollections(next);
+      return { collections: next, activeCollection: trimmed };
+    });
+  },
+  renameCollection: (oldName, newName) => {
+    const trimmed = newName.trim();
+    if (!trimmed || trimmed.toLowerCase() === 'all' || trimmed === oldName) return;
+    set((s) => {
+      const nextCollections = s.collections.map((c) => (c === oldName ? trimmed : c));
+      const unique = Array.from(new Set(nextCollections));
+      void saveCollections(unique);
+      const nextLib = s.library.map((d) => {
+        if (d.collection !== oldName) return d;
+        const updated = { ...d, collection: trimmed };
+        void saveDocumentMeta(updated);
+        return updated;
+      });
+      return {
+        collections: unique,
+        library: nextLib,
+        activeCollection: s.activeCollection === oldName ? trimmed : s.activeCollection,
+      };
+    });
+  },
+  deleteCollection: (name) => {
+    set((s) => {
+      const nextCollections = s.collections.filter((c) => c !== name);
+      void saveCollections(nextCollections);
+      // Never delete PDFs inside the collection — simply unassign them so they remain under "All"
+      const nextLib = s.library.map((d) => {
+        if (d.collection !== name) return d;
+        const updated = { ...d, collection: '' };
+        void saveDocumentMeta(updated);
+        return updated;
+      });
+      return {
+        collections: nextCollections,
+        library: nextLib,
+        activeCollection: s.activeCollection === name ? 'All' : s.activeCollection,
+      };
+    });
+  },
+  moveDocumentToCollection: (docHash, collection) => {
+    set((s) => {
+      const target = collection.trim();
+      const nextCollections =
+        target && !s.collections.includes(target)
+          ? [...s.collections, target]
+          : s.collections;
+      if (nextCollections !== s.collections) void saveCollections(nextCollections);
+      const nextLib = s.library.map((d) => {
+        if (d.docHash !== docHash) return d;
+        const updated = { ...d, collection: target };
+        void saveDocumentMeta(updated);
+        return updated;
+      });
+      return { collections: nextCollections, library: nextLib };
+    });
+  },
+  setLibrary: (library) => set({ library }),
+  upsertLibraryDoc: (doc) => {
+    void saveDocumentMeta(doc);
+    set((s) => {
+      const exists = s.library.some((d) => d.docHash === doc.docHash);
+      const next = exists
+        ? s.library.map((d) => (d.docHash === doc.docHash ? doc : d))
+        : [doc, ...s.library];
+      return { library: next.sort((a, b) => b.lastOpenedAt - a.lastOpenedAt) };
+    });
+  },
+  removeLibraryDoc: async (docHash) => {
+    await deleteDocumentCompletely(docHash);
+    set((s) => {
+      const openTabs = s.openTabs.filter((h) => h !== docHash);
+      const activeDocHash =
+        s.activeDocHash === docHash ? (openTabs[0] ?? null) : s.activeDocHash;
+      return {
+        library: s.library.filter((d) => d.docHash !== docHash),
+        openTabs,
+        activeDocHash,
+        screen: activeDocHash ? s.screen : 'desk',
+      };
+    });
+  },
+
+  openDocument: async (docHash, targetPage) => {
+    const state = get();
+    const meta = state.library.find((d) => d.docHash === docHash);
+    let sidecar = state.sidecars[docHash];
+    if (!sidecar) {
+      sidecar = await loadSidecar(docHash);
+    }
+    if (targetPage && targetPage >= 1) {
+      sidecar = { ...sidecar, currentPage: targetPage };
+    }
+
+    // Smart Auto-Mode Detection: landscape slide decks open in Study mode; portrait books in Read mode
+    const isSlideDeck = meta ? meta.aspectRatio > 1.15 : false;
+    const autoMode: AppMode = isSlideDeck ? 'study' : 'read';
+
+    const updatedMeta: FolioDocumentMeta | undefined = meta
+      ? { ...meta, lastOpenedAt: Date.now() }
+      : undefined;
+    if (updatedMeta) void saveDocumentMeta(updatedMeta);
+
+    set((s) => ({
+      screen: 'reader',
+      mode: autoMode,
+      activeDocHash: docHash,
+      openTabs: s.openTabs.includes(docHash) ? s.openTabs : [...s.openTabs, docHash],
+      sidecars: { ...s.sidecars, [docHash]: sidecar },
+      library: updatedMeta
+        ? s.library.map((d) => (d.docHash === docHash ? updatedMeta : d))
+        : s.library,
+      scratchpadOpen: isSlideDeck && s.preferences.autoOpenScratchpadForSlides,
+      hudVisible: true,
+      bookZenMode: false,
+      selectedTextBoxId: null,
+    }));
+  },
+
+  closeTab: (docHash) =>
+    set((s) => {
+      const nextTabs = s.openTabs.filter((t) => t !== docHash);
+      if (nextTabs.length === 0) {
+        return { openTabs: [], activeDocHash: null, screen: 'desk' };
+      }
+      const nextActive =
+        s.activeDocHash === docHash ? nextTabs[nextTabs.length - 1] : s.activeDocHash;
+      return { openTabs: nextTabs, activeDocHash: nextActive };
+    }),
+
+  goToDesk: () => set({ screen: 'desk', comfortOpen: false, selectedTextBoxId: null }),
+
+  getActiveSidecar: () => {
+    const s = get();
+    if (!s.activeDocHash) return null;
+    return s.sidecars[s.activeDocHash] ?? createEmptySidecar(s.activeDocHash);
+  },
+
+  mutateSidecar: (docHash, updater, recordHistory = true) => {
+    const s = get();
+    const prev = s.sidecars[docHash] ?? createEmptySidecar(docHash);
+    const next = updater(prev);
+    if (next === prev) return;
+
+    const docHistory = s.history[docHash] ?? { past: [], future: [] };
+    const nextHistory = recordHistory
+      ? {
+          past: [...docHistory.past.slice(-(MAX_HISTORY - 1)), prev],
+          future: [],
+        }
+      : docHistory;
+
+    scheduleSaveSidecar(next);
+    set({
+      sidecars: { ...s.sidecars, [docHash]: next },
+      history: { ...s.history, [docHash]: nextHistory },
+    });
+  },
+
+  undo: () => {
+    const s = get();
+    const docHash = s.activeDocHash;
+    if (!docHash) return;
+    const hist = s.history[docHash];
+    if (!hist || hist.past.length === 0) return;
+
+    const previous = hist.past[hist.past.length - 1];
+    const current = s.sidecars[docHash];
+    const nextPast = hist.past.slice(0, -1);
+    const nextFuture = current ? [current, ...hist.future.slice(0, MAX_HISTORY - 1)] : hist.future;
+
+    scheduleSaveSidecar(previous);
+    set({
+      sidecars: { ...s.sidecars, [docHash]: previous },
+      history: { ...s.history, [docHash]: { past: nextPast, future: nextFuture } },
+    });
+    get().showToast('Undid last action');
+  },
+
+  redo: () => {
+    const s = get();
+    const docHash = s.activeDocHash;
+    if (!docHash) return;
+    const hist = s.history[docHash];
+    if (!hist || hist.future.length === 0) return;
+
+    const next = hist.future[0];
+    const current = s.sidecars[docHash];
+    const nextPast = current ? [...hist.past.slice(-(MAX_HISTORY - 1)), current] : hist.past;
+    const nextFuture = hist.future.slice(1);
+
+    scheduleSaveSidecar(next);
+    set({
+      sidecars: { ...s.sidecars, [docHash]: next },
+      history: { ...s.history, [docHash]: { past: nextPast, future: nextFuture } },
+    });
+    get().showToast('Redid action');
+  },
+
+  canUndo: () => {
+    const s = get();
+    if (!s.activeDocHash) return false;
+    return (s.history[s.activeDocHash]?.past.length ?? 0) > 0;
+  },
+
+  canRedo: () => {
+    const s = get();
+    if (!s.activeDocHash) return false;
+    return (s.history[s.activeDocHash]?.future.length ?? 0) > 0;
+  },
+
+  setCurrentPage: (docHash, pageNum, totalPages) => {
+    const s = get();
+    const meta = s.library.find((d) => d.docHash === docHash);
+    const total = totalPages ?? meta?.pageCount ?? 1;
+    const clamped = Math.max(1, Math.min(pageNum, total));
+    const progress = total <= 1 ? 1 : Number((clamped / total).toFixed(2));
+
+    s.mutateSidecar(docHash, (prev) => ({ ...prev, currentPage: clamped }), false);
+    if (meta && (meta.currentPage !== clamped || meta.progress !== progress)) {
+      const updated = { ...meta, currentPage: clamped, progress };
+      void saveDocumentMeta(updated);
+      set((st) => ({
+        library: st.library.map((d) => (d.docHash === docHash ? updated : d)),
+      }));
+    }
+  },
+
+  setZoom: (docHash, zoom) => {
+    const clamped = Math.max(0.5, Math.min(4, Number(zoom.toFixed(2))));
+    get().mutateSidecar(docHash, (prev) => ({ ...prev, zoom: clamped }), false);
+  },
+
+  adjustZoom: (docHash, delta) => {
+    get().mutateSidecar(
+      docHash,
+      (prev) => {
+        const clamped = Math.max(
+          0.5,
+          Math.min(4, Number(((prev.zoom ?? 1) + delta).toFixed(2)))
+        );
+        return { ...prev, zoom: clamped };
+      },
+      false
+    );
+  },
+
+  toggleBookmark: (docHash, pdfPageNum) => {
+    get().mutateSidecar(docHash, (prev) => {
+      const exists = prev.bookmarks.includes(pdfPageNum);
+      return {
+        ...prev,
+        bookmarks: exists
+          ? prev.bookmarks.filter((b) => b !== pdfPageNum)
+          : [...prev.bookmarks, pdfPageNum].sort((a, b) => a - b),
+      };
+    });
+  },
+
+  addHighlight: (docHash, item) =>
+    get().mutateSidecar(docHash, (p) => ({ ...p, highlights: [...p.highlights, item] })),
+  removeHighlight: (docHash, id) =>
+    get().mutateSidecar(docHash, (p) => ({
+      ...p,
+      highlights: p.highlights.filter((h) => h.id !== id),
+    })),
+
+  addStroke: (docHash, stroke) =>
+    get().mutateSidecar(docHash, (p) => ({ ...p, strokes: [...p.strokes, stroke] })),
+  removeStroke: (docHash, id) =>
+    get().mutateSidecar(docHash, (p) => ({
+      ...p,
+      strokes: p.strokes.filter((st) => st.id !== id),
+    })),
+  replacePageStrokes: (docHash, pageId, strokes) =>
+    get().mutateSidecar(docHash, (p) => ({
+      ...p,
+      strokes: [...p.strokes.filter((st) => st.pageId !== pageId), ...strokes],
+    })),
+
+  recordHistorySnapshot: (docHash) => {
+    const s = get();
+    const prev = s.sidecars[docHash] ?? createEmptySidecar(docHash);
+    const docHistory = s.history[docHash] ?? { past: [], future: [] };
+    set({
+      history: {
+        ...s.history,
+        [docHash]: {
+          past: [...docHistory.past.slice(-(MAX_HISTORY - 1)), prev],
+          future: [],
+        },
+      },
+    });
+  },
+
+  createDraftTextBox: (docHash, item) => {
+    const s = get();
+    const prev = s.sidecars[docHash] ?? createEmptySidecar(docHash);
+    const next: DocumentSidecar = { ...prev, textBoxes: [...prev.textBoxes, item] };
+    set({
+      sidecars: { ...s.sidecars, [docHash]: next },
+      draftTextSnapshots: { ...s.draftTextSnapshots, [item.id]: prev },
+      selectedTextBoxId: item.id,
+      selectedElement: { kind: 'text', id: item.id, pageId: item.pageId },
+    });
+  },
+
+  discardIfEmptyTextBox: (docHash, id) => {
+    const s = get();
+    const sidecar = s.sidecars[docHash];
+    if (!sidecar) return;
+    const tb = sidecar.textBoxes.find((t) => t.id === id);
+    if (!tb) return;
+
+    const restDrafts = { ...s.draftTextSnapshots };
+    delete restDrafts[id];
+
+    if (tb.text.trim() === '') {
+      const next: DocumentSidecar = {
+        ...sidecar,
+        textBoxes: sidecar.textBoxes.filter((t) => t.id !== id),
+      };
+      scheduleSaveSidecar(next);
+      set({
+        sidecars: { ...s.sidecars, [docHash]: next },
+        draftTextSnapshots: restDrafts,
+        selectedTextBoxId: s.selectedTextBoxId === id ? null : s.selectedTextBoxId,
+        selectedElement:
+          s.selectedElement?.kind === 'text' && s.selectedElement.id === id
+            ? null
+            : s.selectedElement,
+      });
+    } else {
+      set({ draftTextSnapshots: restDrafts });
+    }
+  },
+
+  addTextBox: (docHash, item) =>
+    get().mutateSidecar(docHash, (p) => ({ ...p, textBoxes: [...p.textBoxes, item] })),
+  updateTextBox: (docHash, id, patch, record = false) => {
+    const s = get();
+    const preSnap = s.draftTextSnapshots[id];
+    if (preSnap && typeof patch.text === 'string' && patch.text.trim() !== '') {
+      // First real typing in a newly created draft box -> commit single pre-creation snapshot onto Undo stack
+      const docHistory = s.history[docHash] ?? { past: [], future: [] };
+      const restDrafts = { ...s.draftTextSnapshots };
+      delete restDrafts[id];
+      set({
+        draftTextSnapshots: restDrafts,
+        history: {
+          ...s.history,
+          [docHash]: {
+            past: [...docHistory.past.slice(-(MAX_HISTORY - 1)), preSnap],
+            future: [],
+          },
+        },
+      });
+    }
+    get().mutateSidecar(
+      docHash,
+      (p) => ({
+        ...p,
+        textBoxes: p.textBoxes.map((tb) => (tb.id === id ? { ...tb, ...patch } : tb)),
+      }),
+      record
+    );
+  },
+  removeTextBox: (docHash, id) =>
+    get().mutateSidecar(docHash, (p) => ({
+      ...p,
+      textBoxes: p.textBoxes.filter((tb) => tb.id !== id),
+    })),
+
+  addMathNode: (docHash, item) =>
+    get().mutateSidecar(docHash, (p) => ({ ...p, mathNodes: [...p.mathNodes, item] })),
+  updateMathNode: (docHash, id, patch, record = true) =>
+    get().mutateSidecar(
+      docHash,
+      (p) => ({
+        ...p,
+        mathNodes: p.mathNodes.map((m) => (m.id === id ? { ...m, ...patch } : m)),
+      }),
+      record
+    ),
+  removeMathNode: (docHash, id) =>
+    get().mutateSidecar(docHash, (p) => ({
+      ...p,
+      mathNodes: p.mathNodes.filter((m) => m.id !== id),
+    })),
+
+  addNoteBox: (docHash, item) =>
+    get().mutateSidecar(docHash, (p) => ({ ...p, noteBoxes: [...p.noteBoxes, item] })),
+  updateNoteBox: (docHash, id, patch, record = true) =>
+    get().mutateSidecar(
+      docHash,
+      (p) => ({
+        ...p,
+        noteBoxes: p.noteBoxes.map((n) => (n.id === id ? { ...n, ...patch } : n)),
+      }),
+      record
+    ),
+  removeNoteBox: (docHash, id) =>
+    get().mutateSidecar(docHash, (p) => ({
+      ...p,
+      noteBoxes: p.noteBoxes.filter((n) => n.id !== id),
+    })),
+
+  addStamp: (docHash, item) =>
+    get().mutateSidecar(docHash, (p) => ({ ...p, stamps: [...p.stamps, item] })),
+  updateStamp: (docHash, id, patch, record = false) =>
+    get().mutateSidecar(
+      docHash,
+      (p) => ({
+        ...p,
+        stamps: p.stamps.map((st) => (st.id === id ? { ...st, ...patch } : st)),
+      }),
+      record
+    ),
+  removeStamp: (docHash, id) =>
+    get().mutateSidecar(docHash, (p) => ({
+      ...p,
+      stamps: p.stamps.filter((st) => st.id !== id),
+    })),
+
+  addWhiteout: (docHash, item) =>
+    get().mutateSidecar(docHash, (p) => ({ ...p, whiteouts: [...p.whiteouts, item] })),
+  updateWhiteout: (docHash, id, patch, record = false) =>
+    get().mutateSidecar(
+      docHash,
+      (p) => ({
+        ...p,
+        whiteouts: p.whiteouts.map((w) => (w.id === id ? { ...w, ...patch } : w)),
+      }),
+      record
+    ),
+  removeWhiteout: (docHash, id) =>
+    get().mutateSidecar(docHash, (p) => ({
+      ...p,
+      whiteouts: p.whiteouts.filter((w) => w.id !== id),
+    })),
+
+  addPastedImage: (docHash, item) =>
+    get().mutateSidecar(docHash, (p) => ({ ...p, images: [...p.images, item] })),
+  updatePastedImage: (docHash, id, patch, record = false) =>
+    get().mutateSidecar(
+      docHash,
+      (p) => ({
+        ...p,
+        images: p.images.map((im) => (im.id === id ? { ...im, ...patch } : im)),
+      }),
+      record
+    ),
+  removePastedImage: (docHash, id) =>
+    get().mutateSidecar(docHash, (p) => ({
+      ...p,
+      images: p.images.filter((im) => im.id !== id),
+    })),
+
+  translateStroke: (docHash, id, dx, dy, record = false) =>
+    get().mutateSidecar(
+      docHash,
+      (p) => ({
+        ...p,
+        strokes: p.strokes.map((st) =>
+          st.id === id
+            ? {
+                ...st,
+                points: st.points.map(([px, py, pr]) => [
+                  Math.max(0, Math.min(1, px + dx)),
+                  Math.max(0, Math.min(1, py + dy)),
+                  pr,
+                ]),
+              }
+            : st
+        ),
+      }),
+      record
+    ),
+
+  deleteElement: (docHash, el) => {
+    const s = get();
+    s.mutateSidecar(docHash, (p) => {
+      switch (el.kind) {
+        case 'text':
+          return { ...p, textBoxes: p.textBoxes.filter((x) => x.id !== el.id) };
+        case 'math':
+          return { ...p, mathNodes: p.mathNodes.filter((x) => x.id !== el.id) };
+        case 'stamp':
+          return { ...p, stamps: p.stamps.filter((x) => x.id !== el.id) };
+        case 'whiteout':
+          return { ...p, whiteouts: p.whiteouts.filter((x) => x.id !== el.id) };
+        case 'image':
+          return { ...p, images: p.images.filter((x) => x.id !== el.id) };
+        case 'stroke':
+          return { ...p, strokes: p.strokes.filter((x) => x.id !== el.id) };
+        case 'highlight':
+          return { ...p, highlights: p.highlights.filter((x) => x.id !== el.id) };
+      }
+    });
+    set({
+      selectedElement: null,
+      selectedTextBoxId: null,
+    });
+  },
+
+  duplicateElement: (docHash, el) => {
+    const s = get();
+    const newId = `${el.kind}-dup-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+    const off = 0.025;
+    s.mutateSidecar(docHash, (p) => {
+      switch (el.kind) {
+        case 'text': {
+          const src = p.textBoxes.find((x) => x.id === el.id);
+          if (!src) return p;
+          return {
+            ...p,
+            textBoxes: [
+              ...p.textBoxes,
+              { ...src, id: newId, x: Math.min(0.9, src.x + off), y: Math.min(0.92, src.y + off), createdAt: Date.now() },
+            ],
+          };
+        }
+        case 'math': {
+          const src = p.mathNodes.find((x) => x.id === el.id);
+          if (!src) return p;
+          return {
+            ...p,
+            mathNodes: [
+              ...p.mathNodes,
+              { ...src, id: newId, x: Math.min(0.9, src.x + off), y: Math.min(0.92, src.y + off), createdAt: Date.now() },
+            ],
+          };
+        }
+        case 'stamp': {
+          const src = p.stamps.find((x) => x.id === el.id);
+          if (!src) return p;
+          return {
+            ...p,
+            stamps: [
+              ...p.stamps,
+              { ...src, id: newId, x: Math.min(0.94, src.x + off), y: Math.min(0.94, src.y + off), createdAt: Date.now() },
+            ],
+          };
+        }
+        case 'whiteout': {
+          const src = p.whiteouts.find((x) => x.id === el.id);
+          if (!src) return p;
+          return {
+            ...p,
+            whiteouts: [
+              ...p.whiteouts,
+              { ...src, id: newId, x: Math.min(0.9, src.x + off), y: Math.min(0.9, src.y + off), createdAt: Date.now() },
+            ],
+          };
+        }
+        case 'image': {
+          const src = p.images.find((x) => x.id === el.id);
+          if (!src) return p;
+          return {
+            ...p,
+            images: [
+              ...p.images,
+              { ...src, id: newId, x: Math.min(0.88, src.x + off), y: Math.min(0.88, src.y + off), createdAt: Date.now() },
+            ],
+          };
+        }
+        case 'stroke': {
+          const src = p.strokes.find((x) => x.id === el.id);
+          if (!src) return p;
+          return {
+            ...p,
+            strokes: [
+              ...p.strokes,
+              {
+                ...src,
+                id: newId,
+                points: src.points.map(([px, py, pr]) => [
+                  Math.min(1, px + off),
+                  Math.min(1, py + off),
+                  pr,
+                ]),
+                createdAt: Date.now(),
+              },
+            ],
+          };
+        }
+        case 'highlight': {
+          const src = p.highlights.find((x) => x.id === el.id);
+          if (!src) return p;
+          return {
+            ...p,
+            highlights: [
+              ...p.highlights,
+              {
+                ...src,
+                id: newId,
+                rects: src.rects.map((r) => ({ ...r, y: Math.min(0.95, r.y + off) })),
+                createdAt: Date.now(),
+              },
+            ],
+          };
+        }
+      }
+    });
+    set({
+      selectedElement: { kind: el.kind, id: newId, pageId: el.pageId },
+      selectedTextBoxId: el.kind === 'text' ? newId : null,
+    });
+  },
+
+  reorderElement: (docHash, el, dir) => {
+    const moveItem = <T extends { id: string }>(arr: T[]): T[] => {
+      const idx = arr.findIndex((x) => x.id === el.id);
+      if (idx < 0) return arr;
+      const item = arr[idx];
+      const rest = arr.filter((_, i) => i !== idx);
+      return dir === 'front' ? [...rest, item] : [item, ...rest];
+    };
+    get().mutateSidecar(docHash, (p) => {
+      switch (el.kind) {
+        case 'text':
+          return { ...p, textBoxes: moveItem(p.textBoxes) };
+        case 'math':
+          return { ...p, mathNodes: moveItem(p.mathNodes) };
+        case 'stamp':
+          return { ...p, stamps: moveItem(p.stamps) };
+        case 'whiteout':
+          return { ...p, whiteouts: moveItem(p.whiteouts) };
+        case 'image':
+          return { ...p, images: moveItem(p.images) };
+        case 'stroke':
+          return { ...p, strokes: moveItem(p.strokes) };
+        case 'highlight':
+          return { ...p, highlights: moveItem(p.highlights) };
+      }
+    });
+  },
+
+  nudgeSelectedElement: (dxNorm, dyNorm) => {
+    const s = get();
+    const docHash = s.activeDocHash;
+    const el = s.selectedElement;
+    if (!docHash || !el) return;
+    s.mutateSidecar(docHash, (p) => {
+      const clamp01 = (v: number) => Math.max(0, Math.min(0.96, v));
+      switch (el.kind) {
+        case 'text':
+          return {
+            ...p,
+            textBoxes: p.textBoxes.map((x) =>
+              x.id === el.id ? { ...x, x: clamp01(x.x + dxNorm), y: clamp01(x.y + dyNorm) } : x
+            ),
+          };
+        case 'math':
+          return {
+            ...p,
+            mathNodes: p.mathNodes.map((x) =>
+              x.id === el.id ? { ...x, x: clamp01(x.x + dxNorm), y: clamp01(x.y + dyNorm) } : x
+            ),
+          };
+        case 'stamp':
+          return {
+            ...p,
+            stamps: p.stamps.map((x) =>
+              x.id === el.id ? { ...x, x: clamp01(x.x + dxNorm), y: clamp01(x.y + dyNorm) } : x
+            ),
+          };
+        case 'whiteout':
+          return {
+            ...p,
+            whiteouts: p.whiteouts.map((x) =>
+              x.id === el.id ? { ...x, x: clamp01(x.x + dxNorm), y: clamp01(x.y + dyNorm) } : x
+            ),
+          };
+        case 'image':
+          return {
+            ...p,
+            images: p.images.map((x) =>
+              x.id === el.id ? { ...x, x: clamp01(x.x + dxNorm), y: clamp01(x.y + dyNorm) } : x
+            ),
+          };
+        case 'stroke':
+          return {
+            ...p,
+            strokes: p.strokes.map((st) =>
+              st.id === el.id
+                ? {
+                    ...st,
+                    points: st.points.map(([px, py, pr]) => [
+                      Math.max(0, Math.min(1, px + dxNorm)),
+                      Math.max(0, Math.min(1, py + dyNorm)),
+                      pr,
+                    ]),
+                  }
+                : st
+            ),
+          };
+        default:
+          return p;
+      }
+    });
+  },
+
+  insertScratchPage: (docHash, afterPdfPageIndex, template) => {
+    const s = get();
+    const meta = s.library.find((d) => d.docHash === docHash);
+    const tpl = template ?? s.preferences.paperTemplate;
+    const newPage: InsertedPageItem = {
+      id: `ins-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      afterPdfPageIndex,
+      template: tpl,
+      aspectRatio: meta?.aspectRatio ?? 0.77,
+    };
+
+    s.mutateSidecar(docHash, (prev) => {
+      const insertedPages = [...prev.insertedPages, newPage];
+      let pageOrder = prev.pageOrder;
+      if (pageOrder) {
+        const entry: PageEntry = {
+          key: `inserted:${newPage.id}`,
+          kind: 'inserted',
+          insertedPage: newPage,
+          rotation: 0,
+        };
+        const idx = pageOrder.findIndex(
+          (e) => e.kind === 'pdf' && e.pdfPageIndex === afterPdfPageIndex
+        );
+        const copy = [...pageOrder];
+        copy.splice(idx >= 0 ? idx + 1 : copy.length, 0, entry);
+        pageOrder = copy;
+      }
+      return { ...prev, insertedPages, pageOrder };
+    });
+    get().showToast('Inserted solution sheet below');
+  },
+
+  setPageOrder: (docHash, order) =>
+    get().mutateSidecar(docHash, (prev) => ({ ...prev, pageOrder: order })),
+
+  addFormulaPeek: (docHash, peek) =>
+    get().mutateSidecar(docHash, (prev) => ({
+      ...prev,
+      formulaPeeks: [...prev.formulaPeeks, peek],
+    })),
+
+  updateFormulaPeek: (docHash, id, patch) =>
+    get().mutateSidecar(
+      docHash,
+      (prev) => ({
+        ...prev,
+        formulaPeeks: prev.formulaPeeks.map((fp) => (fp.id === id ? { ...fp, ...patch } : fp)),
+      }),
+      false
+    ),
+
+  removeFormulaPeek: (docHash, id) =>
+    get().mutateSidecar(docHash, (prev) => ({
+      ...prev,
+      formulaPeeks: prev.formulaPeeks.filter((fp) => fp.id !== id),
+    })),
+
+  setScratchpadTemplate: (docHash, template) =>
+    get().mutateSidecar(docHash, (prev) => ({ ...prev, scratchpadTemplate: template }), false),
+
+  loadInitialPreferences: async () => {
+    const [prefs, docs, storedCollections] = await Promise.all([
+      loadPreferences(),
+      loadAllDocumentMetas(),
+      loadCollections(),
+    ]);
+    applyThemeToDocument(prefs);
+    set({
+      preferences: prefs,
+      library: docs,
+      collections: storedCollections ?? [],
+    });
+  },
+
+  updatePreference: (key, value) => {
+    set((s) => {
+      const next: AppPreferences = { ...s.preferences, [key]: value };
+      if (key === 'themeId' && next.syncPageToTheme) {
+        next.opticalFilter = getThemeById(next.themeId).defaultOpticalFilter;
+      }
+      applyThemeToDocument(next);
+      void savePreferences(next);
+      return { preferences: next };
+    });
+  },
+
+  resetPreference: (key) => {
+    get().updatePreference(key, DEFAULT_PREFERENCES[key]);
+  },
+
+  resetAllPreferences: () => {
+    applyThemeToDocument(DEFAULT_PREFERENCES);
+    void savePreferences(DEFAULT_PREFERENCES);
+    set({ preferences: DEFAULT_PREFERENCES });
+  },
+
+  setStudyTool: (studyTool) => set({ studyTool, selectedElement: null, selectedTextBoxId: null }),
+  setEditTool: (editTool) => set({ editTool, selectedTextBoxId: null, selectedElement: null }),
+  setActiveStamp: (activeStamp) => set({ activeStamp }),
+  setScratchpadOpen: (scratchpadOpen) => set({ scratchpadOpen }),
+  setTocOpen: (tocOpen) => set({ tocOpen }),
+  setComfortOpen: (comfortOpen) => set({ comfortOpen }),
+  setAppearanceStudioOpen: (appearanceStudioOpen) =>
+    set({ appearanceStudioOpen, comfortOpen: false }),
+  openSearch: (globalMode) => set({ searchOpen: true, searchGlobalMode: globalMode }),
+  setSearchOpen: (searchOpen) => set({ searchOpen }),
+  setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
+  setPageOrganizerOpen: (pageOrganizerOpen) => set({ pageOrganizerOpen }),
+  setBookZenMode: (bookZenMode) => set({ bookZenMode, hudVisible: !bookZenMode }),
+  setHudVisible: (hudVisible) => set({ hudVisible }),
+  setSelectedTextBoxId: (selectedTextBoxId) => set({ selectedTextBoxId }),
+  setSelectedElement: (selectedElement) =>
+    set({
+      selectedElement,
+      selectedTextBoxId:
+        selectedElement?.kind === 'text' ? selectedElement.id : null,
+    }),
+  setPendingSearchJump: (pendingSearchJump) => set({ pendingSearchJump }),
+  showToast: (text) => {
+    const id = ++toastCounter;
+    set({ toast: { id, text } });
+    setTimeout(() => {
+      set((s) => (s.toast?.id === id ? { toast: null } : {}));
+    }, 2400);
+  },
+  getActiveInkColor: (tool) => {
+    const { preferences, studyTool } = get();
+    const penSet = getPenSet(preferences.penSet);
+    const theme = getThemeById(preferences.themeId);
+    const target = tool ?? (studyTool === 'highlighter' ? 'highlighter' : studyTool === 'coral' ? 'coral' : 'fine');
+    if (target === 'coral') return theme.isDark ? theme.tokens.correction : penSet.coral;
+    if (target === 'highlighter') return penSet.highlighter;
+    if (target === 'pen') return theme.isDark ? theme.tokens.homework : penSet.fourth;
+    return theme.isDark ? theme.tokens.ink : penSet.fine;
+  },
+}));

@@ -1,0 +1,273 @@
+import React, { useEffect, useState } from 'react';
+import {
+  CheckSquare,
+  Download,
+  FilePlus2,
+  GripVertical,
+  RotateCw,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type { PageEntry } from '@/types/folio';
+import { pdfEngine } from '@/lib/pdfEngine';
+import { exportFlattenedPdf } from '@/lib/pdfExporter';
+import { useFolioStore } from '@/store/useFolioStore';
+
+interface PageOrganizerModalProps {
+  docHash: string;
+  pageEntries: PageEntry[];
+}
+
+export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
+  docHash,
+  pageEntries,
+}) => {
+  const open = useFolioStore((s) => s.pageOrganizerOpen);
+  const setOpen = useFolioStore((s) => s.setPageOrganizerOpen);
+  const setPageOrder = useFolioStore((s) => s.setPageOrder);
+  const insertScratchPage = useFolioStore((s) => s.insertScratchPage);
+  const sidecar = useFolioStore((s) => s.sidecars[docHash]);
+  const meta = useFolioStore((s) => s.library.find((d) => d.docHash === docHash));
+  const showToast = useFolioStore((s) => s.showToast);
+
+  const [thumbs, setThumbs] = useState<Record<number, string>>({});
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    const load = async () => {
+      for (const entry of pageEntries) {
+        if (cancelled) break;
+        if (entry.kind === 'pdf' && entry.pdfPageIndex !== undefined) {
+          const pNum = entry.pdfPageIndex + 1;
+          if (!thumbs[pNum]) {
+            const url = await pdfEngine.renderThumbnail(docHash, pNum, 150);
+            if (!cancelled && url) setThumbs((p) => ({ ...p, [pNum]: url }));
+          }
+        }
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, docHash, pageEntries.length]);
+
+  if (!open) return null;
+
+  const rotatePage = (idx: number) => {
+    const next = pageEntries.map((entry, i) =>
+      i === idx
+        ? { ...entry, rotation: (((entry.rotation + 90) % 360) as 0 | 90 | 180 | 270) }
+        : entry
+    );
+    setPageOrder(docHash, next);
+  };
+
+  const deletePage = (idx: number) => {
+    if (pageEntries.length <= 1) {
+      showToast('A document needs at least one page');
+      return;
+    }
+    const next = pageEntries.filter((_, i) => i !== idx);
+    setPageOrder(docHash, next);
+  };
+
+  const handleDrop = (targetIdx: number) => {
+    if (dragIdx === null || dragIdx === targetIdx) {
+      setDragIdx(null);
+      return;
+    }
+    const copy = [...pageEntries];
+    const [moved] = copy.splice(dragIdx, 1);
+    copy.splice(targetIdx, 0, moved);
+    setPageOrder(docHash, copy);
+    setDragIdx(null);
+  };
+
+  const toggleSelect = (key: string) => {
+    setSelectedKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    );
+  };
+
+  const handleExtractSelected = async () => {
+    if (!sidecar || selectedKeys.length === 0) return;
+    const subset = pageEntries.filter((e) => selectedKeys.includes(e.key));
+    await exportFlattenedPdf(
+      docHash,
+      `${meta?.fileName.replace(/\.pdf$/i, '') ?? 'folio'}-extract.pdf`,
+      subset,
+      sidecar
+    );
+    showToast(`Extracted ${subset.length} page(s) to PDF`);
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40"
+      onClick={() => setOpen(false)}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-4xl max-h-[88vh] flex flex-col border folio-tray-shadow folio-radius-ui overflow-hidden"
+        style={{
+          backgroundColor: 'var(--bg-surface)',
+          borderColor: 'var(--border-subtle)',
+          color: 'var(--text-ink)',
+        }}
+      >
+        {/* Header */}
+        <div
+          className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-2 border-b"
+          style={{ borderColor: 'var(--divider-hairline)' }}
+        >
+          <div>
+            <h2 className="text-sm font-semibold">Page Organizer</h2>
+            <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              Drag pages to reorder, rotate 90°, delete, extract, or insert a grid sheet.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const lastPdf = [...pageEntries]
+                  .reverse()
+                  .find((e) => e.kind === 'pdf')?.pdfPageIndex ?? 0;
+                insertScratchPage(docHash, lastPdf, 'grid');
+              }}
+              className="h-8 px-2.5 flex items-center gap-1.5 text-xs font-medium border folio-radius-ui cursor-pointer"
+              style={{
+                backgroundColor: 'var(--bg-paper)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--accent)',
+              }}
+            >
+              <FilePlus2 size={13} />
+              <span>+ Grid Page</span>
+            </button>
+
+            {selectedKeys.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleExtractSelected()}
+                className="h-8 px-2.5 flex items-center gap-1.5 text-xs font-medium folio-radius-ui cursor-pointer"
+                style={{ backgroundColor: 'var(--accent)', color: '#FCFBF8' }}
+              >
+                <Download size={13} />
+                <span>Extract ({selectedKeys.length})</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              className="w-8 h-8 flex items-center justify-center folio-radius-ui cursor-pointer"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <X size={16} />
+            </button>
+          </div>
+        </div>
+
+        {/* Page Grid */}
+        <div className="flex-1 overflow-y-auto p-5 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
+          {pageEntries.map((entry, idx) => {
+            const pNum = (entry.pdfPageIndex ?? 0) + 1;
+            const thumb = entry.kind === 'pdf' ? thumbs[pNum] : undefined;
+            const selected = selectedKeys.includes(entry.key);
+
+            return (
+              <div
+                key={entry.key}
+                draggable
+                onDragStart={() => setDragIdx(idx)}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={() => handleDrop(idx)}
+                className="group p-2.5 border flex flex-col gap-2 folio-radius-ui transition-all"
+                style={{
+                  backgroundColor: 'var(--bg-paper)',
+                  borderColor: selected ? 'var(--accent)' : 'var(--border-subtle)',
+                  opacity: dragIdx === idx ? 0.5 : 1,
+                }}
+              >
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="flex items-center gap-1 cursor-grab" style={{ color: 'var(--text-muted)' }}>
+                    <GripVertical size={12} />
+                    <span className="tabular-nums font-medium">#{idx + 1}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => toggleSelect(entry.key)}
+                    className="p-0.5 cursor-pointer"
+                    style={{ color: selected ? 'var(--accent)' : 'var(--text-muted)' }}
+                    title="Select for extraction"
+                  >
+                    <CheckSquare size={13} />
+                  </button>
+                </div>
+
+                <div
+                  className="w-full aspect-[4/3] flex items-center justify-center overflow-hidden border folio-radius-paper"
+                  style={{
+                    borderColor: 'var(--divider-hairline)',
+                    backgroundColor: 'var(--bg-surface)',
+                  }}
+                >
+                  {entry.kind === 'pdf' ? (
+                    thumb ? (
+                      <img
+                        src={thumb}
+                        alt={`Page ${idx + 1}`}
+                        className="max-w-full max-h-full object-contain transition-transform"
+                        style={{ transform: `rotate(${entry.rotation}deg)` }}
+                      />
+                    ) : (
+                      <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        PDF p.{pNum}
+                      </span>
+                    )
+                  ) : (
+                    <div
+                      className={`w-full h-full flex items-center justify-center paper-template-${entry.insertedPage?.template ?? 'dot'}`}
+                    >
+                      <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                        Solution Sheet
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between pt-1">
+                  <button
+                    type="button"
+                    onClick={() => rotatePage(idx)}
+                    className="h-6 px-2 flex items-center gap-1 text-[11px] folio-radius-ui hover:bg-black/5 cursor-pointer"
+                    style={{ color: 'var(--text-muted)' }}
+                    title="Rotate 90°"
+                  >
+                    <RotateCw size={11} />
+                    <span>{entry.rotation}°</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => deletePage(idx)}
+                    className="h-6 w-6 flex items-center justify-center folio-radius-ui hover:bg-black/5 cursor-pointer"
+                    style={{ color: 'var(--ink-correct)' }}
+                    title="Delete page"
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+};

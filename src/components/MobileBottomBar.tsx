@@ -1,0 +1,152 @@
+import React from 'react';
+import { Download, PenLine, Search, Sigma, Type } from 'lucide-react';
+import type { AppMode } from '@/types/folio';
+import { useFolioStore } from '@/store/useFolioStore';
+
+interface MobileBottomBarProps {
+  onExportPdf: () => void;
+}
+
+const MODES: { id: AppMode; label: string }[] = [
+  { id: 'read', label: 'Read' },
+  { id: 'study', label: 'Study' },
+  { id: 'edit', label: 'Edit' },
+];
+
+export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({ onExportPdf }) => {
+  const mode = useFolioStore((s) => s.mode);
+  const setMode = useFolioStore((s) => s.setMode);
+  const editTool = useFolioStore((s) => s.editTool);
+  const setEditTool = useFolioStore((s) => s.setEditTool);
+  const comfortOpen = useFolioStore((s) => s.comfortOpen);
+  const setComfortOpen = useFolioStore((s) => s.setComfortOpen);
+  const openSearch = useFolioStore((s) => s.openSearch);
+
+  return (
+    <div
+      className="md:hidden fixed left-1/2 -translate-x-1/2 z-40 flex flex-col items-center gap-1.5 w-[94vw] max-w-[380px]"
+      style={{ bottom: 'calc(10px + var(--safe-bottom))' }}
+    >
+      {/* Compact Thumb-Friendly Edit Quick Bar in Edit mode */}
+      {mode === 'edit' && (
+        <div
+          className="flex items-center justify-around w-full px-2 py-1 border folio-tray-shadow folio-radius-ui"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-ink)',
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => setEditTool('text')}
+            className="min-w-[44px] h-10 px-2 flex items-center justify-center gap-1 text-xs font-medium folio-radius-ui cursor-pointer"
+            style={{
+              backgroundColor: editTool === 'text' ? 'var(--bg-paper)' : 'transparent',
+              color: editTool === 'text' ? 'var(--ink-homework)' : 'var(--text-muted)',
+            }}
+          >
+            <Type size={14} />
+            <span>[T]</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setEditTool('math')}
+            className="min-w-[44px] h-10 px-2 flex items-center justify-center gap-1 text-xs font-medium folio-radius-ui cursor-pointer"
+            style={{
+              backgroundColor: editTool === 'math' ? 'var(--bg-paper)' : 'transparent',
+              color: editTool === 'math' ? 'var(--ink-homework)' : 'var(--text-muted)',
+            }}
+          >
+            <Sigma size={14} />
+            <span>fx</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setEditTool('pen')}
+            className="min-w-[44px] h-10 px-2 flex items-center justify-center gap-1 text-xs font-medium folio-radius-ui cursor-pointer"
+            style={{
+              backgroundColor: editTool === 'pen' ? 'var(--bg-paper)' : 'transparent',
+              color: editTool === 'pen' ? 'var(--ink-homework)' : 'var(--text-muted)',
+            }}
+          >
+            <PenLine size={14} />
+            <span>Pen</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onExportPdf}
+            className="min-w-[48px] h-9 px-3 flex items-center justify-center gap-1 text-xs font-medium folio-radius-ui cursor-pointer"
+            style={{
+              backgroundColor: 'var(--accent)',
+              color: '#FCFBF8',
+            }}
+          >
+            <Download size={13} />
+            <span>Export</span>
+          </button>
+        </div>
+      )}
+
+      {/* Quiet Bottom Thumb-Arc Pill */}
+      <div
+        className="w-full h-12 px-2 flex items-center justify-between border folio-tray-shadow folio-radius-ui"
+        style={{
+          backgroundColor: 'var(--bg-surface)',
+          borderColor: 'var(--border-subtle)',
+          color: 'var(--text-ink)',
+        }}
+      >
+        <div
+          className="flex items-center p-0.5 border folio-radius-ui"
+          style={{
+            backgroundColor: 'var(--bg-desk)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          {MODES.map((m) => {
+            const active = mode === m.id;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setMode(m.id)}
+                className="min-w-[54px] h-9 px-2.5 text-xs font-medium folio-radius-ui cursor-pointer"
+                style={{
+                  backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
+                  color: active ? 'var(--text-ink)' : 'var(--text-muted)',
+                }}
+              >
+                {m.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setComfortOpen(!comfortOpen)}
+            className="min-w-[44px] h-10 flex items-center justify-center text-xs font-semibold folio-radius-ui cursor-pointer"
+            style={{ color: 'var(--text-ink)' }}
+            aria-label="Paper Look and Comfort"
+          >
+            Aa
+          </button>
+          <button
+            type="button"
+            onClick={() => openSearch(false)}
+            className="min-w-[44px] h-10 flex items-center justify-center folio-radius-ui cursor-pointer"
+            style={{ color: 'var(--text-muted)' }}
+            aria-label="Search"
+          >
+            <Search size={16} />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

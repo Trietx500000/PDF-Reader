@@ -1,0 +1,1803 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  GripHorizontal,
+  GripVertical,
+  Sigma,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type {
+  MathNodeItem,
+  PageEntry,
+  PastedImageItem,
+  SelectedElement,
+  StampItem,
+  TextBoxItem,
+  WhiteoutItem,
+} from '@/types/folio';
+import { pdfEngine, type TextLayerSpan } from '@/lib/pdfEngine';
+import { computePageFilterStyle } from '@/lib/themes';
+import { renderLatexOnly } from '@/lib/mathRender';
+import { useFolioStore } from '@/store/useFolioStore';
+import { InkCanvas } from '@/components/InkCanvas';
+import { NoteOverlay } from '@/components/NoteOverlay';
+import { TextMiniToolbar } from '@/components/TextMiniToolbar';
+import {
+  CanvasContextMenu,
+  type ContextMenuState,
+} from '@/components/CanvasContextMenu';
+
+interface PdfPageSheetProps {
+  docHash: string;
+  entry: PageEntry;
+  visualPageNum: number;
+  pageWidthPx: number;
+  shouldRenderFull: boolean;
+  pinPeekMode: boolean;
+  searchHighlightQuery?: string;
+  onPinPeekCaptured?: () => void;
+  onTextSelected?: (info: {
+    x: number;
+    y: number;
+    text: string;
+    pageId: string;
+    pdfPageIndex: number;
+    rects: { x: number; y: number; width: number; height: number }[];
+  }) => void;
+}
+
+function rgbToHex(r: number, g: number, b: number): string {
+  return (
+    '#' +
+    [r, g, b]
+      .map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0'))
+      .join('')
+  );
+}
+
+function sampleCanvasBackgroundHex(
+  canvas: HTMLCanvasElement | null,
+  normX: number,
+  normY: number
+): string {
+  if (!canvas || canvas.width === 0 || canvas.height === 0) return '#FCFBF8';
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return '#FCFBF8';
+  const px = Math.max(2, Math.min(canvas.width - 3, Math.round(normX * canvas.width)));
+  const py = Math.max(2, Math.min(canvas.height - 3, Math.round(normY * canvas.height)));
+  try {
+    const data = ctx.getImageData(px - 2, py - 2, 5, 5).data;
+    let rSum = 0;
+    let gSum = 0;
+    let bSum = 0;
+    let count = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      const lum = (data[i] + data[i + 1] + data[i + 2]) / 3;
+      if (lum > 140) {
+        rSum += data[i];
+        gSum += data[i + 1];
+        bSum += data[i + 2];
+        count++;
+      }
+    }
+    if (count > 0) {
+      return rgbToHex(rSum / count, gSum / count, bSum / count);
+    }
+    return rgbToHex(data[0], data[1], data[2]);
+  } catch {
+    return '#FCFBF8';
+  }
+}
+
+function findSnappedBaselineY(
+  canvas: HTMLCanvasElement | null,
+  normX: number,
+  normY: number
+): { y: number; snapped: boolean } {
+  if (!canvas || canvas.width === 0 || canvas.height === 0) {
+    return { y: normY, snapped: false };
+  }
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return { y: normY, snapped: false };
+  const centerX = Math.round(normX * canvas.width);
+  const centerY = Math.round(normY * canvas.height);
+  const scanHalfY = 16;
+  const sampleW = 64;
+  const startX = Math.max(0, Math.min(canvas.width - sampleW, centerX - sampleW / 2));
+  const startY = Math.max(0, centerY - scanHalfY);
+  const endY = Math.min(canvas.height - 1, centerY + scanHalfY);
+
+  let bestY = centerY;
+  let bestScore = 0;
+  try {
+    for (let y = startY; y <= endY; y++) {
+      const row = ctx.getImageData(startX, y, sampleW, 1).data;
+      let darkPixels = 0;
+      for (let i = 0; i < row.length; i += 4) {
+        const lum = (row[i] + row[i + 1] + row[i + 2]) / 3;
+        if (lum < 150) darkPixels++;
+      }
+      if (darkPixels > sampleW * 0.52 && darkPixels > bestScore) {
+        bestScore = darkPixels;
+        bestY = y;
+      }
+    }
+  } catch {
+    return { y: normY, snapped: false };
+  }
+
+  if (bestScore > 0) {
+    const snappedNormY = Math.max(0.02, (bestY - 14) / canvas.height);
+    return { y: snappedNormY, snapped: true };
+  }
+  return { y: normY, snapped: false };
+}
+
+export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
+  docHash,
+  entry,
+  visualPageNum,
+  pageWidthPx,
+  shouldRenderFull,
+  pinPeekMode,
+  searchHighlightQuery,
+  onPinPeekCaptured,
+  onTextSelected,
+}) => {
+  const mode = useFolioStore((s) => s.mode);
+  const studyTool = useFolioStore((s) => s.studyTool);
+  const editTool = useFolioStore((s) => s.editTool);
+  const activeStamp = useFolioStore((s) => s.activeStamp);
+  const preferences = useFolioStore((s) => s.preferences);
+  const sidecar = useFolioStore((s) => s.sidecars[docHash]);
+  const selectedTextBoxId = useFolioStore((s) => s.selectedTextBoxId);
+  const selectedElement = useFolioStore((s) => s.selectedElement);
+  const setSelectedElement = useFolioStore((s) => s.setSelectedElement);
+  const recordHistorySnapshot = useFolioStore((s) => s.recordHistorySnapshot);
+  const createDraftTextBox = useFolioStore((s) => s.createDraftTextBox);
+  const discardIfEmptyTextBox = useFolioStore((s) => s.discardIfEmptyTextBox);
+  const updateTextBox = useFolioStore((s) => s.updateTextBox);
+  const removeTextBox = useFolioStore((s) => s.removeTextBox);
+  const addMathNode = useFolioStore((s) => s.addMathNode);
+  const updateMathNode = useFolioStore((s) => s.updateMathNode);
+  const removeMathNode = useFolioStore((s) => s.removeMathNode);
+  const addStamp = useFolioStore((s) => s.addStamp);
+  const updateStamp = useFolioStore((s) => s.updateStamp);
+  const removeStamp = useFolioStore((s) => s.removeStamp);
+  const addWhiteout = useFolioStore((s) => s.addWhiteout);
+  const updateWhiteout = useFolioStore((s) => s.updateWhiteout);
+  const removeWhiteout = useFolioStore((s) => s.removeWhiteout);
+  const updatePastedImage = useFolioStore((s) => s.updatePastedImage);
+  const removePastedImage = useFolioStore((s) => s.removePastedImage);
+  const removeHighlight = useFolioStore((s) => s.removeHighlight);
+  const addFormulaPeek = useFolioStore((s) => s.addFormulaPeek);
+  const duplicateElement = useFolioStore((s) => s.duplicateElement);
+  const showToast = useFolioStore((s) => s.showToast);
+
+  const sheetRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [aspectRatio, setAspectRatio] = useState<number>(
+    entry.insertedPage?.aspectRatio ?? 1.29
+  );
+  const [thumbUrl, setThumbUrl] = useState<string>('');
+  const [textSpans, setTextSpans] = useState<TextLayerSpan[]>([]);
+  const [editingMathId, setEditingMathId] = useState<string | null>(null);
+  const [editingTextId, setEditingTextId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [dragBox, setDragBox] = useState<{
+    kind: 'whiteout' | 'peek';
+    startX: number;
+    startY: number;
+    curX: number;
+    curY: number;
+  } | null>(null);
+
+  const pageId = entry.key;
+  const pageHeightPx = Math.round(pageWidthPx / Math.max(0.35, aspectRatio));
+  const opticalStyle = useMemo(() => computePageFilterStyle(preferences), [preferences]);
+
+  const isSelectMode =
+    (mode === 'edit' && editTool === 'select') ||
+    (mode === 'study' && studyTool === 'select');
+
+  // Auto-discard empty draft boxes if user switches tool/mode away from active text
+  useEffect(() => {
+    if (mode !== 'edit' && editingTextId) {
+      discardIfEmptyTextBox(docHash, editingTextId);
+      setEditingTextId(null);
+    }
+  }, [mode, editingTextId, discardIfEmptyTextBox, docHash]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (entry.kind === 'inserted') {
+      if (entry.insertedPage) setAspectRatio(entry.insertedPage.aspectRatio);
+      return;
+    }
+    const pdfPageNum = (entry.pdfPageIndex ?? 0) + 1;
+
+    void pdfEngine.getPageMeta(docHash, pdfPageNum).then((meta) => {
+      if (cancelled) return;
+      const rotated = entry.rotation === 90 || entry.rotation === 270;
+      setAspectRatio(rotated ? 1 / meta.aspectRatio : meta.aspectRatio);
+    });
+
+    if (!shouldRenderFull) {
+      void pdfEngine.renderThumbnail(docHash, pdfPageNum, 160).then((url) => {
+        if (!cancelled && url) setThumbUrl(url);
+      });
+      return;
+    }
+
+    if (canvasRef.current) {
+      void pdfEngine.renderPageToCanvas(
+        docHash,
+        pdfPageNum,
+        canvasRef.current,
+        pageWidthPx,
+        entry.rotation
+      );
+    }
+
+    void pdfEngine.getTextItems(docHash, pdfPageNum).then((spans) => {
+      if (!cancelled) setTextSpans(spans);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [docHash, entry, pageWidthPx, shouldRenderFull]);
+
+  const highlights = (sidecar?.highlights ?? []).filter((h) => h.pageId === pageId);
+  const strokes = (sidecar?.strokes ?? []).filter((s) => s.pageId === pageId);
+  const textBoxes = (sidecar?.textBoxes ?? []).filter((t) => t.pageId === pageId);
+  const mathNodes = (sidecar?.mathNodes ?? []).filter((m) => m.pageId === pageId);
+  const noteBoxes = (sidecar?.noteBoxes ?? []).filter((n) => n.pageId === pageId);
+  const stamps = (sidecar?.stamps ?? []).filter((st) => st.pageId === pageId);
+  const whiteouts = (sidecar?.whiteouts ?? []).filter((w) => w.pageId === pageId);
+  const images = (sidecar?.images ?? []).filter((im) => im.pageId === pageId);
+
+  const activeInkTool = useMemo(() => {
+    if (pinPeekMode) return 'none' as const;
+    if (mode === 'study') {
+      return studyTool === 'select' ? ('none' as const) : studyTool;
+    }
+    if (mode === 'edit') {
+      if (editTool === 'pen') return 'pen' as const;
+      if (editTool === 'eraser') return 'eraser' as const;
+    }
+    return 'none' as const;
+  }, [mode, studyTool, editTool, pinPeekMode]);
+
+  const homeworkBlue =
+    getComputedStyle(document.documentElement)
+      .getPropertyValue('--ink-homework')
+      .trim() || '#1E3A8A';
+
+  const handleEraseNonStrokeAt = (nx: number, ny: number) => {
+    for (const st of stamps) {
+      if (Math.hypot(st.x - nx, st.y - ny) < 0.04) removeStamp(docHash, st.id);
+    }
+    for (const wo of whiteouts) {
+      if (nx >= wo.x && nx <= wo.x + wo.width && ny >= wo.y && ny <= wo.y + wo.height) {
+        removeWhiteout(docHash, wo.id);
+      }
+    }
+    for (const tb of textBoxes) {
+      if (nx >= tb.x && nx <= tb.x + tb.width && Math.abs(ny - tb.y) < 0.06) {
+        removeTextBox(docHash, tb.id);
+      }
+    }
+    for (const mn of mathNodes) {
+      if (Math.hypot(mn.x - nx, mn.y - ny) < 0.08) removeMathNode(docHash, mn.id);
+    }
+    for (const hi of highlights) {
+      if (hi.rects.some((r) => nx >= r.x && nx <= r.x + r.width && ny >= r.y && ny <= r.y + r.height)) {
+        removeHighlight(docHash, hi.id);
+      }
+    }
+  };
+
+  const handleSheetMouseUp = () => {
+    if (mode !== 'read' && !(mode === 'study' && studyTool === 'select')) return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sheetRef.current) return;
+    const text = sel.toString().trim();
+    if (!text) return;
+
+    const range = sel.getRangeAt(0);
+    const sheetRect = sheetRef.current.getBoundingClientRect();
+    const clientRects = Array.from(range.getClientRects()).filter(
+      (r) => r.width > 2 && r.height > 2
+    );
+    if (clientRects.length === 0) return;
+
+    const first = clientRects[0];
+    const rects = clientRects.map((r) => ({
+      x: Math.max(0, (r.left - sheetRect.left) / sheetRect.width),
+      y: Math.max(0, (r.top - sheetRect.top) / sheetRect.height),
+      width: Math.min(1, r.width / sheetRect.width),
+      height: Math.min(1, r.height / sheetRect.height),
+    }));
+
+    onTextSelected?.({
+      x: first.left + first.width / 2,
+      y: first.top,
+      text,
+      pageId,
+      pdfPageIndex: entry.pdfPageIndex ?? 0,
+      rects,
+    });
+  };
+
+  const handleSheetPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    setContextMenu(null);
+    if (!sheetRef.current) return;
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+
+    // If an active empty text box is open and user clicks elsewhere, discard it cleanly first
+    if (editingTextId) {
+      discardIfEmptyTextBox(docHash, editingTextId);
+      setEditingTextId(null);
+    }
+
+    const rect = sheetRef.current.getBoundingClientRect();
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+
+    // Alt+Drag or Pin Peek selection
+    if (pinPeekMode || e.altKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setDragBox({ kind: 'peek', startX: nx, startY: ny, curX: nx, curY: ny });
+      return;
+    }
+
+    if (mode !== 'edit') {
+      setSelectedElement(null);
+      return;
+    }
+
+    if (editTool === 'select') {
+      setSelectedElement(null);
+      setEditingMathId(null);
+      return;
+    }
+
+    if (editTool === 'whiteout') {
+      e.preventDefault();
+      e.stopPropagation();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setDragBox({ kind: 'whiteout', startX: nx, startY: ny, curX: nx, curY: ny });
+      return;
+    }
+
+    if (editTool === 'text') {
+      e.preventDefault();
+      // Do not spawn a duplicate if clicking right on an existing text box
+      const hitExisting = textBoxes.find(
+        (tb) =>
+          nx >= tb.x &&
+          nx <= tb.x + Math.max(0.18, tb.width) &&
+          ny >= tb.y - 0.01 &&
+          ny <= tb.y + 0.06
+      );
+      if (hitExisting) {
+        setSelectedElement({ kind: 'text', id: hitExisting.id, pageId });
+        setEditingTextId(hitExisting.id);
+        return;
+      }
+
+      const snapped = findSnappedBaselineY(canvasRef.current, nx, ny);
+      const id = `tb-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const item: TextBoxItem = {
+        id,
+        pageId,
+        x: Math.min(0.84, nx),
+        y: Math.min(0.92, snapped.y),
+        width: 0.34,
+        text: '',
+        font: 'sans',
+        fontSizePt: 14,
+        color: homeworkBlue,
+        snappedBaseline: snapped.snapped,
+        createdAt: Date.now(),
+      };
+      createDraftTextBox(docHash, item);
+      setEditingTextId(id);
+      return;
+    }
+
+    if (editTool === 'math') {
+      const id = `math-${Date.now()}`;
+      const item: MathNodeItem = {
+        id,
+        pageId,
+        x: Math.min(0.8, nx),
+        y: Math.min(0.88, ny),
+        latex: '\\lambda_1 = 3,\\; \\lambda_2 = -1',
+        fontSizePt: 16,
+        color: homeworkBlue,
+        createdAt: Date.now(),
+      };
+      addMathNode(docHash, item);
+      setSelectedElement({ kind: 'math', id, pageId });
+      setEditingMathId(id);
+      return;
+    }
+
+    if (editTool === 'stamp') {
+      const id = `stp-${Date.now()}`;
+      addStamp(docHash, {
+        id,
+        pageId,
+        kind: activeStamp,
+        x: nx,
+        y: ny,
+        size: 0.036,
+        color: activeStamp === 'cross' ? '#C84B31' : homeworkBlue,
+        label: activeStamp === 'date' ? new Date().toISOString().slice(0, 10) : undefined,
+        createdAt: Date.now(),
+      });
+      setSelectedElement({ kind: 'stamp', id, pageId });
+      return;
+    }
+
+    setSelectedElement(null);
+  };
+
+  const handleSheetPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragBox || !sheetRef.current) return;
+    const rect = sheetRef.current.getBoundingClientRect();
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+    setDragBox((prev) => (prev ? { ...prev, curX: nx, curY: ny } : null));
+  };
+
+  const handleSheetPointerUp = () => {
+    if (!dragBox) return;
+    const x = Math.min(dragBox.startX, dragBox.curX);
+    const y = Math.min(dragBox.startY, dragBox.curY);
+    const w = Math.abs(dragBox.curX - dragBox.startX);
+    const h = Math.abs(dragBox.curY - dragBox.startY);
+
+    if (dragBox.kind === 'whiteout') {
+      const finalW = Math.max(0.06, w);
+      const finalH = Math.max(0.025, h);
+      const sampledColor = sampleCanvasBackgroundHex(
+        canvasRef.current,
+        x + finalW / 2,
+        y + finalH / 2
+      );
+      const id = `wo-${Date.now()}`;
+      addWhiteout(docHash, {
+        id,
+        pageId,
+        x,
+        y,
+        width: finalW,
+        height: finalH,
+        color: sampledColor,
+        createdAt: Date.now(),
+      });
+      setSelectedElement({ kind: 'whiteout', id, pageId });
+    } else if (dragBox.kind === 'peek') {
+      if (w > 0.04 && h > 0.03 && canvasRef.current) {
+        const c = canvasRef.current;
+        const sx = Math.round(x * c.width);
+        const sy = Math.round(y * c.height);
+        const sw = Math.max(20, Math.round(w * c.width));
+        const sh = Math.max(20, Math.round(h * c.height));
+        const crop = document.createElement('canvas');
+        crop.width = sw;
+        crop.height = sh;
+        const cctx = crop.getContext('2d');
+        if (cctx) {
+          cctx.drawImage(c, sx, sy, sw, sh, 0, 0, sw, sh);
+          addFormulaPeek(docHash, {
+            id: `peek-${Date.now()}`,
+            sourcePageIndex: entry.pdfPageIndex ?? 0,
+            title: `Formula Peek · p.${visualPageNum}`,
+            dataUrl: crop.toDataURL('image/png'),
+            xPx: Math.max(24, window.innerWidth - 340),
+            yPx: 76,
+            widthPx: 300,
+            heightPx: 160,
+            collapsed: false,
+          });
+          showToast('Pinned Formula Peek');
+        }
+      }
+      onPinPeekCaptured?.();
+    }
+    setDragBox(null);
+  };
+
+  const openElementContextMenu = (
+    el: SelectedElement,
+    clientX: number,
+    clientY: number
+  ) => {
+    setSelectedElement(el);
+    setContextMenu({ kind: 'element', x: clientX, y: clientY, element: el });
+  };
+
+  const searchRects = useMemo(() => {
+    if (!searchHighlightQuery || searchHighlightQuery.trim().length < 2) return [];
+    const q = searchHighlightQuery.trim().toLowerCase();
+    return textSpans.filter((sp) => sp.str.toLowerCase().includes(q));
+  }, [searchHighlightQuery, textSpans]);
+
+  return (
+    <>
+      <div
+        ref={sheetRef}
+        data-page-num={visualPageNum}
+        onPointerDown={handleSheetPointerDown}
+        onPointerMove={handleSheetPointerMove}
+        onPointerUp={handleSheetPointerUp}
+        onMouseUp={handleSheetMouseUp}
+        onContextMenu={(e) => {
+          if (mode === 'read') return;
+          if (!sheetRef.current) return;
+          e.preventDefault();
+          const rect = sheetRef.current.getBoundingClientRect();
+          const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+          const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+          setContextMenu({
+            kind: 'empty',
+            x: e.clientX,
+            y: e.clientY,
+            pageId,
+            pdfPageIndex: entry.pdfPageIndex ?? 0,
+            normX: nx,
+            normY: ny,
+          });
+        }}
+        className={`relative mx-auto overflow-hidden select-none folio-radius-paper folio-paper-shadow ${
+          entry.kind === 'inserted'
+            ? `paper-template-${entry.insertedPage?.template ?? 'dot'}`
+            : ''
+        }`}
+        style={{
+          width: pageWidthPx,
+          height: pageHeightPx,
+          backgroundColor: 'var(--bg-paper)',
+          cursor:
+            pinPeekMode
+              ? 'crosshair'
+              : mode === 'edit' && (editTool === 'text' || editTool === 'math' || editTool === 'stamp')
+              ? 'text'
+              : mode === 'edit' && editTool === 'whiteout'
+              ? 'crosshair'
+              : 'default',
+        }}
+      >
+        {/* Underlying PDF Canvas or Low-Res Placeholder */}
+        {entry.kind === 'pdf' && (
+          <div
+            className="absolute inset-0 w-full h-full"
+            style={{ filter: opticalStyle.filter }}
+          >
+            {shouldRenderFull ? (
+              <canvas ref={canvasRef} className="w-full h-full block" />
+            ) : thumbUrl ? (
+              <img
+                src={thumbUrl}
+                alt={`Page ${visualPageNum}`}
+                className="w-full h-full object-contain"
+              />
+            ) : (
+              <div
+                className="w-full h-full flex items-center justify-center text-xs"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                Page {visualPageNum}
+              </div>
+            )}
+
+            {opticalStyle.tintOverlay && (
+              <div
+                className="pointer-events-none absolute inset-0"
+                style={{
+                  backgroundColor: opticalStyle.tintOverlay,
+                  mixBlendMode: opticalStyle.tintBlend,
+                }}
+              />
+            )}
+          </div>
+        )}
+
+        {entry.kind === 'inserted' && (
+          <span
+            className="pointer-events-none absolute top-2.5 right-3 text-[10px] uppercase tracking-wider opacity-45"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            Solution Sheet · {entry.insertedPage?.template}
+          </span>
+        )}
+
+        {/* Search match highlights */}
+        {searchRects.map((sp, i) => (
+          <div
+            key={i}
+            className="pointer-events-none absolute z-10 animate-pulse"
+            style={{
+              left: `${sp.xPct}%`,
+              top: `${sp.yPct}%`,
+              width: `${sp.widthPct}%`,
+              height: `${sp.heightPct}%`,
+              backgroundColor: 'rgba(245, 190, 65, 0.45)',
+              borderRadius: '2px',
+            }}
+          />
+        ))}
+
+        {/* Non-destructive Text Highlights */}
+        {highlights.map((hi) => {
+          const isSelected =
+            selectedElement?.kind === 'highlight' && selectedElement.id === hi.id;
+          return hi.rects.map((r, i) => (
+            <div
+              key={`${hi.id}-${i}`}
+              onPointerDown={(e) => {
+                if (!isSelectMode || e.button !== 0) return;
+                e.stopPropagation();
+                setSelectedElement({ kind: 'highlight', id: hi.id, pageId });
+              }}
+              onContextMenu={(e) => {
+                if (mode === 'read') return;
+                e.preventDefault();
+                e.stopPropagation();
+                openElementContextMenu(
+                  { kind: 'highlight', id: hi.id, pageId },
+                  e.clientX,
+                  e.clientY
+                );
+              }}
+              className="absolute z-10"
+              style={{
+                pointerEvents: isSelectMode ? 'auto' : 'none',
+                left: `${r.x * 100}%`,
+                top: `${r.y * 100}%`,
+                width: `${r.width * 100}%`,
+                height: `${r.height * 100}%`,
+                backgroundColor:
+                  hi.color === 'coral'
+                    ? 'rgba(224, 122, 95, 0.34)'
+                    : 'rgba(243, 200, 106, 0.42)',
+                border: isSelected ? '1px solid var(--accent)' : '1px solid transparent',
+                mixBlendMode: opticalStyle.isDarkPage ? 'screen' : 'multiply',
+              }}
+            />
+          ));
+        })}
+
+        {/* Invisible Selectable PDF Text Layer (in Read mode or Study Select when no element clicked) */}
+        {entry.kind === 'pdf' &&
+          shouldRenderFull &&
+          (mode === 'read' || (mode === 'study' && studyTool === 'select')) && (
+            <div className="folio-text-layer z-10">
+              {textSpans.map((sp, i) => (
+                <span
+                  key={i}
+                  style={{
+                    left: `${sp.xPct}%`,
+                    top: `${sp.yPct}%`,
+                    fontSize: `${(sp.fontSizePct / 100) * pageHeightPx}px`,
+                    transform: sp.angleDeg ? `rotate(${sp.angleDeg}deg)` : undefined,
+                  }}
+                >
+                  {sp.str}
+                </span>
+              ))}
+            </div>
+          )}
+
+        {/* Whiteout Patches (Selectable, Movable, Corner Resizable) */}
+        {whiteouts.map((wo) => (
+          <EditableWhiteoutBox
+            key={wo.id}
+            whiteout={wo}
+            sheetRef={sheetRef}
+            selected={
+              selectedElement?.kind === 'whiteout' && selectedElement.id === wo.id
+            }
+            interactive={mode !== 'read'}
+            eraserActive={mode === 'edit' && editTool === 'eraser'}
+            onSelect={() => setSelectedElement({ kind: 'whiteout', id: wo.id, pageId })}
+            onStartDrag={() => recordHistorySnapshot(docHash)}
+            onUpdate={(patch) => updateWhiteout(docHash, wo.id, patch, false)}
+            onDelete={() => removeWhiteout(docHash, wo.id)}
+            onContextMenu={(cx, cy) =>
+              openElementContextMenu({ kind: 'whiteout', id: wo.id, pageId }, cx, cy)
+            }
+          />
+        ))}
+
+        {/* Pasted Images (Selectable, Movable, Corner Resizable) */}
+        {images.map((im) => (
+          <EditableImageBox
+            key={im.id}
+            image={im}
+            sheetRef={sheetRef}
+            selected={selectedElement?.kind === 'image' && selectedElement.id === im.id}
+            editable={mode !== 'read'}
+            eraserActive={mode === 'edit' && editTool === 'eraser'}
+            onSelect={() => setSelectedElement({ kind: 'image', id: im.id, pageId })}
+            onStartDrag={() => recordHistorySnapshot(docHash)}
+            onUpdate={(patch) => updatePastedImage(docHash, im.id, patch, false)}
+            onDelete={() => removePastedImage(docHash, im.id)}
+            onContextMenu={(cx, cy) =>
+              openElementContextMenu({ kind: 'image', id: im.id, pageId }, cx, cy)
+            }
+          />
+        ))}
+
+        {/* Vector Ink Layer (perfect-freehand + Select/Drag/ContextMenu) */}
+        <InkCanvas
+          docHash={docHash}
+          pageId={pageId}
+          strokes={strokes}
+          activeTool={activeInkTool}
+          selectMode={isSelectMode}
+          selectedStrokeId={
+            selectedElement?.kind === 'stroke' && selectedElement.pageId === pageId
+              ? selectedElement.id
+              : null
+          }
+          onSelectStroke={(id) => setSelectedElement({ kind: 'stroke', id, pageId })}
+          onContextMenuStroke={(id, cx, cy) =>
+            openElementContextMenu({ kind: 'stroke', id, pageId }, cx, cy)
+          }
+          widthPx={pageWidthPx}
+          heightPx={pageHeightPx}
+          isDarkPage={opticalStyle.isDarkPage}
+          onEraseOtherAtPoint={handleEraseNonStrokeAt}
+        />
+
+        {/* Stamps (Selectable, Movable, Corner Resizable) */}
+        {stamps.map((st) => (
+          <EditableStampItem
+            key={st.id}
+            stamp={st}
+            pageWidthPx={pageWidthPx}
+            sheetRef={sheetRef}
+            selected={selectedElement?.kind === 'stamp' && selectedElement.id === st.id}
+            interactive={mode !== 'read'}
+            eraserActive={mode === 'edit' && editTool === 'eraser'}
+            onSelect={() => setSelectedElement({ kind: 'stamp', id: st.id, pageId })}
+            onStartDrag={() => recordHistorySnapshot(docHash)}
+            onUpdate={(patch) => updateStamp(docHash, st.id, patch, false)}
+            onDelete={() => removeStamp(docHash, st.id)}
+            onContextMenu={(cx, cy) =>
+              openElementContextMenu({ kind: 'stamp', id: st.id, pageId }, cx, cy)
+            }
+          />
+        ))}
+
+        {/* Homework Typewriter Text Boxes (Direct Move, Corner Resize, No Ghosts, Clamped Mini-Toolbar) */}
+        {textBoxes.map((tb) => {
+          const isSelected =
+            (selectedElement?.kind === 'text' && selectedElement.id === tb.id) ||
+            selectedTextBoxId === tb.id;
+          const isEditingThis = editingTextId === tb.id && mode === 'edit';
+
+          return (
+            <EditableTextBox
+              key={tb.id}
+              textBox={tb}
+              pageWidthPx={pageWidthPx}
+              sheetRef={sheetRef}
+              selected={isSelected && mode !== 'read'}
+              editing={isEditingThis}
+              interactive={mode !== 'read'}
+              eraserActive={mode === 'edit' && editTool === 'eraser'}
+              onSelect={() => {
+                setSelectedElement({ kind: 'text', id: tb.id, pageId });
+              }}
+              onStartEdit={() => {
+                setSelectedElement({ kind: 'text', id: tb.id, pageId });
+                setEditingTextId(tb.id);
+              }}
+              onBlurEmptyCheck={() => {
+                discardIfEmptyTextBox(docHash, tb.id);
+                if (editingTextId === tb.id) setEditingTextId(null);
+              }}
+              onStartDrag={() => recordHistorySnapshot(docHash)}
+              onUpdate={(patch, record = false) =>
+                updateTextBox(docHash, tb.id, patch, record)
+              }
+              onConvertToMath={() => {
+                const latex = tb.text.trim() || 'x = 1';
+                const mathId = `math-${Date.now()}`;
+                addMathNode(docHash, {
+                  id: mathId,
+                  pageId,
+                  x: tb.x,
+                  y: tb.y,
+                  latex,
+                  fontSizePt: tb.fontSizePt,
+                  color: tb.color,
+                  createdAt: Date.now(),
+                });
+                removeTextBox(docHash, tb.id);
+                setSelectedElement({ kind: 'math', id: mathId, pageId });
+                setEditingTextId(null);
+              }}
+              onDelete={() => {
+                removeTextBox(docHash, tb.id);
+                setSelectedElement(null);
+                setEditingTextId(null);
+              }}
+              onContextMenu={(cx, cy) =>
+                openElementContextMenu({ kind: 'text', id: tb.id, pageId }, cx, cy)
+              }
+            />
+          );
+        })}
+
+        {/* Rendered KaTeX Math Nodes (Selectable, Movable, Editable) */}
+        {mathNodes.map((mn) => (
+          <MathNodeOverlay
+            key={mn.id}
+            node={mn}
+            sheetRef={sheetRef}
+            selected={selectedElement?.kind === 'math' && selectedElement.id === mn.id}
+            isEditing={editingMathId === mn.id}
+            editable={mode !== 'read'}
+            eraserActive={mode === 'edit' && editTool === 'eraser'}
+            onSelect={() => setSelectedElement({ kind: 'math', id: mn.id, pageId })}
+            onStartDrag={() => recordHistorySnapshot(docHash)}
+            onStartEdit={() => {
+              setSelectedElement({ kind: 'math', id: mn.id, pageId });
+              setEditingMathId(mn.id);
+            }}
+            onStopEdit={() => setEditingMathId(null)}
+            onChange={(patch, record = false) =>
+              updateMathNode(docHash, mn.id, patch, record)
+            }
+            onDelete={() => removeMathNode(docHash, mn.id)}
+            onContextMenu={(cx, cy) =>
+              openElementContextMenu({ kind: 'math', id: mn.id, pageId }, cx, cy)
+            }
+          />
+        ))}
+
+        {/* Study Markdown + KaTeX Note Boxes */}
+        {noteBoxes.map((nb) => (
+          <NoteOverlay
+            key={nb.id}
+            docHash={docHash}
+            note={nb}
+            containerRef={sheetRef}
+          />
+        ))}
+
+        {/* Drag Preview Box for Whiteout or Formula Peek */}
+        {dragBox && (
+          <div
+            className="pointer-events-none absolute z-30 border-2 border-dashed"
+            style={{
+              left: `${Math.min(dragBox.startX, dragBox.curX) * 100}%`,
+              top: `${Math.min(dragBox.startY, dragBox.curY) * 100}%`,
+              width: `${Math.abs(dragBox.curX - dragBox.startX) * 100}%`,
+              height: `${Math.abs(dragBox.curY - dragBox.startY) * 100}%`,
+              borderColor: dragBox.kind === 'peek' ? 'var(--accent)' : 'var(--text-muted)',
+              backgroundColor:
+                dragBox.kind === 'peek'
+                  ? 'color-mix(in srgb, var(--accent) 14%, transparent)'
+                  : 'rgba(255,255,255,0.65)',
+            }}
+          />
+        )}
+      </div>
+
+      <CanvasContextMenu
+        docHash={docHash}
+        menu={contextMenu}
+        onClose={() => setContextMenu(null)}
+        onEditElement={(el) => {
+          if (el.kind === 'text') setEditingTextId(el.id);
+          if (el.kind === 'math') setEditingMathId(el.id);
+        }}
+        onPasteAt={(targetPageId, nx, ny) => {
+          if (selectedElement && selectedElement.pageId === targetPageId) {
+            duplicateElement(docHash, selectedElement);
+            return;
+          }
+          void nx;
+          void ny;
+          showToast('Use Ctrl+V to paste an image, or select an item to duplicate');
+        }}
+      />
+    </>
+  );
+};
+
+interface EditableTextBoxProps {
+  textBox: TextBoxItem;
+  pageWidthPx: number;
+  sheetRef: React.RefObject<HTMLDivElement | null>;
+  selected: boolean;
+  editing: boolean;
+  interactive: boolean;
+  eraserActive: boolean;
+  onSelect: () => void;
+  onStartEdit: () => void;
+  onBlurEmptyCheck: () => void;
+  onStartDrag: () => void;
+  onUpdate: (patch: Partial<TextBoxItem>, record?: boolean) => void;
+  onConvertToMath: () => void;
+  onDelete: () => void;
+  onContextMenu: (cx: number, cy: number) => void;
+}
+
+const EditableTextBox: React.FC<EditableTextBoxProps> = ({
+  textBox,
+  pageWidthPx,
+  sheetRef,
+  selected,
+  editing,
+  interactive,
+  eraserActive,
+  onSelect,
+  onStartEdit,
+  onBlurEmptyCheck,
+  onStartDrag,
+  onUpdate,
+  onConvertToMath,
+  onDelete,
+  onContextMenu,
+}) => {
+  const fontFamily =
+    textBox.font === 'mono'
+      ? 'var(--font-mono)'
+      : textBox.font === 'serif'
+      ? "'Literata', Georgia, serif"
+      : 'var(--font-ui)';
+  const scaledFontPx = textBox.fontSizePt * (pageWidthPx / 760);
+
+  const dragRef = useRef<{
+    mode: 'move' | 'resize';
+    sx: number;
+    sy: number;
+    ox: number;
+    oy: number;
+    ow: number;
+    recorded: boolean;
+  } | null>(null);
+
+  const beginDrag = (e: React.PointerEvent, mode: 'move' | 'resize') => {
+    if (!interactive) return;
+    e.stopPropagation();
+    if (eraserActive) {
+      onDelete();
+      return;
+    }
+    onSelect();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      mode,
+      sx: e.clientX,
+      sy: e.clientY,
+      ox: textBox.x,
+      oy: textBox.y,
+      ow: textBox.width,
+      recorded: false,
+    };
+  };
+
+  const handleMove = (e: React.PointerEvent) => {
+    if (!dragRef.current || !sheetRef.current) return;
+    const rect = sheetRef.current.getBoundingClientRect();
+    const dx = (e.clientX - dragRef.current.sx) / Math.max(1, rect.width);
+    const dy = (e.clientY - dragRef.current.sy) / Math.max(1, rect.height);
+    if (Math.hypot(dx, dy) < 0.002) return;
+    if (!dragRef.current.recorded) {
+      onStartDrag();
+      dragRef.current.recorded = true;
+    }
+    if (dragRef.current.mode === 'move') {
+      onUpdate({
+        x: Math.max(0.01, Math.min(0.9, dragRef.current.ox + dx)),
+        y: Math.max(0.01, Math.min(0.94, dragRef.current.oy + dy)),
+      });
+    } else {
+      onUpdate({
+        width: Math.max(0.12, Math.min(0.88, dragRef.current.ow + dx)),
+      });
+    }
+  };
+
+  const endDrag = () => {
+    dragRef.current = null;
+  };
+
+  return (
+    <div
+      data-canvas-element="text"
+      onPointerDown={(e) => {
+        if (!interactive || e.button !== 0) return;
+        e.stopPropagation();
+        if (eraserActive) {
+          onDelete();
+          return;
+        }
+        if (!editing) {
+          beginDrag(e, 'move');
+        } else {
+          onSelect();
+        }
+      }}
+      onPointerMove={handleMove}
+      onPointerUp={endDrag}
+      onDoubleClick={(e) => {
+        if (!interactive) return;
+        e.stopPropagation();
+        onStartEdit();
+      }}
+      onClick={(e) => {
+        if (!interactive) return;
+        e.stopPropagation();
+        if (!editing && textBox.text === '') onStartEdit();
+      }}
+      onContextMenu={(e) => {
+        if (!interactive) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onContextMenu(e.clientX, e.clientY);
+      }}
+      className="absolute z-20 group"
+      style={{
+        left: `${textBox.x * 100}%`,
+        top: `${textBox.y * 100}%`,
+        width: `${Math.max(18, textBox.width * 100)}%`,
+        minWidth: 110,
+        border: selected
+          ? '1px solid var(--accent)'
+          : '1px solid transparent',
+        borderRadius: '3px',
+        cursor: interactive && !editing ? 'move' : 'text',
+      }}
+    >
+      {/* Clamped Contextual Mini-Toolbar while selected/editing */}
+      {selected && (
+        <TextMiniToolbar
+          textBox={textBox}
+          pageWidthPx={pageWidthPx}
+          onChange={(patch) => onUpdate(patch, true)}
+          onConvertToMath={onConvertToMath}
+          onDelete={onDelete}
+        />
+      )}
+
+      {/* Quiet 6-Dot Drag Handle on Top Edge when selected */}
+      {selected && (
+        <button
+          type="button"
+          onPointerDown={(e) => beginDrag(e, 'move')}
+          onPointerMove={handleMove}
+          onPointerUp={endDrag}
+          className="absolute -top-2.5 left-1/2 -translate-x-1/2 px-1.5 h-3.5 flex items-center justify-center border folio-radius-ui cursor-grab active:cursor-grabbing z-30"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--accent)',
+          }}
+          title="Drag to move"
+          aria-label="Drag text box"
+        >
+          <GripHorizontal size={11} />
+        </button>
+      )}
+
+      {editing ? (
+        <textarea
+          autoFocus
+          value={textBox.text}
+          rows={Math.max(1, textBox.text.split('\n').length)}
+          placeholder="Type answer…"
+          onPointerDown={(e) => e.stopPropagation()}
+          onFocus={onStartEdit}
+          onBlur={() => {
+            if (Date.now() - textBox.createdAt < 180) return;
+            onBlurEmptyCheck();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.stopPropagation();
+              onBlurEmptyCheck();
+            }
+          }}
+          onChange={(e) => onUpdate({ text: e.target.value })}
+          className="bg-transparent outline-none resize-none px-1.5 py-0.5 leading-snug w-full block"
+          style={{
+            color: textBox.color,
+            fontFamily,
+            fontSize: `${Math.max(11, scaledFontPx)}px`,
+          }}
+        />
+      ) : (
+        <div
+          onClick={(e) => {
+            if (!interactive) return;
+            e.stopPropagation();
+            onStartEdit();
+          }}
+          className="px-1.5 py-0.5 leading-snug whitespace-pre-wrap break-words"
+          style={{
+            color: textBox.color,
+            fontFamily,
+            fontSize: `${Math.max(11, scaledFontPx)}px`,
+            minHeight: '1.4em',
+          }}
+        >
+          {textBox.text}
+        </div>
+      )}
+
+      {/* 6px Corner Width Resize Handle */}
+      {selected && (
+        <div
+          onPointerDown={(e) => beginDrag(e, 'resize')}
+          onPointerMove={handleMove}
+          onPointerUp={endDrag}
+          className="absolute -bottom-1 -right-1 w-[7px] h-[7px] rounded-[1px] cursor-ew-resize z-30"
+          style={{
+            backgroundColor: 'var(--bg-paper)',
+            border: '1.5px solid var(--accent)',
+          }}
+          title="Resize width"
+        />
+      )}
+    </div>
+  );
+};
+
+interface MathNodeOverlayProps {
+  node: MathNodeItem;
+  sheetRef: React.RefObject<HTMLDivElement | null>;
+  selected: boolean;
+  isEditing: boolean;
+  editable: boolean;
+  eraserActive: boolean;
+  onSelect: () => void;
+  onStartDrag: () => void;
+  onStartEdit: () => void;
+  onStopEdit: () => void;
+  onChange: (patch: Partial<MathNodeItem>, record?: boolean) => void;
+  onDelete: () => void;
+  onContextMenu: (cx: number, cy: number) => void;
+}
+
+const MATH_CHIPS = [
+  { label: 'frac', snippet: '\\frac{a}{b}' },
+  { label: 'λ', snippet: '\\lambda' },
+  { label: '∫', snippet: '\\int_0^\\infty ' },
+  { label: '∑', snippet: '\\sum_{i=1}^n ' },
+  { label: '[matrix]', snippet: '\\begin{bmatrix} 2 & 1 \\\\ 2 & 1 \\end{bmatrix}' },
+];
+
+const MathNodeOverlay: React.FC<MathNodeOverlayProps> = ({
+  node,
+  sheetRef,
+  selected,
+  isEditing,
+  editable,
+  eraserActive,
+  onSelect,
+  onStartDrag,
+  onStartEdit,
+  onStopEdit,
+  onChange,
+  onDelete,
+  onContextMenu,
+}) => {
+  const html = useMemo(() => renderLatexOnly(node.latex, true), [node.latex]);
+  const dragRef = useRef<{
+    sx: number;
+    sy: number;
+    ox: number;
+    oy: number;
+    recorded: boolean;
+  } | null>(null);
+
+  return (
+    <div
+      data-canvas-element="math"
+      onPointerDown={(e) => {
+        if (!editable || e.button !== 0) return;
+        e.stopPropagation();
+        if (eraserActive) {
+          onDelete();
+          return;
+        }
+        onSelect();
+        if (isEditing) return;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        dragRef.current = {
+          sx: e.clientX,
+          sy: e.clientY,
+          ox: node.x,
+          oy: node.y,
+          recorded: false,
+        };
+      }}
+      onPointerMove={(e) => {
+        if (!dragRef.current || !sheetRef.current) return;
+        const rect = sheetRef.current.getBoundingClientRect();
+        const dx = (e.clientX - dragRef.current.sx) / Math.max(1, rect.width);
+        const dy = (e.clientY - dragRef.current.sy) / Math.max(1, rect.height);
+        if (Math.hypot(dx, dy) < 0.002) return;
+        if (!dragRef.current.recorded) {
+          onStartDrag();
+          dragRef.current.recorded = true;
+        }
+        onChange({
+          x: Math.max(0.01, Math.min(0.9, dragRef.current.ox + dx)),
+          y: Math.max(0.01, Math.min(0.92, dragRef.current.oy + dy)),
+        });
+      }}
+      onPointerUp={() => {
+        dragRef.current = null;
+      }}
+      onDoubleClick={(e) => {
+        if (!editable) return;
+        e.stopPropagation();
+        onStartEdit();
+      }}
+      onContextMenu={(e) => {
+        if (!editable) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onContextMenu(e.clientX, e.clientY);
+      }}
+      className="absolute z-20 group"
+      style={{
+        left: `${node.x * 100}%`,
+        top: `${node.y * 100}%`,
+        color: node.color,
+        border: selected && !isEditing ? '1px solid var(--accent)' : '1px solid transparent',
+        borderRadius: '3px',
+        cursor: editable && !isEditing ? 'move' : 'default',
+      }}
+    >
+      {isEditing ? (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          className="p-2 border folio-tray-shadow folio-radius-ui w-[280px]"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--accent)',
+            color: 'var(--text-ink)',
+          }}
+        >
+          <div className="flex items-center justify-between gap-1 mb-1.5">
+            <span
+              className="text-[10px] font-semibold flex items-center gap-1"
+              style={{ color: 'var(--accent)' }}
+            >
+              <Sigma size={11} /> LaTeX Equation
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={onDelete}
+                className="p-0.5 cursor-pointer"
+                style={{ color: 'var(--ink-coral)' }}
+                title="Delete formula"
+              >
+                <Trash2 size={11} />
+              </button>
+              <button
+                type="button"
+                onClick={onStopEdit}
+                className="px-1.5 py-0.5 text-[10px] font-medium folio-radius-ui cursor-pointer"
+                style={{ backgroundColor: 'var(--accent)', color: '#FCFBF8' }}
+              >
+                Done
+              </button>
+            </div>
+          </div>
+
+          <input
+            autoFocus
+            type="text"
+            value={node.latex}
+            onChange={(e) => onChange({ latex: e.target.value }, true)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === 'Escape') {
+                e.stopPropagation();
+                onStopEdit();
+              }
+            }}
+            className="w-full px-2 py-1 text-xs border folio-radius-ui outline-none mb-1.5"
+            style={{
+              backgroundColor: 'var(--bg-paper)',
+              borderColor: 'var(--border-subtle)',
+              fontFamily: 'var(--font-mono)',
+            }}
+          />
+
+          <div className="flex flex-wrap gap-1 mb-1.5">
+            {MATH_CHIPS.map((c) => (
+              <button
+                key={c.label}
+                type="button"
+                onClick={() => onChange({ latex: `${node.latex} ${c.snippet}`.trim() }, true)}
+                className="px-1.5 py-0.5 text-[10px] border folio-radius-ui cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--bg-paper)',
+                  borderColor: 'var(--border-subtle)',
+                }}
+              >
+                {c.label}
+              </button>
+            ))}
+          </div>
+
+          <div
+            className="p-1.5 border folio-radius-paper overflow-x-auto"
+            style={{
+              backgroundColor: 'var(--bg-paper)',
+              borderColor: 'var(--divider-hairline)',
+              color: node.color,
+            }}
+            dangerouslySetInnerHTML={{ __html: html }}
+          />
+        </div>
+      ) : (
+        <div
+          className="px-1.5 py-0.5 rounded hover:bg-black/5"
+          style={{ fontSize: `${node.fontSizePt}px` }}
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+      )}
+    </div>
+  );
+};
+
+interface EditableStampItemProps {
+  stamp: StampItem;
+  pageWidthPx: number;
+  sheetRef: React.RefObject<HTMLDivElement | null>;
+  selected: boolean;
+  interactive: boolean;
+  eraserActive: boolean;
+  onSelect: () => void;
+  onStartDrag: () => void;
+  onUpdate: (patch: Partial<StampItem>) => void;
+  onDelete: () => void;
+  onContextMenu: (cx: number, cy: number) => void;
+}
+
+const EditableStampItem: React.FC<EditableStampItemProps> = ({
+  stamp,
+  pageWidthPx,
+  sheetRef,
+  selected,
+  interactive,
+  eraserActive,
+  onSelect,
+  onStartDrag,
+  onUpdate,
+  onDelete,
+  onContextMenu,
+}) => {
+  const dragRef = useRef<{
+    mode: 'move' | 'resize';
+    sx: number;
+    sy: number;
+    ox: number;
+    oy: number;
+    osize: number;
+    recorded: boolean;
+  } | null>(null);
+
+  return (
+    <div
+      data-canvas-element="stamp"
+      onPointerDown={(e) => {
+        if (!interactive || e.button !== 0) return;
+        e.stopPropagation();
+        if (eraserActive) {
+          onDelete();
+          return;
+        }
+        onSelect();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        dragRef.current = {
+          mode: 'move',
+          sx: e.clientX,
+          sy: e.clientY,
+          ox: stamp.x,
+          oy: stamp.y,
+          osize: stamp.size,
+          recorded: false,
+        };
+      }}
+      onPointerMove={(e) => {
+        if (!dragRef.current || !sheetRef.current) return;
+        const rect = sheetRef.current.getBoundingClientRect();
+        const dx = (e.clientX - dragRef.current.sx) / Math.max(1, rect.width);
+        const dy = (e.clientY - dragRef.current.sy) / Math.max(1, rect.height);
+        if (Math.hypot(dx, dy) < 0.002) return;
+        if (!dragRef.current.recorded) {
+          onStartDrag();
+          dragRef.current.recorded = true;
+        }
+        if (dragRef.current.mode === 'move') {
+          onUpdate({
+            x: Math.max(0.02, Math.min(0.98, dragRef.current.ox + dx)),
+            y: Math.max(0.02, Math.min(0.98, dragRef.current.oy + dy)),
+          });
+        } else {
+          onUpdate({
+            size: Math.max(0.02, Math.min(0.18, dragRef.current.osize + dx)),
+          });
+        }
+      }}
+      onPointerUp={() => {
+        dragRef.current = null;
+      }}
+      onContextMenu={(e) => {
+        if (!interactive) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onContextMenu(e.clientX, e.clientY);
+      }}
+      className="absolute z-20 -translate-x-1/2 -translate-y-1/2 select-none p-1"
+      style={{
+        left: `${stamp.x * 100}%`,
+        top: `${stamp.y * 100}%`,
+        color: stamp.color,
+        border: selected ? '1px solid var(--accent)' : '1px solid transparent',
+        borderRadius: '3px',
+        cursor: interactive ? 'move' : 'default',
+      }}
+    >
+      {stamp.kind === 'check' && (
+        <Check size={Math.max(18, stamp.size * pageWidthPx)} strokeWidth={2.8} />
+      )}
+      {stamp.kind === 'cross' && (
+        <X size={Math.max(18, stamp.size * pageWidthPx)} strokeWidth={2.8} />
+      )}
+      {stamp.kind === 'circle' && (
+        <div
+          className="rounded-full border-2"
+          style={{
+            width: Math.max(20, stamp.size * pageWidthPx),
+            height: Math.max(20, stamp.size * pageWidthPx),
+            borderColor: stamp.color,
+          }}
+        />
+      )}
+      {stamp.kind === 'box' && (
+        <div
+          className="border-2"
+          style={{
+            width: Math.max(20, stamp.size * pageWidthPx),
+            height: Math.max(20, stamp.size * pageWidthPx),
+            borderColor: stamp.color,
+          }}
+        />
+      )}
+      {stamp.kind === 'date' && (
+        <span
+          className="px-1.5 py-0.5 text-[11px] font-medium border folio-radius-ui"
+          style={{
+            borderColor: stamp.color,
+            fontFamily: 'var(--font-mono)',
+            backgroundColor: 'color-mix(in srgb, var(--bg-paper) 85%, transparent)',
+          }}
+        >
+          {stamp.label}
+        </span>
+      )}
+
+      {selected && (
+        <div
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            dragRef.current = {
+              mode: 'resize',
+              sx: e.clientX,
+              sy: e.clientY,
+              ox: stamp.x,
+              oy: stamp.y,
+              osize: stamp.size,
+              recorded: false,
+            };
+          }}
+          className="absolute -bottom-1 -right-1 w-[7px] h-[7px] rounded-[1px] cursor-nwse-resize"
+          style={{
+            backgroundColor: 'var(--bg-paper)',
+            border: '1.5px solid var(--accent)',
+          }}
+        />
+      )}
+    </div>
+  );
+};
+
+interface EditableWhiteoutBoxProps {
+  whiteout: WhiteoutItem;
+  sheetRef: React.RefObject<HTMLDivElement | null>;
+  selected: boolean;
+  interactive: boolean;
+  eraserActive: boolean;
+  onSelect: () => void;
+  onStartDrag: () => void;
+  onUpdate: (patch: Partial<WhiteoutItem>) => void;
+  onDelete: () => void;
+  onContextMenu: (cx: number, cy: number) => void;
+}
+
+const EditableWhiteoutBox: React.FC<EditableWhiteoutBoxProps> = ({
+  whiteout,
+  sheetRef,
+  selected,
+  interactive,
+  eraserActive,
+  onSelect,
+  onStartDrag,
+  onUpdate,
+  onDelete,
+  onContextMenu,
+}) => {
+  const dragRef = useRef<{
+    mode: 'move' | 'resize';
+    sx: number;
+    sy: number;
+    ox: number;
+    oy: number;
+    ow: number;
+    oh: number;
+    recorded: boolean;
+  } | null>(null);
+
+  return (
+    <div
+      data-canvas-element="whiteout"
+      onPointerDown={(e) => {
+        if (!interactive || e.button !== 0) return;
+        e.stopPropagation();
+        if (eraserActive) {
+          onDelete();
+          return;
+        }
+        onSelect();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        dragRef.current = {
+          mode: 'move',
+          sx: e.clientX,
+          sy: e.clientY,
+          ox: whiteout.x,
+          oy: whiteout.y,
+          ow: whiteout.width,
+          oh: whiteout.height,
+          recorded: false,
+        };
+      }}
+      onPointerMove={(e) => {
+        if (!dragRef.current || !sheetRef.current) return;
+        const rect = sheetRef.current.getBoundingClientRect();
+        const dx = (e.clientX - dragRef.current.sx) / Math.max(1, rect.width);
+        const dy = (e.clientY - dragRef.current.sy) / Math.max(1, rect.height);
+        if (Math.hypot(dx, dy) < 0.002) return;
+        if (!dragRef.current.recorded) {
+          onStartDrag();
+          dragRef.current.recorded = true;
+        }
+        if (dragRef.current.mode === 'move') {
+          onUpdate({
+            x: Math.max(0, Math.min(0.95, dragRef.current.ox + dx)),
+            y: Math.max(0, Math.min(0.96, dragRef.current.oy + dy)),
+          });
+        } else {
+          onUpdate({
+            width: Math.max(0.03, dragRef.current.ow + dx),
+            height: Math.max(0.015, dragRef.current.oh + dy),
+          });
+        }
+      }}
+      onPointerUp={() => {
+        dragRef.current = null;
+      }}
+      onContextMenu={(e) => {
+        if (!interactive) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onContextMenu(e.clientX, e.clientY);
+      }}
+      className="absolute z-10 hover:border-black/15"
+      style={{
+        left: `${whiteout.x * 100}%`,
+        top: `${whiteout.y * 100}%`,
+        width: `${whiteout.width * 100}%`,
+        height: `${whiteout.height * 100}%`,
+        backgroundColor: whiteout.color,
+        border: selected ? '1px solid var(--accent)' : '1px solid transparent',
+        cursor: interactive ? 'move' : 'default',
+      }}
+    >
+      {selected && (
+        <div
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            dragRef.current = {
+              mode: 'resize',
+              sx: e.clientX,
+              sy: e.clientY,
+              ox: whiteout.x,
+              oy: whiteout.y,
+              ow: whiteout.width,
+              oh: whiteout.height,
+              recorded: false,
+            };
+          }}
+          className="absolute -bottom-1 -right-1 w-[7px] h-[7px] rounded-[1px] cursor-nwse-resize"
+          style={{
+            backgroundColor: 'var(--bg-paper)',
+            border: '1.5px solid var(--accent)',
+          }}
+        />
+      )}
+    </div>
+  );
+};
+
+interface EditableImageBoxProps {
+  image: PastedImageItem;
+  sheetRef: React.RefObject<HTMLDivElement | null>;
+  selected: boolean;
+  editable: boolean;
+  eraserActive: boolean;
+  onSelect: () => void;
+  onStartDrag: () => void;
+  onUpdate: (patch: Partial<PastedImageItem>) => void;
+  onDelete: () => void;
+  onContextMenu: (cx: number, cy: number) => void;
+}
+
+const EditableImageBox: React.FC<EditableImageBoxProps> = ({
+  image,
+  sheetRef,
+  selected,
+  editable,
+  eraserActive,
+  onSelect,
+  onStartDrag,
+  onUpdate,
+  onDelete,
+  onContextMenu,
+}) => {
+  const dragRef = useRef<{
+    mode: 'move' | 'resize';
+    sx: number;
+    sy: number;
+    ox: number;
+    oy: number;
+    ow: number;
+    oh: number;
+    recorded: boolean;
+  } | null>(null);
+
+  return (
+    <div
+      data-canvas-element="image"
+      onPointerDown={(e) => {
+        if (!editable || e.button !== 0) return;
+        e.stopPropagation();
+        if (eraserActive) {
+          onDelete();
+          return;
+        }
+        onSelect();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        dragRef.current = {
+          mode: 'move',
+          sx: e.clientX,
+          sy: e.clientY,
+          ox: image.x,
+          oy: image.y,
+          ow: image.width,
+          oh: image.height,
+          recorded: false,
+        };
+      }}
+      onPointerMove={(e) => {
+        if (!dragRef.current || !sheetRef.current) return;
+        const rect = sheetRef.current.getBoundingClientRect();
+        const dx = (e.clientX - dragRef.current.sx) / Math.max(1, rect.width);
+        const dy = (e.clientY - dragRef.current.sy) / Math.max(1, rect.height);
+        if (Math.hypot(dx, dy) < 0.002) return;
+        if (!dragRef.current.recorded) {
+          onStartDrag();
+          dragRef.current.recorded = true;
+        }
+        if (dragRef.current.mode === 'move') {
+          onUpdate({
+            x: Math.max(0, Math.min(0.9, dragRef.current.ox + dx)),
+            y: Math.max(0, Math.min(0.9, dragRef.current.oy + dy)),
+          });
+        } else {
+          onUpdate({
+            width: Math.max(0.06, dragRef.current.ow + dx),
+            height: Math.max(0.06, dragRef.current.oh + dy),
+          });
+        }
+      }}
+      onPointerUp={() => {
+        dragRef.current = null;
+      }}
+      onContextMenu={(e) => {
+        if (!editable) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onContextMenu(e.clientX, e.clientY);
+      }}
+      className="absolute z-15 group"
+      style={{
+        left: `${image.x * 100}%`,
+        top: `${image.y * 100}%`,
+        width: `${image.width * 100}%`,
+        height: `${image.height * 100}%`,
+        border: selected ? '1px solid var(--accent)' : '1px solid transparent',
+        cursor: editable ? 'move' : 'default',
+      }}
+    >
+      <img
+        src={image.dataUrl}
+        alt="Inserted diagram"
+        className="w-full h-full object-contain pointer-events-none"
+      />
+      {editable && (
+        <>
+          <span className="opacity-0 group-hover:opacity-100 absolute top-1 left-1 p-0.5 bg-white/80 rounded">
+            <GripVertical size={11} />
+          </span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onDelete();
+            }}
+            className="opacity-0 group-hover:opacity-100 absolute top-1 right-1 p-1 bg-white/90 rounded cursor-pointer"
+            style={{ color: 'var(--ink-coral)' }}
+          >
+            <Trash2 size={11} />
+          </button>
+          <div
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              e.currentTarget.setPointerCapture(e.pointerId);
+              dragRef.current = {
+                mode: 'resize',
+                sx: e.clientX,
+                sy: e.clientY,
+                ox: image.x,
+                oy: image.y,
+                ow: image.width,
+                oh: image.height,
+                recorded: false,
+              };
+            }}
+            className={`absolute -bottom-1 -right-1 w-[7px] h-[7px] rounded-[1px] cursor-nwse-resize ${
+              selected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+            }`}
+            style={{
+              backgroundColor: 'var(--bg-paper)',
+              border: '1.5px solid var(--accent)',
+            }}
+          />
+        </>
+      )}
+    </div>
+  );
+};

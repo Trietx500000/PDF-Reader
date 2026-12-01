@@ -1,0 +1,434 @@
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import type { FolioDocumentMeta, IndexedPageText } from '@/types/folio';
+import { computeDocumentFingerprint } from '@/lib/fingerprint';
+import { pdfEngine } from '@/lib/pdfEngine';
+import {
+  createEmptySidecar,
+  loadAllDocumentMetas,
+  saveDocumentBinary,
+  saveDocumentMeta,
+  saveSearchPages,
+  saveSidecar,
+} from '@/lib/storage';
+
+async function buildCs204SamplePdf(): Promise<Uint8Array> {
+  const pdfDoc = await PDFDocument.create();
+  const sans = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const sansBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const mono = await pdfDoc.embedFont(StandardFonts.Courier);
+  const serif = await pdfDoc.embedFont(StandardFonts.TimesRoman);
+
+  const ink = rgb(0.12, 0.11, 0.1);
+  const muted = rgb(0.43, 0.41, 0.38);
+  const accent = rgb(0.17, 0.36, 0.31);
+  const ruleColor = rgb(0.82, 0.8, 0.76);
+  const boxFill = rgb(0.97, 0.96, 0.93);
+
+  // Page 1 — Landscape Lecture 05 Slide
+  const p1 = pdfDoc.addPage([792, 612]);
+  p1.drawRectangle({ x: 0, y: 556, width: 792, height: 56, color: accent });
+  p1.drawText('CS204 · ALGORITHMS & LINEAR SYSTEMS', {
+    x: 48,
+    y: 580,
+    size: 11,
+    font: sansBold,
+    color: rgb(0.92, 0.95, 0.93),
+  });
+  p1.drawText('Lecture 05: Dynamic Programming & Eigenvalue Decompositions', {
+    x: 48,
+    y: 500,
+    size: 24,
+    font: sansBold,
+    color: ink,
+  });
+  p1.drawText(
+    'Optimal substructure decomposes a multi-stage decision into overlapping subproblems.',
+    { x: 48, y: 468, size: 13, font: sans, color: muted }
+  );
+
+  p1.drawRectangle({
+    x: 48,
+    y: 356,
+    width: 696,
+    height: 86,
+    color: boxFill,
+    borderColor: ruleColor,
+    borderWidth: 1,
+  });
+  p1.drawText('BELLMAN OPTIMALITY RECURRENCE (0/1 KNAPSACK)', {
+    x: 64,
+    y: 418,
+    size: 10,
+    font: sansBold,
+    color: accent,
+  });
+  p1.drawText('OPT(i, w) = max( OPT(i - 1, w),  OPT(i - 1, w - w_i) + v_i )', {
+    x: 64,
+    y: 386,
+    size: 16,
+    font: mono,
+    color: ink,
+  });
+
+  const bullets = [
+    '1. Identify state variables (i items considered, w remaining capacity).',
+    '2. Define base cases: OPT(0, w) = 0 for all w >= 0.',
+    '3. Memoize top-down or tabulate bottom-up in O(nW) time.',
+    '4. Backtrack parent pointers to recover the optimal subset.',
+  ];
+  bullets.forEach((b, idx) => {
+    p1.drawText(b, { x: 52, y: 306 - idx * 34, size: 13, font: sans, color: ink });
+  });
+  p1.drawText('Slide 1 / 4  ·  Spring Term Study Deck', {
+    x: 48,
+    y: 36,
+    size: 10,
+    font: sans,
+    color: muted,
+  });
+
+  // Page 2 — Homework 03 Worksheet (with printed answer lines for baseline snapping & MCQ)
+  const p2 = pdfDoc.addPage([792, 612]);
+  p2.drawText('CS204 · HOMEWORK 03 WORKSHEET', {
+    x: 48,
+    y: 562,
+    size: 11,
+    font: sansBold,
+    color: accent,
+  });
+  p2.drawLine({
+    start: { x: 48, y: 548 },
+    end: { x: 744, y: 548 },
+    thickness: 1,
+    color: ruleColor,
+  });
+
+  p2.drawText('Problem 1. Find the eigenvalues of matrix A = [ [2, 1], [2, 1] ]:', {
+    x: 48,
+    y: 504,
+    size: 15,
+    font: serif,
+    color: ink,
+  });
+  p2.drawText('Characteristic polynomial:', { x: 48, y: 454, size: 13, font: sans, color: muted });
+  p2.drawLine({
+    start: { x: 215, y: 448 },
+    end: { x: 710, y: 448 },
+    thickness: 0.9,
+    color: ink,
+  });
+  p2.drawText('Eigenvalues:', { x: 48, y: 400, size: 13, font: sans, color: muted });
+  p2.drawLine({
+    start: { x: 140, y: 394 },
+    end: { x: 710, y: 394 },
+    thickness: 0.9,
+    color: ink,
+  });
+  p2.drawLine({
+    start: { x: 48, y: 344 },
+    end: { x: 710, y: 344 },
+    thickness: 0.9,
+    color: ruleColor,
+  });
+
+  p2.drawText('Problem 2. Multiple Choice — Select the largest eigenvalue of A:', {
+    x: 48,
+    y: 278,
+    size: 15,
+    font: serif,
+    color: ink,
+  });
+  p2.drawText('(a)  lambda = 2', { x: 64, y: 234, size: 14, font: serif, color: ink });
+  p2.drawText('(b)  lambda = 3', { x: 64, y: 198, size: 14, font: serif, color: ink });
+  p2.drawText('(c)  lambda = 4', { x: 340, y: 234, size: 14, font: serif, color: ink });
+  p2.drawText('(d)  None of the above', { x: 340, y: 198, size: 14, font: serif, color: ink });
+  p2.drawText('Note: Show work on a solution page or in the right-hand scratchpad.', {
+    x: 48,
+    y: 96,
+    size: 11,
+    font: sans,
+    color: muted,
+  });
+
+  // Page 3 — Theorem Sheet (for Formula Peek)
+  const p3 = pdfDoc.addPage([792, 612]);
+  p3.drawText('REFERENCE THEOREMS & MATRIX IDENTITIES', {
+    x: 48,
+    y: 558,
+    size: 12,
+    font: sansBold,
+    color: accent,
+  });
+  p3.drawRectangle({
+    x: 48,
+    y: 380,
+    width: 696,
+    height: 150,
+    color: boxFill,
+    borderColor: ruleColor,
+    borderWidth: 1,
+  });
+  p3.drawText('Theorem 1 (Spectral Decomposition).', {
+    x: 68,
+    y: 500,
+    size: 14,
+    font: sansBold,
+    color: ink,
+  });
+  p3.drawText('Every real symmetric matrix A = A^T is orthogonally diagonalizable:', {
+    x: 68,
+    y: 472,
+    size: 13,
+    font: sans,
+    color: ink,
+  });
+  p3.drawText('A = Q * Lambda * Q^T,   trace(A) = sum(lambda_i),   det(A) = prod(lambda_i)', {
+    x: 68,
+    y: 432,
+    size: 14,
+    font: mono,
+    color: accent,
+  });
+  p3.drawText('Theorem 2 (Master Recurrence).', {
+    x: 48,
+    y: 326,
+    size: 14,
+    font: sansBold,
+    color: ink,
+  });
+  p3.drawText(
+    'For T(n) = a T(n/b) + f(n) with a >= 1, b > 1, compare f(n) against n^(log_b a).',
+    { x: 48, y: 296, size: 13, font: sans, color: ink }
+  );
+
+  // Page 4 — Practice Set
+  const p4 = pdfDoc.addPage([792, 612]);
+  p4.drawText('PRACTICE SET · SHORTEST PATHS & MEMOIZATION', {
+    x: 48,
+    y: 558,
+    size: 12,
+    font: sansBold,
+    color: accent,
+  });
+  p4.drawText(
+    'Exercise 3: Given a weighted DAG G = (V, E), write the topological DP relaxation step:',
+    { x: 48, y: 506, size: 14, font: sans, color: ink }
+  );
+  for (let i = 0; i < 6; i++) {
+    p4.drawLine({
+      start: { x: 48, y: 446 - i * 48 },
+      end: { x: 744, y: 446 - i * 48 },
+      thickness: 0.7,
+      color: ruleColor,
+    });
+  }
+
+  return await pdfDoc.save();
+}
+
+async function buildBookSamplePdf(): Promise<Uint8Array> {
+  const pdfDoc = await PDFDocument.create();
+  const serif = await pdfDoc.embedFont(StandardFonts.TimesRoman);
+  const serifBold = await pdfDoc.embedFont(StandardFonts.TimesRomanBold);
+  const serifItalic = await pdfDoc.embedFont(StandardFonts.TimesRomanItalic);
+  const sans = await pdfDoc.embedFont(StandardFonts.Helvetica);
+
+  const ink = rgb(0.12, 0.11, 0.1);
+  const muted = rgb(0.45, 0.42, 0.39);
+  const accent = rgb(0.17, 0.36, 0.31);
+
+  // Page 1 — Portrait Title Page (504 x 720)
+  const p1 = pdfDoc.addPage([504, 720]);
+  p1.drawText('CHAPTER IV', { x: 64, y: 540, size: 11, font: sans, color: accent });
+  p1.drawText('On Warm Paper &', { x: 64, y: 492, size: 30, font: serifBold, color: ink });
+  p1.drawText('Quiet Typographic Space', {
+    x: 64,
+    y: 454,
+    size: 30,
+    font: serifBold,
+    color: ink,
+  });
+  p1.drawLine({
+    start: { x: 64, y: 430 },
+    end: { x: 180, y: 430 },
+    thickness: 1.5,
+    color: accent,
+  });
+  p1.drawText(
+    'Notes on legibility, unhurried margins, and tactile stationery for deep reading.',
+    { x: 64, y: 396, size: 13, font: serifItalic, color: muted, maxWidth: 360 }
+  );
+  p1.drawText('FOLIO ARCHIVAL EDITION', { x: 64, y: 84, size: 9, font: sans, color: muted });
+
+  const chapters: { heading: string; paragraphs: string[] }[] = [
+    {
+      heading: 'I. The Geometry of Calm Reading',
+      paragraphs: [
+        'Good typography invites the eye without announcing itself. When line lengths rest between fifty-five and seventy characters and outer margins remain generous, the reader settles into a steady cadence across long chapters.',
+        'Harsh digital interfaces interrupt that cadence with neon accents, dense icon bars, and stark white glare. By softening the paper surface toward warm archival cream and letting chrome recede on scroll, attention stays anchored to the argument on the page.',
+        'Even technical monographs benefit from quiet spacing. When equations and prose breathe inside balanced proportions, working through a proof feels less like parsing a spreadsheet and more like reading at a timber desk.',
+      ],
+    },
+    {
+      heading: 'II. Paper Grain & Low-Glare Contrast',
+      paragraphs: [
+        'Traditional Japanese washi and cotton book paper diffuse ambient light gently instead of firing pure blue-white luminance at the retina. Subtle warmth reduces eye fatigue during late-evening study sessions.',
+        'At night, inverting luminance while preserving natural color relationships keeps diagrams intelligible without blinding contrast. Meanwhile, e-ink grayscale strips distraction down to crisp letterforms and ink weight.',
+        'The goal of an optical filter is never novelty; it is sustained comfort across three hours of uninterrupted seminar reading.',
+      ],
+    },
+    {
+      heading: 'III. Marginalia as Dialogue',
+      paragraphs: [
+        'A textbook is rarely finished on the first pass. Underlining a key theorem in warm amber or flagging an open question in vermilion coral leaves breadcrumbs for future review.',
+        'Unlike destructive edits, non-destructive marginalia preserve the integrity of the underlying edition while building a personal index of insights, counterexamples, and cross-references.',
+        'When paired with an engineering dot-grid scratchpad just an arm-reach away, reading shifts effortlessly from passive absorption into active synthesis.',
+      ],
+    },
+    {
+      heading: 'IV. Rhythm Across Facing Pages',
+      paragraphs: [
+        'Double-page spreads restore the physical symmetry of an open codex. Seeing the conclusion of a proof on the verso while inspecting its corollary on the recto strengthens spatial memory.',
+        'Readers remember where a claim lived on the page—upper left, beside a pencil sketch—long after the exact wording fades. Spatial continuity is one of print craft’s quietest superpowers.',
+      ],
+    },
+    {
+      heading: 'V. Closing Reflections',
+      paragraphs: [
+        'Tools should feel transparent in the hand: a reliable fountain pen, clean ruled stationery, and a desk free of visual noise. Everything else stays politely out of the way until called.',
+      ],
+    },
+  ];
+
+  chapters.forEach((sec, idx) => {
+    const page = pdfDoc.addPage([504, 720]);
+    page.drawText(`ON WARM PAPER · CHAPTER IV`, {
+      x: 64,
+      y: 668,
+      size: 8.5,
+      font: sans,
+      color: muted,
+    });
+    page.drawText(sec.heading, {
+      x: 64,
+      y: 616,
+      size: 18,
+      font: serifBold,
+      color: ink,
+    });
+
+    let y = 574;
+    for (const para of sec.paragraphs) {
+      // Simple word wrap for 504pt page width (max ~372pt line)
+      const words = para.split(' ');
+      let line = '';
+      for (const w of words) {
+        const test = line ? `${line} ${w}` : w;
+        const width = serif.widthOfTextAtSize(test, 12.5);
+        if (width > 372) {
+          page.drawText(line, { x: 64, y, size: 12.5, font: serif, color: ink });
+          y -= 20;
+          line = w;
+        } else {
+          line = test;
+        }
+      }
+      if (line) {
+        page.drawText(line, { x: 64, y, size: 12.5, font: serif, color: ink });
+        y -= 20;
+      }
+      y -= 14;
+    }
+
+    page.drawText(`${idx + 2}`, { x: 248, y: 42, size: 10, font: sans, color: muted });
+  });
+
+  return await pdfDoc.save();
+}
+
+export async function importPdfBytes(
+  bytes: Uint8Array,
+  opts: {
+    fileName: string;
+    title?: string;
+    collection?: string;
+    isSample?: boolean;
+    initialPage?: number;
+  }
+): Promise<FolioDocumentMeta> {
+  const docHash = await computeDocumentFingerprint(bytes);
+  await saveDocumentBinary(docHash, bytes);
+
+  const doc = await pdfEngine.loadDocument(docHash, bytes);
+  const firstPage = await pdfEngine.getPageMeta(docHash, 1);
+  const thumbnailDataUrl = await pdfEngine.renderThumbnail(docHash, 1, 180);
+
+  const cleanTitle =
+    opts.title ??
+    opts.fileName
+      .replace(/\.pdf$/i, '')
+      .replace(/[_-]+/g, ' ')
+      .trim();
+
+  const meta: FolioDocumentMeta = {
+    docHash,
+    title: cleanTitle,
+    fileName: opts.fileName,
+    collection: opts.collection ?? (firstPage.aspectRatio > 1.15 ? 'Lectures' : 'Books'),
+    pageCount: doc.numPages,
+    aspectRatio: firstPage.aspectRatio,
+    fileSize: bytes.byteLength,
+    lastOpenedAt: Date.now(),
+    addedAt: Date.now(),
+    currentPage: opts.initialPage ?? 1,
+    progress: Number(((opts.initialPage ?? 1) / Math.max(1, doc.numPages)).toFixed(2)),
+    thumbnailDataUrl,
+    isSample: opts.isSample,
+  };
+
+  await saveDocumentMeta(meta);
+
+  const emptySidecar = createEmptySidecar(docHash);
+  if (opts.initialPage) emptySidecar.currentPage = opts.initialPage;
+  await saveSidecar(emptySidecar);
+
+  const extracted = await pdfEngine.extractAllPagesText(docHash);
+  const indexed: IndexedPageText[] = extracted.map((p) => ({
+    docHash,
+    title: meta.title,
+    collection: meta.collection,
+    pageNum: p.pageNum,
+    body: p.body,
+  }));
+  await saveSearchPages(docHash, meta.title, indexed);
+
+  return meta;
+}
+
+export async function ensureSampleLibrary(): Promise<FolioDocumentMeta[]> {
+  const existing = await loadAllDocumentMetas();
+  if (existing.length > 0) return existing;
+
+  const [csBytes, bookBytes] = await Promise.all([
+    buildCs204SamplePdf(),
+    buildBookSamplePdf(),
+  ]);
+
+  const bookMeta = await importPdfBytes(bookBytes, {
+    fileName: 'Typography-and-Comfort-Reading-Ch04.pdf',
+    title: 'Typography & Comfort Reading — Ch. 04',
+    collection: 'Books',
+    isSample: true,
+    initialPage: 2,
+  });
+
+  const csMeta = await importPdfBytes(csBytes, {
+    fileName: 'CS204-Lecture05-HW03.pdf',
+    title: 'CS204 · Lecture 05 & HW03 (Linear Algebra & DP)',
+    collection: 'CS204 · Algorithms',
+    isSample: true,
+    initialPage: 1,
+  });
+
+  return [csMeta, bookMeta];
+}
