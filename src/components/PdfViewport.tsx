@@ -293,10 +293,12 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
 
       {/* Subtle Bottom-Right Zoom Pill (Desktop) */}
       <div
-        className={`hidden md:flex fixed ${
-          mode === 'read' ? 'bottom-4' : 'bottom-16'
-        } right-4 z-20 items-center gap-1 px-1.5 py-1 border folio-tray-shadow folio-radius-ui text-xs tabular-nums`}
+        className="hidden md:flex fixed right-4 z-20 items-center gap-1 px-1.5 py-1 border folio-tray-shadow folio-radius-ui text-xs tabular-nums"
         style={{
+          bottom:
+            mode === 'read'
+              ? 'calc(16px + var(--safe-bottom))'
+              : 'calc(64px + var(--safe-bottom))',
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',
           color: 'var(--text-muted)',

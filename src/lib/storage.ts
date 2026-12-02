@@ -32,8 +32,11 @@ async function invokeTauri<T>(cmd: string, args: Record<string, unknown>): Promi
   }
 }
 
+let dbPromise: Promise<IDBDatabase> | null = null;
+
 function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -43,9 +46,23 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORE_SEARCH)) db.createObjectStore(STORE_SEARCH);
       if (!db.objectStoreNames.contains(STORE_PREFS)) db.createObjectStore(STORE_PREFS);
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error);
+    };
   });
+  return dbPromise;
 }
 
 async function idbGet<T>(storeName: string, key: string): Promise<T | undefined> {
@@ -129,21 +146,69 @@ export async function loadAllDocumentMetas(): Promise<FolioDocumentMeta[]> {
   return metas.sort((a, b) => b.lastOpenedAt - a.lastOpenedAt);
 }
 
+export function normalizeSidecar(docHash: string, raw: unknown): DocumentSidecar {
+  const base = createEmptySidecar(docHash);
+  if (!raw || typeof raw !== 'object') return base;
+  const r = raw as Partial<DocumentSidecar>;
+  const safeNum = (val: unknown, fallback: number, min: number, max: number): number =>
+    typeof val === 'number' && Number.isFinite(val)
+      ? Math.max(min, Math.min(max, val))
+      : fallback;
+
+  return {
+    version: 1,
+    docHash: typeof r.docHash === 'string' && r.docHash.trim() ? r.docHash : docHash,
+    currentPage: Math.round(safeNum(r.currentPage, 1, 1, 100_000)),
+    zoom: Number(safeNum(r.zoom, 1, 0.5, 4).toFixed(2)),
+    bookmarks: Array.isArray(r.bookmarks)
+      ? r.bookmarks.filter((b): b is number => typeof b === 'number' && Number.isFinite(b) && b >= 1)
+      : [],
+    pageOrder: Array.isArray(r.pageOrder) ? r.pageOrder : null,
+    insertedPages: Array.isArray(r.insertedPages) ? r.insertedPages : [],
+    highlights: Array.isArray(r.highlights) ? r.highlights : [],
+    strokes: Array.isArray(r.strokes) ? r.strokes : [],
+    textBoxes: Array.isArray(r.textBoxes) ? r.textBoxes : [],
+    mathNodes: Array.isArray(r.mathNodes) ? r.mathNodes : [],
+    noteBoxes: Array.isArray(r.noteBoxes) ? r.noteBoxes : [],
+    stamps: Array.isArray(r.stamps) ? r.stamps : [],
+    whiteouts: Array.isArray(r.whiteouts) ? r.whiteouts : [],
+    images: Array.isArray(r.images) ? r.images : [],
+    formulaPeeks: Array.isArray(r.formulaPeeks) ? r.formulaPeeks : [],
+    scratchpadTemplate:
+      r.scratchpadTemplate === 'dot' ||
+      r.scratchpadTemplate === 'grid' ||
+      r.scratchpadTemplate === 'ruled' ||
+      r.scratchpadTemplate === 'cornell' ||
+      r.scratchpadTemplate === 'blank'
+        ? r.scratchpadTemplate
+        : 'dot',
+    updatedAt: safeNum(r.updatedAt, Date.now(), 0, Number.MAX_SAFE_INTEGER),
+  };
+}
+
 export async function deleteDocumentCompletely(docHash: string): Promise<void> {
   await Promise.all([
     idbDelete(STORE_DOCS, docHash),
     idbDelete(STORE_LIBRARY, docHash),
     idbDelete(STORE_SIDECARS, docHash),
     idbDelete(STORE_SEARCH, docHash),
+    invokeTauri('delete_sidecar', { docHash }),
     invokeTauri('delete_document_index', { docHash }),
   ]);
+}
+
+export async function hasSidecar(docHash: string): Promise<boolean> {
+  const tauriJson = await invokeTauri<string | null>('read_sidecar', { docHash });
+  if (tauriJson) return true;
+  const local = await idbGet<DocumentSidecar>(STORE_SIDECARS, docHash);
+  return Boolean(local);
 }
 
 export async function loadSidecar(docHash: string): Promise<DocumentSidecar> {
   const tauriJson = await invokeTauri<string | null>('read_sidecar', { docHash });
   if (tauriJson) {
     try {
-      const parsed = JSON.parse(tauriJson) as DocumentSidecar;
+      const parsed = normalizeSidecar(docHash, JSON.parse(tauriJson));
       await idbSet(STORE_SIDECARS, docHash, parsed);
       return parsed;
     } catch {
@@ -151,7 +216,7 @@ export async function loadSidecar(docHash: string): Promise<DocumentSidecar> {
     }
   }
   const local = await idbGet<DocumentSidecar>(STORE_SIDECARS, docHash);
-  return local ?? createEmptySidecar(docHash);
+  return local ? normalizeSidecar(docHash, local) : createEmptySidecar(docHash);
 }
 
 export async function saveSidecar(sidecar: DocumentSidecar): Promise<void> {

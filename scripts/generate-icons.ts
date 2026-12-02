@@ -5,9 +5,11 @@ import zlib from 'node:zlib';
 const ROOT = process.cwd();
 const TAURI_ICONS = path.join(ROOT, 'src-tauri', 'icons');
 const PUBLIC_DIR = path.join(ROOT, 'public');
+const PUBLIC_ICONS = path.join(PUBLIC_DIR, 'icons');
 
 fs.mkdirSync(TAURI_ICONS, { recursive: true });
 fs.mkdirSync(PUBLIC_DIR, { recursive: true });
+fs.mkdirSync(PUBLIC_ICONS, { recursive: true });
 
 function crc32(buf: Uint8Array): number {
   let c = 0xffffffff;
@@ -30,7 +32,9 @@ function pngChunk(type: string, data: Uint8Array): Buffer {
   return Buffer.concat([len, typeBytes, Buffer.from(data), crcBuf]);
 }
 
-function createPng(size: number): Buffer {
+function createPng(size: number, opts?: { maskable?: boolean; warmWashiBg?: boolean }): Buffer {
+  const maskable = opts?.maskable ?? false;
+  const warmWashiBg = opts?.warmWashiBg ?? false;
   const u = size / 128;
   const raw = Buffer.alloc(size * (1 + size * 4));
   for (let y = 0; y < size; y++) {
@@ -38,8 +42,13 @@ function createPng(size: number): Buffer {
     raw[rowStart] = 0;
     for (let x = 0; x < size; x++) {
       const idx = rowStart + 1 + x * 4;
-      const nx = x / u;
-      const ny = y / u;
+      let nx = x / u;
+      let ny = y / u;
+      if (maskable) {
+        // Scale glyph to ~72% centered inside Android adaptive icon safe zone
+        nx = (nx - 64) / 0.72 + 64;
+        ny = (ny - 64) / 0.72 + 64;
+      }
 
       const inCard = nx >= 22 && nx <= 106 && ny >= 16 && ny <= 112;
       const inSpine = nx >= 22 && nx <= 32 && ny >= 16 && ny <= 112;
@@ -67,6 +76,12 @@ function createPng(size: number): Buffer {
         raw[idx] = 0xfc;
         raw[idx + 1] = 0xfb;
         raw[idx + 2] = 0xf8;
+        raw[idx + 3] = 0xff;
+      } else if (warmWashiBg) {
+        // Warm Washi #F5F2EA
+        raw[idx] = 0xf5;
+        raw[idx + 1] = 0xf2;
+        raw[idx + 2] = 0xea;
         raw[idx + 3] = 0xff;
       } else {
         raw[idx] = 0xea;
@@ -148,6 +163,24 @@ fs.writeFileSync(
   ])
 );
 
+// Warm Washi (#F5F2EA) PWA icons for Android/iOS Add to Home Screen
+fs.writeFileSync(
+  path.join(PUBLIC_ICONS, 'pwa-192x192.png'),
+  createPng(192, { warmWashiBg: true })
+);
+fs.writeFileSync(
+  path.join(PUBLIC_ICONS, 'pwa-512x512.png'),
+  createPng(512, { warmWashiBg: true })
+);
+fs.writeFileSync(
+  path.join(PUBLIC_ICONS, 'pwa-maskable-512x512.png'),
+  createPng(512, { maskable: true, warmWashiBg: true })
+);
+fs.writeFileSync(
+  path.join(PUBLIC_ICONS, 'apple-touch-icon.png'),
+  createPng(180, { warmWashiBg: true })
+);
+
 const svgFavicon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
   <rect width="32" height="32" rx="6" fill="#EAE5D9"/>
   <rect x="6" y="4" width="20" height="24" rx="2" fill="#FCFBF8" stroke="#D5CFC2" stroke-width="1"/>
@@ -158,4 +191,4 @@ const svgFavicon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
   <line x1="12" y1="21" x2="20" y2="21" stroke="#6E6A61" stroke-width="1.5" stroke-linecap="round"/>
 </svg>`;
 fs.writeFileSync(path.join(PUBLIC_DIR, 'favicon.svg'), svgFavicon);
-console.log('Generated cross-platform Tauri icons (32, 128, 256, 512, ico, icns) and favicon.svg');
+console.log('Generated Tauri icons, Warm Washi PWA icons (180, 192, 512, maskable), and favicon.svg');

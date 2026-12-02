@@ -1,6 +1,10 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+
+static WRITE_GUARD: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Deserialize)]
 pub struct PageTextInput {
@@ -16,13 +20,23 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
-pub fn init_db(db_path: &Path) -> Result<(), String> {
+fn open_conn(db_path: &Path) -> Result<Connection, String> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+    conn.busy_timeout(Duration::from_millis(10_000))
+        .map_err(|e| e.to_string())?;
+    Ok(conn)
+}
+
+pub fn init_db(db_path: &Path) -> Result<(), String> {
+    let _guard = WRITE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = open_conn(db_path)?;
     conn.execute_batch(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(
             doc_hash UNINDEXED,
             page_num UNINDEXED,
             title,
@@ -41,8 +55,11 @@ pub fn index_pages(
     pages: Vec<PageTextInput>,
 ) -> Result<(), String> {
     init_db(db_path)?;
-    let mut conn = Connection::open(db_path).map_err(|e| e.to_string())?;
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let _guard = WRITE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut conn = open_conn(db_path)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM pages_fts WHERE doc_hash = ?1", params![doc_hash])
         .map_err(|e| e.to_string())?;
     {
@@ -58,29 +75,42 @@ pub fn index_pages(
     Ok(())
 }
 
-pub fn search_fts(db_path: &Path, query: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
+pub fn build_fts_query(query: &str) -> Option<String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return Ok(Vec::new());
+        return None;
     }
-    init_db(db_path)?;
-    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
 
-    // Split on non-word delimiters so punctuation, quotes, parentheses, and FTS operators
-    // never cause syntax errors or malformed empty ""* tokens.
+    // Split on anything other than alphanumeric or '_' (FTS5 unicode61 treats '-' as separator,
+    // so including '-' in quoted prefix tokens like "---"* triggers FTS5 syntax errors).
     let tokens: Vec<String> = trimmed
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
         .map(str::trim)
-        .filter(|tok| !tok.is_empty())
+        .filter(|tok| !tok.is_empty() && !tok.chars().all(|c| c == '_'))
         .take(16)
-        .map(|tok| format!("\"{}\"*", tok))
+        .map(|tok| {
+            let capped: String = tok.chars().take(64).collect();
+            format!("\"{}\"*", capped)
+        })
         .collect();
 
     if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" AND "))
+    }
+}
+
+pub fn search_fts(db_path: &Path, query: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
+    if limit == 0 {
         return Ok(Vec::new());
     }
-
-    let fts_query = tokens.join(" AND ");
+    let Some(fts_query) = build_fts_query(query) else {
+        return Ok(Vec::new());
+    };
+    init_db(db_path)?;
+    let conn = open_conn(db_path)?;
+    let capped_limit = limit.min(200) as i64;
 
     let mut stmt = conn
         .prepare(
@@ -93,7 +123,7 @@ pub fn search_fts(db_path: &Path, query: &str, limit: usize) -> Result<Vec<Searc
         .map_err(|e| e.to_string())?;
 
     let rows = stmt
-        .query_map(params![fts_query, limit as i64], |row| {
+        .query_map(params![fts_query, capped_limit], |row| {
             let page_num: i64 = row.get(2)?;
             Ok(SearchHit {
                 doc_hash: row.get(0)?,
@@ -115,7 +145,8 @@ pub fn search_fts(db_path: &Path, query: &str, limit: usize) -> Result<Vec<Searc
 
 pub fn delete_doc(db_path: &Path, doc_hash: &str) -> Result<(), String> {
     init_db(db_path)?;
-    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+    let _guard = WRITE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = open_conn(db_path)?;
     conn.execute("DELETE FROM pages_fts WHERE doc_hash = ?1", params![doc_hash])
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -123,8 +154,123 @@ pub fn delete_doc(db_path: &Path, doc_hash: &str) -> Result<(), String> {
 
 pub fn clear_all(db_path: &Path) -> Result<(), String> {
     init_db(db_path)?;
-    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+    let _guard = WRITE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = open_conn(db_path)?;
     conn.execute("DELETE FROM pages_fts", [])
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    fn temp_db(name: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "folio_stress_{}_{}_{}.db",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        p
+    }
+
+    use std::path::PathBuf;
+
+    #[test]
+    fn adversarial_queries_never_fail_fts_syntax() {
+        let db = temp_db("adv");
+        index_pages(
+            &db,
+            "doc_alpha_1",
+            "Lecture 05 — Toán giải tích & Algorithms",
+            vec![PageTextInput {
+                page_num: 1,
+                body: "Bellman optimality eigen-decomposition Giải tích 線形代数 rocket 🚀".to_string(),
+            }],
+        )
+        .expect("index should succeed");
+
+        let huge = "algorithm ".repeat(12_000); // >100KB
+        let adversarial = [
+            "",
+            "   \t\n  ",
+            "-",
+            "---",
+            "___",
+            "a-b",
+            "AND OR NOT",
+            "NEAR/5",
+            "\"\"\"",
+            "((()))",
+            "***",
+            "a\0b\0c",
+            huge.as_str(),
+            "Giải tích",
+            "線形代数",
+            "🚀",
+            "eigen-decomposition",
+        ];
+
+        for q in adversarial {
+            let res = search_fts(&db, q, 40);
+            assert!(res.is_ok(), "Query {:?} failed: {:?}", q, res.err());
+        }
+
+        // Edge limits
+        assert!(search_fts(&db, "Bellman", 0).unwrap().is_empty());
+        assert!(!search_fts(&db, "Bellman", usize::MAX).unwrap().is_empty());
+        assert!(!search_fts(&db, "Giải", 10).unwrap().is_empty());
+        assert!(!search_fts(&db, "eigen-decomposition", 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(format!("{}-wal", db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db.display()));
+    }
+
+    #[test]
+    fn concurrent_indexing_and_searching_no_sqlite_busy() {
+        let db = temp_db("conc");
+        init_db(&db).expect("init_db");
+
+        let mut handles = Vec::new();
+        for tid in 0..8 {
+            let db_clone = db.clone();
+            handles.push(thread::spawn(move || {
+                for iter in 0..12 {
+                    let hash = format!("doc_t{}_{}", tid, iter % 3);
+                    index_pages(
+                        &db_clone,
+                        &hash,
+                        &format!("Doc {}", tid),
+                        vec![PageTextInput {
+                            page_num: 1,
+                            body: format!("Concurrent thread {} eigenvalue iteration {}", tid, iter),
+                        }],
+                    )
+                    .expect("concurrent index failed");
+
+                    let hits = search_fts(&db_clone, "eigenvalue", 20)
+                        .expect("concurrent search failed");
+                    assert!(!hits.is_empty());
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("thread panicked");
+        }
+
+        clear_all(&db).expect("clear_all");
+        assert!(search_fts(&db, "eigenvalue", 20).unwrap().is_empty());
+
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(format!("{}-wal", db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db.display()));
+    }
 }

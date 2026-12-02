@@ -165,13 +165,26 @@ class PdfJsEngine implements PdfEngine {
       return { width: cssWidth, height: cssWidth };
     }
 
-    const baseVp = page.getViewport({ scale: 1, rotation: rotationDeg });
-    const scale = cssWidth / baseVp.width;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-    const renderVp = page.getViewport({ scale: scale * dpr, rotation: rotationDeg });
+    if (!Number.isFinite(cssWidth) || cssWidth <= 0) {
+      return { width: 1, height: 1 };
+    }
 
-    const pixelW = Math.max(1, Math.round(renderVp.width));
-    const pixelH = Math.max(1, Math.round(renderVp.height));
+    const baseVp = page.getViewport({ scale: 1, rotation: rotationDeg });
+    if (!Number.isFinite(baseVp.width) || baseVp.width <= 0 || baseVp.height <= 0) {
+      return { width: cssWidth, height: cssWidth };
+    }
+    const scale = cssWidth / baseVp.width;
+    const rawDpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const maxCanvasSide = 4096;
+    const maxScaleByCanvas = Math.min(
+      maxCanvasSide / baseVp.width,
+      maxCanvasSide / baseVp.height
+    );
+    const effectiveScale = Math.min(scale * rawDpr, maxScaleByCanvas);
+    const renderVp = page.getViewport({ scale: effectiveScale, rotation: rotationDeg });
+
+    const pixelW = Math.max(1, Math.min(maxCanvasSide, Math.round(renderVp.width)));
+    const pixelH = Math.max(1, Math.min(maxCanvasSide, Math.round(renderVp.height)));
     if (canvas.width !== pixelW || canvas.height !== pixelH) {
       canvas.width = pixelW;
       canvas.height = pixelH;
@@ -276,7 +289,7 @@ class PdfJsEngine implements PdfEngine {
       } catch {
         pageNumber = 1;
       }
-      entries.push({ title: item.title, pageNumber });
+      entries.push({ title: item.title || 'Untitled Section', pageNumber });
     }
     return entries;
   }
@@ -287,7 +300,15 @@ class PdfJsEngine implements PdfEngine {
   }
 
   evictDocument(docHash: string): void {
-    this.docCache.delete(docHash);
+    const docPromise = this.docCache.get(docHash);
+    if (docPromise) {
+      this.docCache.delete(docHash);
+      void docPromise
+        .then((doc) => doc.destroy())
+        .catch(() => {
+          // ignore cleanup errors on failed/already-destroyed docs
+        });
+    }
     for (const k of this.metaCache.keys()) {
       if (k.startsWith(`${docHash}:`)) this.metaCache.delete(k);
     }

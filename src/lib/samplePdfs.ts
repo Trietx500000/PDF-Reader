@@ -4,6 +4,7 @@ import { computeDocumentFingerprint } from '@/lib/fingerprint';
 import { pdfEngine } from '@/lib/pdfEngine';
 import {
   createEmptySidecar,
+  hasSidecar,
   loadAllDocumentMetas,
   saveDocumentBinary,
   saveDocumentMeta,
@@ -356,24 +357,35 @@ export async function importPdfBytes(
     initialPage?: number;
   }
 ): Promise<FolioDocumentMeta> {
-  const docHash = await computeDocumentFingerprint(bytes);
-  await saveDocumentBinary(docHash, bytes);
+  if (!bytes || bytes.byteLength === 0) {
+    throw new Error('Cannot import an empty PDF file (0 bytes).');
+  }
 
+  const docHash = await computeDocumentFingerprint(bytes);
+
+  // Validate PDF structure BEFORE writing to persistent storage so corrupt files don't pollute IndexedDB
   const doc = await pdfEngine.loadDocument(docHash, bytes);
+  if (!doc || doc.numPages < 1) {
+    pdfEngine.evictDocument(docHash);
+    throw new Error('PDF contains zero readable pages.');
+  }
+
+  await saveDocumentBinary(docHash, bytes);
   const firstPage = await pdfEngine.getPageMeta(docHash, 1);
   const thumbnailDataUrl = await pdfEngine.renderThumbnail(docHash, 1, 180);
 
   const cleanTitle =
-    opts.title ??
-    opts.fileName
-      .replace(/\.pdf$/i, '')
-      .replace(/[_-]+/g, ' ')
-      .trim();
+    (opts.title ??
+      opts.fileName
+        .replace(/\.pdf$/i, '')
+        .replace(/[_-]+/g, ' ')
+        .trim()) ||
+    'Untitled Document';
 
   const meta: FolioDocumentMeta = {
     docHash,
     title: cleanTitle,
-    fileName: opts.fileName,
+    fileName: opts.fileName || 'Untitled.pdf',
     collection: opts.collection ?? (firstPage.aspectRatio > 1.15 ? 'Lectures' : 'Books'),
     pageCount: doc.numPages,
     aspectRatio: firstPage.aspectRatio,
@@ -388,9 +400,12 @@ export async function importPdfBytes(
 
   await saveDocumentMeta(meta);
 
-  const emptySidecar = createEmptySidecar(docHash);
-  if (opts.initialPage) emptySidecar.currentPage = opts.initialPage;
-  await saveSidecar(emptySidecar);
+  // Never overwrite existing annotations if the user re-imports the same PDF
+  if (!(await hasSidecar(docHash))) {
+    const emptySidecar = createEmptySidecar(docHash);
+    if (opts.initialPage) emptySidecar.currentPage = opts.initialPage;
+    await saveSidecar(emptySidecar);
+  }
 
   const extracted = await pdfEngine.extractAllPagesText(docHash);
   const indexed: IndexedPageText[] = extracted.map((p) => ({

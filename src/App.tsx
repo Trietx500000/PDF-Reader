@@ -28,19 +28,26 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
     const bootstrap = async () => {
-      await loadInitialPreferences();
-      const docs = await ensureSampleLibrary();
-      const storedCols = await loadCollections();
-      if (!cancelled) {
-        setLibrary(docs);
-        if (storedCols === null) {
-          const seeded = Array.from(
-            new Set(docs.map((d) => d.collection).filter((c) => c && c.trim() !== ''))
-          );
-          await saveCollections(seeded);
-          setCollections(seeded);
+      try {
+        await loadInitialPreferences();
+        const docs = await ensureSampleLibrary();
+        const storedCols = await loadCollections();
+        if (!cancelled) {
+          setLibrary(docs);
+          if (storedCols === null) {
+            const seeded = Array.from(
+              new Set(docs.map((d) => d.collection).filter((c) => c && c.trim() !== ''))
+            );
+            await saveCollections(seeded);
+            setCollections(seeded);
+          }
         }
-        setInitialized(true);
+      } catch (err) {
+        console.error('Folio bootstrap error:', err);
+      } finally {
+        if (!cancelled) {
+          setInitialized(true);
+        }
       }
     };
     void bootstrap();

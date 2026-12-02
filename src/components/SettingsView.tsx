@@ -82,6 +82,7 @@ export const SettingsView: React.FC = () => {
           backgroundColor: 'var(--bg-chrome)',
           borderColor: 'var(--divider-hairline)',
           paddingTop: 'var(--safe-top)',
+          minHeight: 'calc(44px + var(--safe-top))',
         }}
       >
         <div className="flex items-center gap-3" {...dragProps}>

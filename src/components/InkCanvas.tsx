@@ -211,7 +211,14 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
       eraseAt(pt[0], pt[1]);
       return;
     }
-    setDraftPoints((prev) => (prev ? [...prev, pt] : null));
+    setDraftPoints((prev) => {
+      if (!prev) return null;
+      const last = prev[prev.length - 1];
+      if (last && Math.hypot(pt[0] - last[0], pt[1] - last[1]) < 0.0012) {
+        return prev;
+      }
+      return [...prev, pt];
+    });
   };
 
   const finishStroke = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -265,6 +272,15 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
     return renderStrokeSvgPath(fake, widthPx, heightPx, penSmoothing);
   }, [draftPoints, activeTool, widthPx, heightPx, penSmoothing, pageId, getActiveInkColor]);
 
+  const strokePaths = useMemo(
+    () =>
+      strokes.map((st) => ({
+        st,
+        d: renderStrokeSvgPath(st, widthPx, heightPx, penSmoothing),
+      })),
+    [strokes, widthPx, heightPx, penSmoothing]
+  );
+
   const selectedStroke = selectedStrokeId
     ? strokes.find((s) => s.id === selectedStrokeId) ?? null
     : null;
@@ -292,8 +308,7 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
       onPointerUp={finishStroke}
       onPointerCancel={finishStroke}
     >
-      {strokes.map((st) => {
-        const d = renderStrokeSvgPath(st, widthPx, heightPx, penSmoothing);
+      {strokePaths.map(({ st, d }) => {
         return (
           <path
             key={st.id}

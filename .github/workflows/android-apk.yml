@@ -1,0 +1,94 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java (JDK 17)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Configure Android NDK & cross-compile toolchain
+        shell: bash
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+
+          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "${ANDROID_NDK_LATEST_HOME}" ]; then
+            NDK_PATH="${ANDROID_NDK_LATEST_HOME}"
+          elif [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "${ANDROID_NDK_HOME}" ]; then
+            NDK_PATH="${ANDROID_NDK_HOME}"
+          else
+            sdkmanager --install "ndk;27.2.12479018"
+            NDK_PATH="${ANDROID_HOME}/ndk/27.2.12479018"
+          fi
+
+          echo "NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+
+          TOOLCHAIN_BIN="${NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          if [ -x "${TOOLCHAIN_BIN}/aarch64-linux-android24-clang" ]; then
+            CC_BIN="${TOOLCHAIN_BIN}/aarch64-linux-android24-clang"
+          else
+            CC_BIN="$(ls "${TOOLCHAIN_BIN}"/aarch64-linux-android*-clang | sort -V | head -n 1)"
+          fi
+
+          echo "CC_aarch64_linux_android=${CC_BIN}" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=${TOOLCHAIN_BIN}/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${CC_BIN}" >> "$GITHUB_ENV"
+
+      - name: Setup Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          key: aarch64-linux-android
+
+      - name: Install frontend dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Initialize Tauri Android project
+        run: |
+          if [ ! -d "src-tauri/gen/android" ]; then
+            npx --no-install tauri android init --ci --skip-targets-install
+          fi
+
+      - name: Build universal Android debug APK
+        run: npx --no-install tauri android build --apk --debug --target aarch64
+
+      - name: Upload universal Android APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: folio-android-universal-debug-apk
+          path: |
+            src-tauri/gen/android/app/build/outputs/apk/universal/debug/*.apk
+            src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error

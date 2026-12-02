@@ -7,14 +7,50 @@ use std::fs;
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 
-fn sidecar_path(app: &AppHandle, doc_hash: &str) -> Result<PathBuf, String> {
+fn is_windows_reserved_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub fn validate_doc_hash(doc_hash: &str) -> Result<(), String> {
     if doc_hash.is_empty()
+        || doc_hash.len() > 128
         || !doc_hash
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || is_windows_reserved_name(doc_hash)
     {
         return Err("Invalid document fingerprint".to_string());
     }
+    Ok(())
+}
+
+fn sidecar_path(app: &AppHandle, doc_hash: &str) -> Result<PathBuf, String> {
+    validate_doc_hash(doc_hash)?;
     let dir = app
         .path()
         .app_data_dir()
@@ -44,6 +80,15 @@ fn read_sidecar(app: AppHandle, doc_hash: String) -> Result<Option<String>, Stri
 fn write_sidecar(app: AppHandle, doc_hash: String, payload: String) -> Result<(), String> {
     let path = sidecar_path(&app, &doc_hash)?;
     fs::write(path, payload).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_sidecar(app: AppHandle, doc_hash: String) -> Result<(), String> {
+    let path = sidecar_path(&app, &doc_hash)?;
+    if path.exists() {
+        fs::remove_file(path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -121,6 +166,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             read_sidecar,
             write_sidecar,
+            delete_sidecar,
             index_document_pages,
             search_library_fts,
             delete_document_index,
@@ -128,4 +174,34 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Folio");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_doc_hash;
+
+    #[test]
+    fn doc_hash_validation_blocks_traversal_and_reserved_names() {
+        assert!(validate_doc_hash("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855").is_ok());
+        assert!(validate_doc_hash("doc-sample_01").is_ok());
+
+        for bad in [
+            "",
+            "../secret",
+            "foo\\bar",
+            "foo/bar",
+            "abc\0def",
+            "CON",
+            "con",
+            "NUL",
+            "PRN",
+            "AUX",
+            "COM1",
+            "lpt9",
+            "a.b",
+            &"x".repeat(129),
+        ] {
+            assert!(validate_doc_hash(bad).is_err(), "Expected rejection for {:?}", bad);
+        }
+    }
 }

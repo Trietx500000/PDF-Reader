@@ -1,17 +1,28 @@
 import katex from 'katex';
 
+const MAX_RENDER_INPUT = 50_000;
+const KATEX_SAFE_OPTS = {
+  throwOnError: false,
+  trust: false,
+  maxExpand: 100,
+  maxSize: 20,
+} as const;
+
 function escapeHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 /**
  * Renders safe inline Markdown + KaTeX ($...$ and $$...$$) into HTML string.
  */
-export function renderMarkdownWithKatex(input: string): string {
+export function renderMarkdownWithKatex(rawInput: string): string {
+  const input =
+    rawInput.length > MAX_RENDER_INPUT ? rawInput.slice(0, MAX_RENDER_INPUT) : rawInput;
   const tokens: { type: 'text' | 'inline-math' | 'block-math'; value: string }[] = [];
   let i = 0;
 
@@ -23,6 +34,10 @@ export function renderMarkdownWithKatex(input: string): string {
         i = end + 2;
         continue;
       }
+      // Unclosed $$ — consume both characters as plain text so it doesn't fall through as empty inline math
+      tokens.push({ type: 'text', value: '$$' });
+      i += 2;
+      continue;
     }
     if (input[i] === '$') {
       const end = input.indexOf('$', i + 1);
@@ -42,9 +57,9 @@ export function renderMarkdownWithKatex(input: string): string {
     .map((tok) => {
       if (tok.type === 'block-math') {
         try {
-          return `<div class="my-1.5 overflow-x-auto">${katex.renderToString(tok.value, {
+          return `<div class="my-1.5 overflow-x-auto">${katex.renderToString(tok.value || '\\;', {
             displayMode: true,
-            throwOnError: false,
+            ...KATEX_SAFE_OPTS,
           })}</div>`;
         } catch {
           return `<code>${escapeHtml(tok.value)}</code>`;
@@ -52,32 +67,38 @@ export function renderMarkdownWithKatex(input: string): string {
       }
       if (tok.type === 'inline-math') {
         try {
-          return katex.renderToString(tok.value, {
+          return katex.renderToString(tok.value || '\\;', {
             displayMode: false,
-            throwOnError: false,
+            ...KATEX_SAFE_OPTS,
           });
         } catch {
           return `<code>${escapeHtml(tok.value)}</code>`;
         }
       }
-      // Minimal bold, italic, inline code, linebreaks
-      let html = escapeHtml(tok.value);
-      html = html.replace(/`([^`]+)`/g, '<code class="px-1 py-0.5 rounded bg-black/5 text-[0.9em]">$1</code>');
+      // Protect inline code spans before applying **bold** / *italic* so `a * b * c` stays intact
+      const codeSpans: string[] = [];
+      let html = escapeHtml(tok.value).replace(/`([^`]+)`/g, (_m, code) => {
+        const idx = codeSpans.length;
+        codeSpans.push(`<code class="px-1 py-0.5 rounded bg-black/5 text-[0.9em]">${code}</code>`);
+        return `\u0000CODE_${idx}\u0000`;
+      });
       html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
       html = html.replace(/\*([^*]+)\*/g, '<em>$1</em>');
       html = html.replace(/\n/g, '<br/>');
+      html = html.replace(/\u0000CODE_(\d+)\u0000/g, (_m, n) => codeSpans[Number(n)] ?? '');
       return html;
     })
     .join('');
 }
 
 export function renderLatexOnly(latex: string, displayMode = true): string {
+  const capped = latex.length > MAX_RENDER_INPUT ? latex.slice(0, MAX_RENDER_INPUT) : latex;
   try {
-    return katex.renderToString(latex.trim() || '\\;', {
+    return katex.renderToString(capped.trim() || '\\;', {
       displayMode,
-      throwOnError: false,
+      ...KATEX_SAFE_OPTS,
     });
   } catch {
-    return escapeHtml(latex);
+    return escapeHtml(capped);
   }
 }

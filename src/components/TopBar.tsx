@@ -92,6 +92,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           borderColor: 'var(--divider-hairline)',
           color: 'var(--text-ink)',
           paddingTop: 'var(--safe-top)',
+          minHeight: 'calc(40px + var(--safe-top))',
           transform: autoRetract ? 'translateY(-100%)' : 'translateY(0)',
           opacity: autoRetract ? 0 : 1,
           position: mode === 'read' ? 'fixed' : 'relative',

@@ -35,6 +35,12 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
   const [dragIdx, setDragIdx] = useState<number | null>(null);
 
   useEffect(() => {
+    setThumbs({});
+    setSelectedKeys([]);
+    setDragIdx(null);
+  }, [docHash]);
+
+  useEffect(() => {
     if (!open) return;
     let cancelled = false;
     const load = async () => {
@@ -42,9 +48,9 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
         if (cancelled) break;
         if (entry.kind === 'pdf' && entry.pdfPageIndex !== undefined) {
           const pNum = entry.pdfPageIndex + 1;
-          if (!thumbs[pNum]) {
-            const url = await pdfEngine.renderThumbnail(docHash, pNum, 150);
-            if (!cancelled && url) setThumbs((p) => ({ ...p, [pNum]: url }));
+          const url = await pdfEngine.renderThumbnail(docHash, pNum, 150);
+          if (!cancelled && url) {
+            setThumbs((p) => (p[pNum] ? p : { ...p, [pNum]: url }));
           }
         }
       }
@@ -71,7 +77,11 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
       showToast('A document needs at least one page');
       return;
     }
+    const removedKey = pageEntries[idx]?.key;
     const next = pageEntries.filter((_, i) => i !== idx);
+    if (removedKey) {
+      setSelectedKeys((prev) => prev.filter((k) => k !== removedKey));
+    }
     setPageOrder(docHash, next);
   };
 
@@ -96,13 +106,21 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
   const handleExtractSelected = async () => {
     if (!sidecar || selectedKeys.length === 0) return;
     const subset = pageEntries.filter((e) => selectedKeys.includes(e.key));
-    await exportFlattenedPdf(
-      docHash,
-      `${meta?.fileName.replace(/\.pdf$/i, '') ?? 'folio'}-extract.pdf`,
-      subset,
-      sidecar
-    );
-    showToast(`Extracted ${subset.length} page(s) to PDF`);
+    if (subset.length === 0) {
+      setSelectedKeys([]);
+      return;
+    }
+    try {
+      await exportFlattenedPdf(
+        docHash,
+        `${(meta?.fileName.replace(/\.pdf$/i, '') || 'folio')}-extract.pdf`,
+        subset,
+        sidecar
+      );
+      showToast(`Extracted ${subset.length} page(s) to PDF`);
+    } catch (err) {
+      showToast(`Extract failed: ${String(err)}`);
+    }
   };
 
   return (

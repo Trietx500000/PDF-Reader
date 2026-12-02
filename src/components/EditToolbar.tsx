@@ -142,7 +142,10 @@ export const EditToolbar: React.FC<EditToolbarProps> = ({ onInsertImageFile }) =
   ];
 
   return (
-    <div className="hidden md:block fixed bottom-4 left-1/2 -translate-x-1/2 z-30 max-w-[96vw]">
+    <div
+      className="hidden md:block fixed left-1/2 -translate-x-1/2 z-30 max-w-[96vw]"
+      style={{ bottom: 'calc(16px + var(--safe-bottom))' }}
+    >
       {/* Floating Stamp Picker */}
       {stampPickerOpen && editTool === 'stamp' && (
         <div

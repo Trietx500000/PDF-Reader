@@ -40,6 +40,7 @@ import {
   savePreferences,
   saveSidecar,
 } from '@/lib/storage';
+import { pdfEngine } from '@/lib/pdfEngine';
 
 const MAX_HISTORY = 80;
 
@@ -194,14 +195,25 @@ interface FolioState {
   getActiveInkColor: (tool?: 'fine' | 'coral' | 'highlighter' | 'pen') => string;
 }
 
-let sidecarSaveTimer: ReturnType<typeof setTimeout> | null = null;
+const sidecarSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let toastCounter = 1;
+let openRequestSeq = 0;
+
+function cancelPendingSave(docHash: string) {
+  const existing = sidecarSaveTimers.get(docHash);
+  if (existing) {
+    clearTimeout(existing);
+    sidecarSaveTimers.delete(docHash);
+  }
+}
 
 function scheduleSaveSidecar(sidecar: DocumentSidecar) {
-  if (sidecarSaveTimer) clearTimeout(sidecarSaveTimer);
-  sidecarSaveTimer = setTimeout(() => {
+  cancelPendingSave(sidecar.docHash);
+  const timer = setTimeout(() => {
+    sidecarSaveTimers.delete(sidecar.docHash);
     void saveSidecar(sidecar);
   }, 180);
+  sidecarSaveTimers.set(sidecar.docHash, timer);
 }
 
 export const useFolioStore = create<FolioState>((set, get) => ({
@@ -255,8 +267,9 @@ export const useFolioStore = create<FolioState>((set, get) => ({
     const trimmed = name.trim();
     if (!trimmed || trimmed.toLowerCase() === 'all') return;
     set((s) => {
-      if (s.collections.some((c) => c.toLowerCase() === trimmed.toLowerCase())) {
-        return { activeCollection: trimmed };
+      const existing = s.collections.find((c) => c.toLowerCase() === trimmed.toLowerCase());
+      if (existing) {
+        return { activeCollection: existing };
       }
       const next = [...s.collections, trimmed];
       void saveCollections(next);
@@ -330,28 +343,40 @@ export const useFolioStore = create<FolioState>((set, get) => ({
     });
   },
   removeLibraryDoc: async (docHash) => {
+    cancelPendingSave(docHash);
+    pdfEngine.evictDocument(docHash);
     await deleteDocumentCompletely(docHash);
     set((s) => {
       const openTabs = s.openTabs.filter((h) => h !== docHash);
       const activeDocHash =
         s.activeDocHash === docHash ? (openTabs[0] ?? null) : s.activeDocHash;
+      const nextSidecars = { ...s.sidecars };
+      delete nextSidecars[docHash];
+      const nextHistory = { ...s.history };
+      delete nextHistory[docHash];
       return {
         library: s.library.filter((d) => d.docHash !== docHash),
         openTabs,
         activeDocHash,
+        sidecars: nextSidecars,
+        history: nextHistory,
         screen: activeDocHash ? s.screen : 'desk',
       };
     });
   },
 
   openDocument: async (docHash, targetPage) => {
+    const reqId = ++openRequestSeq;
     const state = get();
     const meta = state.library.find((d) => d.docHash === docHash);
     let sidecar = state.sidecars[docHash];
     if (!sidecar) {
       sidecar = await loadSidecar(docHash);
     }
-    if (targetPage && targetPage >= 1) {
+    if (reqId !== openRequestSeq) {
+      return;
+    }
+    if (targetPage && Number.isFinite(targetPage) && targetPage >= 1) {
       sidecar = { ...sidecar, currentPage: targetPage };
     }
 
@@ -377,6 +402,7 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       hudVisible: true,
       bookZenMode: false,
       selectedTextBoxId: null,
+      selectedElement: null,
     }));
   },
 
@@ -473,10 +499,12 @@ export const useFolioStore = create<FolioState>((set, get) => ({
   },
 
   setCurrentPage: (docHash, pageNum, totalPages) => {
+    if (!Number.isFinite(pageNum)) return;
     const s = get();
     const meta = s.library.find((d) => d.docHash === docHash);
-    const total = totalPages ?? meta?.pageCount ?? 1;
-    const clamped = Math.max(1, Math.min(pageNum, total));
+    const rawTotal = totalPages ?? meta?.pageCount ?? 1;
+    const total = Number.isFinite(rawTotal) && rawTotal >= 1 ? rawTotal : 1;
+    const clamped = Math.max(1, Math.min(Math.round(pageNum), total));
     const progress = total <= 1 ? 1 : Number((clamped / total).toFixed(2));
 
     s.mutateSidecar(docHash, (prev) => ({ ...prev, currentPage: clamped }), false);
@@ -490,17 +518,20 @@ export const useFolioStore = create<FolioState>((set, get) => ({
   },
 
   setZoom: (docHash, zoom) => {
+    if (!Number.isFinite(zoom)) return;
     const clamped = Math.max(0.5, Math.min(4, Number(zoom.toFixed(2))));
     get().mutateSidecar(docHash, (prev) => ({ ...prev, zoom: clamped }), false);
   },
 
   adjustZoom: (docHash, delta) => {
+    if (!Number.isFinite(delta)) return;
     get().mutateSidecar(
       docHash,
       (prev) => {
+        const base = Number.isFinite(prev.zoom) ? prev.zoom : 1;
         const clamped = Math.max(
           0.5,
-          Math.min(4, Number(((prev.zoom ?? 1) + delta).toFixed(2)))
+          Math.min(4, Number((base + delta).toFixed(2)))
         );
         return { ...prev, zoom: clamped };
       },

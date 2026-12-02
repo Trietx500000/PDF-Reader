@@ -84,19 +84,26 @@ export const ReadingDesk: React.FC = () => {
     if (items.length === 0) return;
     setImporting(true);
     try {
+      let importedCount = 0;
       for (const item of items) {
-        const meta = await importPdfBytes(item.bytes, {
-          fileName: item.fileName,
-          collection: activeCollection !== 'All' ? activeCollection : '',
-        });
-        if (meta.collection && !collections.includes(meta.collection)) {
-          addCollection(meta.collection);
+        try {
+          const meta = await importPdfBytes(item.bytes, {
+            fileName: item.fileName,
+            collection: activeCollection !== 'All' ? activeCollection : '',
+          });
+          if (meta.collection && !collections.includes(meta.collection)) {
+            addCollection(meta.collection);
+          }
+          upsertLibraryDoc(meta);
+          importedCount++;
+          showToast(`Added "${meta.title}"`);
+        } catch (err) {
+          showToast(`Could not open "${item.fileName}": ${String(err)}`);
         }
-        upsertLibraryDoc(meta);
-        showToast(`Added "${meta.title}"`);
       }
-    } catch (err) {
-      showToast(`Could not open PDF: ${String(err)}`);
+      if (importedCount > 1) {
+        showToast(`Imported ${importedCount} PDF documents`);
+      }
     } finally {
       setImporting(false);
       setDragActive(false);
@@ -104,17 +111,24 @@ export const ReadingDesk: React.FC = () => {
   };
 
   const handleFiles = async (files: FileList | null) => {
+    setDragActive(false);
     if (!files || files.length === 0) return;
     const payloads: { fileName: string; bytes: Uint8Array }[] = [];
+    let skipped = 0;
     for (const file of Array.from(files)) {
       if (
         !file.name.toLowerCase().endsWith('.pdf') &&
         file.type !== 'application/pdf'
       ) {
+        skipped++;
         continue;
       }
       const buf = await file.arrayBuffer();
       payloads.push({ fileName: file.name, bytes: new Uint8Array(buf) });
+    }
+    if (payloads.length === 0 && skipped > 0) {
+      showToast('Only PDF files (.pdf) can be imported onto your desk');
+      return;
     }
     await importPayloads(payloads);
   };
@@ -200,6 +214,7 @@ export const ReadingDesk: React.FC = () => {
           backgroundColor: 'var(--bg-chrome)',
           borderColor: 'var(--divider-hairline)',
           paddingTop: 'var(--safe-top)',
+          minHeight: 'calc(44px + var(--safe-top))',
         }}
       >
         <div className="flex items-center gap-2.5" {...dragProps}>
