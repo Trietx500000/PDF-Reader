@@ -39,7 +39,16 @@ export type EditToolId =
   | 'eraser';
 
 export type StampKind = 'check' | 'cross' | 'circle' | 'box' | 'date';
-export type TextFontChoice = 'sans' | 'mono' | 'serif';
+export type TextFontChoice =
+  | 'sans'
+  | 'mono'
+  | 'serif'
+  | 'stix'
+  | 'garamond'
+  | 'courier'
+  | 'patrick'
+  | 'caveat'
+  | 'shantell';
 
 export type CanvasElementKind =
   | 'text'

@@ -76,7 +76,7 @@ interface InkCanvasProps {
   widthPx: number;
   heightPx: number;
   isDarkPage?: boolean;
-  onEraseOtherAtPoint?: (normX: number, normY: number) => void;
+  onEraseOtherAtPoint?: (normX: number, normY: number, ensureRecorded: () => void) => void;
 }
 
 export const InkCanvas: React.FC<InkCanvasProps> = ({
@@ -94,7 +94,7 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
   onEraseOtherAtPoint,
 }) => {
   const addStroke = useFolioStore((s) => s.addStroke);
-  const removeStroke = useFolioStore((s) => s.removeStroke);
+  const removeStrokes = useFolioStore((s) => s.removeStrokes);
   const replacePageStrokes = useFolioStore((s) => s.replacePageStrokes);
   const translateStroke = useFolioStore((s) => s.translateStroke);
   const recordHistorySnapshot = useFolioStore((s) => s.recordHistorySnapshot);
@@ -107,6 +107,7 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
   const [draftPoints, setDraftPoints] = useState<[number, number, number][] | null>(null);
   const activePointerId = useRef<number | null>(null);
   const isErasing = useRef(false);
+  const eraserRecordedRef = useRef(false);
   const dragStrokeRef = useRef<{
     id: string;
     lastNx: number;
@@ -125,19 +126,34 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
     return [x, y, pressure];
   };
 
+  const ensureEraserRecorded = () => {
+    if (!eraserRecordedRef.current) {
+      recordHistorySnapshot(docHash);
+      eraserRecordedRef.current = true;
+    }
+  };
+
   const eraseAt = (nx: number, ny: number) => {
     const hitRadius = 0.024;
+    const currentPageStrokes = (
+      useFolioStore.getState().sidecars[docHash]?.strokes ?? strokes
+    ).filter((s) => s.pageId === pageId);
+
     if (eraserMode === 'whole') {
-      for (const st of strokes) {
-        const hit = st.points.some(([px, py]) => Math.hypot(px - nx, py - ny) < hitRadius);
-        if (hit) {
-          removeStroke(docHash, st.id);
+      const hitIds: string[] = [];
+      for (const st of currentPageStrokes) {
+        if (st.points.some(([px, py]) => Math.hypot(px - nx, py - ny) < hitRadius)) {
+          hitIds.push(st.id);
         }
+      }
+      if (hitIds.length > 0) {
+        ensureEraserRecorded();
+        removeStrokes(docHash, hitIds, false);
       }
     } else {
       let changed = false;
       const nextPageStrokes: InkStroke[] = [];
-      for (const st of strokes) {
+      for (const st of currentPageStrokes) {
         const segments: [number, number, number][][] = [];
         let current: [number, number, number][] = [];
         let hitAny = false;
@@ -164,9 +180,12 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
           });
         }
       }
-      if (changed) replacePageStrokes(docHash, pageId, nextPageStrokes);
+      if (changed) {
+        ensureEraserRecorded();
+        replacePageStrokes(docHash, pageId, nextPageStrokes, false);
+      }
     }
-    onEraseOtherAtPoint?.(nx, ny);
+    onEraseOtherAtPoint?.(nx, ny, ensureEraserRecorded);
   };
 
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -181,6 +200,7 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
     const pt = toNormalized(e);
     if (activeTool === 'eraser') {
       isErasing.current = true;
+      eraserRecordedRef.current = false;
       eraseAt(pt[0], pt[1]);
       return;
     }
@@ -229,6 +249,7 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
     if (activePointerId.current !== e.pointerId) return;
     activePointerId.current = null;
     isErasing.current = false;
+    eraserRecordedRef.current = false;
 
     if (!draftPoints || activeTool === 'eraser' || activeTool === 'none') {
       setDraftPoints(null);

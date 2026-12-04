@@ -20,6 +20,7 @@ import type {
   StampKind,
   StudyToolId,
   TextBoxItem,
+  TextFontChoice,
   WhiteoutItem,
 } from '@/types/folio';
 import {
@@ -71,6 +72,9 @@ interface FolioState {
   studyTool: StudyToolId;
   editTool: EditToolId;
   activeStamp: StampKind;
+  defaultTextFont: TextFontChoice;
+  defaultTextSizePt: number;
+  defaultTextColor: string | null;
   scratchpadOpen: boolean;
   tocOpen: boolean;
   comfortOpen: boolean;
@@ -123,33 +127,34 @@ interface FolioState {
   toggleBookmark: (docHash: string, pdfPageNum: number) => void;
 
   addHighlight: (docHash: string, item: HighlightItem) => void;
-  removeHighlight: (docHash: string, id: string) => void;
+  removeHighlight: (docHash: string, id: string, record?: boolean) => void;
   addStroke: (docHash: string, stroke: InkStroke) => void;
-  removeStroke: (docHash: string, id: string) => void;
-  replacePageStrokes: (docHash: string, pageId: string, strokes: InkStroke[]) => void;
+  removeStroke: (docHash: string, id: string, record?: boolean) => void;
+  removeStrokes: (docHash: string, ids: string[], record?: boolean) => void;
+  replacePageStrokes: (docHash: string, pageId: string, strokes: InkStroke[], record?: boolean) => void;
 
   recordHistorySnapshot: (docHash: string) => void;
   createDraftTextBox: (docHash: string, item: TextBoxItem) => void;
   discardIfEmptyTextBox: (docHash: string, id: string) => void;
   addTextBox: (docHash: string, item: TextBoxItem) => void;
   updateTextBox: (docHash: string, id: string, patch: Partial<TextBoxItem>, record?: boolean) => void;
-  removeTextBox: (docHash: string, id: string) => void;
+  removeTextBox: (docHash: string, id: string, record?: boolean) => void;
 
   addMathNode: (docHash: string, item: MathNodeItem) => void;
   updateMathNode: (docHash: string, id: string, patch: Partial<MathNodeItem>, record?: boolean) => void;
-  removeMathNode: (docHash: string, id: string) => void;
+  removeMathNode: (docHash: string, id: string, record?: boolean) => void;
 
   addNoteBox: (docHash: string, item: NoteBoxItem) => void;
   updateNoteBox: (docHash: string, id: string, patch: Partial<NoteBoxItem>, record?: boolean) => void;
-  removeNoteBox: (docHash: string, id: string) => void;
+  removeNoteBox: (docHash: string, id: string, record?: boolean) => void;
 
   addStamp: (docHash: string, item: StampItem) => void;
   updateStamp: (docHash: string, id: string, patch: Partial<StampItem>, record?: boolean) => void;
-  removeStamp: (docHash: string, id: string) => void;
+  removeStamp: (docHash: string, id: string, record?: boolean) => void;
 
   addWhiteout: (docHash: string, item: WhiteoutItem) => void;
   updateWhiteout: (docHash: string, id: string, patch: Partial<WhiteoutItem>, record?: boolean) => void;
-  removeWhiteout: (docHash: string, id: string) => void;
+  removeWhiteout: (docHash: string, id: string, record?: boolean) => void;
 
   addPastedImage: (docHash: string, item: PastedImageItem) => void;
   updatePastedImage: (docHash: string, id: string, patch: Partial<PastedImageItem>, record?: boolean) => void;
@@ -178,6 +183,11 @@ interface FolioState {
   setStudyTool: (tool: StudyToolId) => void;
   setEditTool: (tool: EditToolId) => void;
   setActiveStamp: (stamp: StampKind) => void;
+  setDefaultTextStyle: (patch: {
+    font?: TextFontChoice;
+    fontSizePt?: number;
+    color?: string | null;
+  }) => void;
   setScratchpadOpen: (open: boolean) => void;
   setTocOpen: (open: boolean) => void;
   setComfortOpen: (open: boolean) => void;
@@ -232,6 +242,9 @@ export const useFolioStore = create<FolioState>((set, get) => ({
   studyTool: 'fine',
   editTool: 'select',
   activeStamp: 'check',
+  defaultTextFont: 'sans',
+  defaultTextSizePt: 14,
+  defaultTextColor: null,
   scratchpadOpen: false,
   tocOpen: false,
   comfortOpen: false,
@@ -553,24 +566,48 @@ export const useFolioStore = create<FolioState>((set, get) => ({
 
   addHighlight: (docHash, item) =>
     get().mutateSidecar(docHash, (p) => ({ ...p, highlights: [...p.highlights, item] })),
-  removeHighlight: (docHash, id) =>
-    get().mutateSidecar(docHash, (p) => ({
-      ...p,
-      highlights: p.highlights.filter((h) => h.id !== id),
-    })),
+  removeHighlight: (docHash, id, record = true) =>
+    get().mutateSidecar(
+      docHash,
+      (p) => ({
+        ...p,
+        highlights: p.highlights.filter((h) => h.id !== id),
+      }),
+      record
+    ),
 
   addStroke: (docHash, stroke) =>
     get().mutateSidecar(docHash, (p) => ({ ...p, strokes: [...p.strokes, stroke] })),
-  removeStroke: (docHash, id) =>
-    get().mutateSidecar(docHash, (p) => ({
-      ...p,
-      strokes: p.strokes.filter((st) => st.id !== id),
-    })),
-  replacePageStrokes: (docHash, pageId, strokes) =>
-    get().mutateSidecar(docHash, (p) => ({
-      ...p,
-      strokes: [...p.strokes.filter((st) => st.pageId !== pageId), ...strokes],
-    })),
+  removeStroke: (docHash, id, record = true) =>
+    get().mutateSidecar(
+      docHash,
+      (p) => ({
+        ...p,
+        strokes: p.strokes.filter((st) => st.id !== id),
+      }),
+      record
+    ),
+  removeStrokes: (docHash, ids, record = true) => {
+    if (ids.length === 0) return;
+    const setIds = new Set(ids);
+    get().mutateSidecar(
+      docHash,
+      (p) => ({
+        ...p,
+        strokes: p.strokes.filter((st) => !setIds.has(st.id)),
+      }),
+      record
+    );
+  },
+  replacePageStrokes: (docHash, pageId, strokes, record = true) =>
+    get().mutateSidecar(
+      docHash,
+      (p) => ({
+        ...p,
+        strokes: [...p.strokes.filter((st) => st.pageId !== pageId), ...strokes],
+      }),
+      record
+    ),
 
   recordHistorySnapshot: (docHash) => {
     const s = get();
@@ -659,11 +696,15 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       record
     );
   },
-  removeTextBox: (docHash, id) =>
-    get().mutateSidecar(docHash, (p) => ({
-      ...p,
-      textBoxes: p.textBoxes.filter((tb) => tb.id !== id),
-    })),
+  removeTextBox: (docHash, id, record = true) =>
+    get().mutateSidecar(
+      docHash,
+      (p) => ({
+        ...p,
+        textBoxes: p.textBoxes.filter((tb) => tb.id !== id),
+      }),
+      record
+    ),
 
   addMathNode: (docHash, item) =>
     get().mutateSidecar(docHash, (p) => ({ ...p, mathNodes: [...p.mathNodes, item] })),
@@ -676,11 +717,15 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       }),
       record
     ),
-  removeMathNode: (docHash, id) =>
-    get().mutateSidecar(docHash, (p) => ({
-      ...p,
-      mathNodes: p.mathNodes.filter((m) => m.id !== id),
-    })),
+  removeMathNode: (docHash, id, record = true) =>
+    get().mutateSidecar(
+      docHash,
+      (p) => ({
+        ...p,
+        mathNodes: p.mathNodes.filter((m) => m.id !== id),
+      }),
+      record
+    ),
 
   addNoteBox: (docHash, item) =>
     get().mutateSidecar(docHash, (p) => ({ ...p, noteBoxes: [...p.noteBoxes, item] })),
@@ -693,11 +738,15 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       }),
       record
     ),
-  removeNoteBox: (docHash, id) =>
-    get().mutateSidecar(docHash, (p) => ({
-      ...p,
-      noteBoxes: p.noteBoxes.filter((n) => n.id !== id),
-    })),
+  removeNoteBox: (docHash, id, record = true) =>
+    get().mutateSidecar(
+      docHash,
+      (p) => ({
+        ...p,
+        noteBoxes: p.noteBoxes.filter((n) => n.id !== id),
+      }),
+      record
+    ),
 
   addStamp: (docHash, item) =>
     get().mutateSidecar(docHash, (p) => ({ ...p, stamps: [...p.stamps, item] })),
@@ -710,11 +759,15 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       }),
       record
     ),
-  removeStamp: (docHash, id) =>
-    get().mutateSidecar(docHash, (p) => ({
-      ...p,
-      stamps: p.stamps.filter((st) => st.id !== id),
-    })),
+  removeStamp: (docHash, id, record = true) =>
+    get().mutateSidecar(
+      docHash,
+      (p) => ({
+        ...p,
+        stamps: p.stamps.filter((st) => st.id !== id),
+      }),
+      record
+    ),
 
   addWhiteout: (docHash, item) =>
     get().mutateSidecar(docHash, (p) => ({ ...p, whiteouts: [...p.whiteouts, item] })),
@@ -727,11 +780,15 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       }),
       record
     ),
-  removeWhiteout: (docHash, id) =>
-    get().mutateSidecar(docHash, (p) => ({
-      ...p,
-      whiteouts: p.whiteouts.filter((w) => w.id !== id),
-    })),
+  removeWhiteout: (docHash, id, record = true) =>
+    get().mutateSidecar(
+      docHash,
+      (p) => ({
+        ...p,
+        whiteouts: p.whiteouts.filter((w) => w.id !== id),
+      }),
+      record
+    ),
 
   addPastedImage: (docHash, item) =>
     get().mutateSidecar(docHash, (p) => ({ ...p, images: [...p.images, item] })),
@@ -1095,6 +1152,13 @@ export const useFolioStore = create<FolioState>((set, get) => ({
   setStudyTool: (studyTool) => set({ studyTool, selectedElement: null, selectedTextBoxId: null }),
   setEditTool: (editTool) => set({ editTool, selectedTextBoxId: null, selectedElement: null }),
   setActiveStamp: (activeStamp) => set({ activeStamp }),
+  setDefaultTextStyle: (patch) =>
+    set((s) => ({
+      defaultTextFont: patch.font ?? s.defaultTextFont,
+      defaultTextSizePt: patch.fontSizePt ?? s.defaultTextSizePt,
+      defaultTextColor:
+        patch.color !== undefined ? patch.color : s.defaultTextColor,
+    })),
   setScratchpadOpen: (scratchpadOpen) => set({ scratchpadOpen }),
   setTocOpen: (tocOpen) => set({ tocOpen }),
   setComfortOpen: (comfortOpen) => set({ comfortOpen }),

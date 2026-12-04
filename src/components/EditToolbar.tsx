@@ -17,8 +17,9 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import type { EditToolId, StampKind } from '@/types/folio';
+import type { EditToolId, StampKind, TextBoxItem } from '@/types/folio';
 import { useFolioStore } from '@/store/useFolioStore';
+import { TextStyleControls } from '@/components/TextStyleControls';
 
 interface EditToolbarProps {
   onInsertImageFile: (file: File) => void;
@@ -38,6 +39,15 @@ export const EditToolbar: React.FC<EditToolbarProps> = ({ onInsertImageFile }) =
   const setEditTool = useFolioStore((s) => s.setEditTool);
   const activeStamp = useFolioStore((s) => s.activeStamp);
   const setActiveStamp = useFolioStore((s) => s.setActiveStamp);
+  const activeDocHash = useFolioStore((s) => s.activeDocHash);
+  const sidecars = useFolioStore((s) => s.sidecars);
+  const selectedElement = useFolioStore((s) => s.selectedElement);
+  const defaultTextFont = useFolioStore((s) => s.defaultTextFont);
+  const defaultTextSizePt = useFolioStore((s) => s.defaultTextSizePt);
+  const defaultTextColor = useFolioStore((s) => s.defaultTextColor);
+  const setDefaultTextStyle = useFolioStore((s) => s.setDefaultTextStyle);
+  const updateTextBox = useFolioStore((s) => s.updateTextBox);
+  const getActiveInkColor = useFolioStore((s) => s.getActiveInkColor);
   const setPageOrganizerOpen = useFolioStore((s) => s.setPageOrganizerOpen);
   const undo = useFolioStore((s) => s.undo);
   const redo = useFolioStore((s) => s.redo);
@@ -48,6 +58,25 @@ export const EditToolbar: React.FC<EditToolbarProps> = ({ onInsertImageFile }) =
   const imageInputRef = useRef<HTMLInputElement>(null);
 
   if (mode !== 'edit') return null;
+
+  const selectedTextBox =
+    activeDocHash && selectedElement?.kind === 'text'
+      ? sidecars[activeDocHash]?.textBoxes.find((tb) => tb.id === selectedElement.id)
+      : undefined;
+  const showTextStyleBar = editTool === 'text' || Boolean(selectedTextBox);
+  const activeFont = selectedTextBox?.font ?? defaultTextFont;
+  const activeFontSize = selectedTextBox?.fontSizePt ?? defaultTextSizePt;
+  const activeTextColor =
+    selectedTextBox?.color ?? defaultTextColor ?? getActiveInkColor('pen');
+
+  const handleTextStyleChange = (
+    patch: Partial<Pick<TextBoxItem, 'font' | 'fontSizePt' | 'color'>>
+  ) => {
+    setDefaultTextStyle(patch);
+    if (activeDocHash && selectedTextBox) {
+      updateTextBox(activeDocHash, selectedTextBox.id, patch, true);
+    }
+  };
 
   const tools: {
     id: EditToolId | 'pages';
@@ -146,6 +175,38 @@ export const EditToolbar: React.FC<EditToolbarProps> = ({ onInsertImageFile }) =
       className="hidden md:block fixed left-1/2 -translate-x-1/2 z-30 max-w-[96vw]"
       style={{ bottom: 'calc(16px + var(--safe-bottom))' }}
     >
+      {/* Floating Text Style Bar (Font, Size, Ink) when Text tool active or a text box is selected */}
+      {showTextStyleBar && (
+        <div
+          data-text-style-control="true"
+          onMouseDown={(e) => {
+            const tag = (e.target as HTMLElement).tagName;
+            if (tag !== 'SELECT' && tag !== 'OPTION') e.preventDefault();
+          }}
+          onPointerDown={(e) => e.stopPropagation()}
+          className="mb-2 mx-auto w-fit flex items-center gap-1.5 px-2.5 py-1 border folio-tray-shadow folio-radius-ui"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-ink)',
+          }}
+        >
+          <span
+            className="text-[11px] font-medium pr-1"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            Font
+          </span>
+          <TextStyleControls
+            font={activeFont}
+            fontSizePt={activeFontSize}
+            color={activeTextColor}
+            onChange={handleTextStyleChange}
+            ariaLabelPrefix="Edit toolbar"
+          />
+        </div>
+      )}
+
       {/* Floating Stamp Picker */}
       {stampPickerOpen && editTool === 'stamp' && (
         <div

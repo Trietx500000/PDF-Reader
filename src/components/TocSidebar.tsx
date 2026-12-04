@@ -22,26 +22,42 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
   const sidecar = useFolioStore((s) => s.sidecars[docHash]);
 
   const [tab, setTab] = useState<'thumbs' | 'outline' | 'bookmarks'>('thumbs');
-  const [thumbs, setThumbs] = useState<Record<number, string>>({});
-  const [outline, setOutline] = useState<PdfOutlineEntry[]>([]);
+  const [thumbState, setThumbState] = useState<{ docHash: string; urls: Record<number, string> }>({
+    docHash,
+    urls: {},
+  });
+  const [outlineState, setOutlineState] = useState<{
+    docHash: string;
+    entries: PdfOutlineEntry[];
+  }>({ docHash, entries: [] });
 
   useEffect(() => {
     if (!tocOpen) return;
     let cancelled = false;
     void pdfEngine.getOutline(docHash).then((entries) => {
-      if (!cancelled) setOutline(entries);
+      if (!cancelled) setOutlineState({ docHash, entries });
     });
 
-    // Progressive thumbnail generation for PDF pages
+    // Progressive thumbnail generation scoped to active docHash so doc switching never shows stale thumbs
     const loadThumbs = async () => {
+      const urls: Record<number, string> =
+        thumbState.docHash === docHash ? { ...thumbState.urls } : {};
+      if (thumbState.docHash !== docHash) {
+        setThumbState({ docHash, urls: {} });
+      }
       for (const entry of pageEntries) {
         if (cancelled) break;
         if (entry.kind === 'pdf' && entry.pdfPageIndex !== undefined) {
           const pNum = entry.pdfPageIndex + 1;
-          if (!thumbs[pNum]) {
+          if (!urls[pNum]) {
             const url = await pdfEngine.renderThumbnail(docHash, pNum, 130);
             if (!cancelled && url) {
-              setThumbs((prev) => ({ ...prev, [pNum]: url }));
+              urls[pNum] = url;
+              setThumbState((prev) =>
+                prev.docHash === docHash
+                  ? { docHash, urls: { ...prev.urls, [pNum]: url } }
+                  : { docHash, urls: { [pNum]: url } }
+              );
             }
           }
         }
@@ -55,6 +71,8 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
 
   if (!tocOpen) return null;
 
+  const thumbs = thumbState.docHash === docHash ? thumbState.urls : {};
+  const outline = outlineState.docHash === docHash ? outlineState.entries : [];
   const bookmarks = sidecar?.bookmarks ?? [];
 
   return (

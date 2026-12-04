@@ -36,6 +36,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
   const setPendingSearchJump = useFolioStore((s) => s.setPendingSearchJump);
 
   const [containerWidth, setContainerWidth] = useState<number>(860);
+  const [inViewPages, setInViewPages] = useState<Set<number>>(() => new Set([1, 2]));
   const [selectionInfo, setSelectionInfo] = useState<{
     x: number;
     y: number;
@@ -147,6 +148,53 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     }
   };
 
+  // Always keep pages near/inside the viewport rendered at full resolution via IntersectionObserver
+  useEffect(() => {
+    const root = scrollContainerRef.current;
+    if (!root) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        setInViewPages((prev) => {
+          let changed = false;
+          const next = new Set(prev);
+          for (const entry of entries) {
+            const num = Number((entry.target as HTMLElement).dataset.pageNum);
+            if (!Number.isFinite(num) || num < 1) continue;
+            if (entry.isIntersecting) {
+              if (!next.has(num)) {
+                next.add(num);
+                changed = true;
+              }
+            } else if (next.has(num)) {
+              next.delete(num);
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      },
+      { root, rootMargin: '400px 0px', threshold: 0.01 }
+    );
+    const els = root.querySelectorAll<HTMLElement>('[data-page-num]');
+    els.forEach((el) => io.observe(el));
+    return () => io.disconnect();
+  }, [scrollContainerRef, docHash, pageEntries.length, isSinglePage, isSpread]);
+
+  // Keep currentPage synchronized with what is actually visible when returning to continuous scroll
+  const prevPaginatedRef = useRef(isSinglePage || isSpread);
+  useEffect(() => {
+    const wasPaginated = prevPaginatedRef.current;
+    prevPaginatedRef.current = isSinglePage || isSpread;
+    if (wasPaginated && !isSinglePage && !isSpread && scrollContainerRef.current) {
+      const target = scrollContainerRef.current.querySelector<HTMLElement>(
+        `[data-page-num="${currentPage}"]`
+      );
+      if (target) {
+        target.scrollIntoView({ behavior: 'auto', block: 'start' });
+      }
+    }
+  }, [isSinglePage, isSpread, currentPage, scrollContainerRef]);
+
   // Ctrl+Wheel smooth zoom
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (!e.ctrlKey && !e.metaKey) return;
@@ -217,7 +265,10 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
           {visibleEntries.map(({ entry, visualNum }) => {
             if (!entry) return null;
             const shouldRenderFull =
-              isSinglePage || isSpread || Math.abs(visualNum - currentPage) <= 1;
+              isSinglePage ||
+              isSpread ||
+              inViewPages.has(visualNum) ||
+              Math.abs(visualNum - currentPage) <= 1;
 
             const searchHighlightQuery =
               pendingSearchJump &&

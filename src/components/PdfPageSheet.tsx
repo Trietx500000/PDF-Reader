@@ -19,6 +19,7 @@ import type {
 import { pdfEngine, type TextLayerSpan } from '@/lib/pdfEngine';
 import { computePageFilterStyle } from '@/lib/themes';
 import { renderLatexOnly } from '@/lib/mathRender';
+import { resolveTextFontFamily } from '@/lib/textFonts';
 import { useFolioStore } from '@/store/useFolioStore';
 import { InkCanvas } from '@/components/InkCanvas';
 import { NoteOverlay } from '@/components/NoteOverlay';
@@ -174,6 +175,10 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
   const addFormulaPeek = useFolioStore((s) => s.addFormulaPeek);
   const duplicateElement = useFolioStore((s) => s.duplicateElement);
   const showToast = useFolioStore((s) => s.showToast);
+  const defaultTextFont = useFolioStore((s) => s.defaultTextFont);
+  const defaultTextSizePt = useFolioStore((s) => s.defaultTextSizePt);
+  const defaultTextColor = useFolioStore((s) => s.defaultTextColor);
+  const setDefaultTextStyle = useFolioStore((s) => s.setDefaultTextStyle);
 
   const sheetRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -202,12 +207,15 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
     (mode === 'study' && studyTool === 'select');
 
   // Auto-discard empty draft boxes if user switches tool/mode away from active text
+  const prevEditToolRef = useRef(editTool);
   useEffect(() => {
-    if (mode !== 'edit' && editingTextId) {
+    const switchedTool = prevEditToolRef.current !== editTool;
+    prevEditToolRef.current = editTool;
+    if ((mode !== 'edit' || switchedTool) && editingTextId) {
       discardIfEmptyTextBox(docHash, editingTextId);
       setEditingTextId(null);
     }
-  }, [mode, editingTextId, discardIfEmptyTextBox, docHash]);
+  }, [mode, editTool, editingTextId, discardIfEmptyTextBox, docHash]);
 
   useEffect(() => {
     let cancelled = false;
@@ -275,26 +283,39 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
       .getPropertyValue('--ink-homework')
       .trim() || '#1E3A8A';
 
-  const handleEraseNonStrokeAt = (nx: number, ny: number) => {
+  const handleEraseNonStrokeAt = (
+    nx: number,
+    ny: number,
+    ensureRecorded: () => void
+  ) => {
     for (const st of stamps) {
-      if (Math.hypot(st.x - nx, st.y - ny) < 0.04) removeStamp(docHash, st.id);
+      if (Math.hypot(st.x - nx, st.y - ny) < 0.04) {
+        ensureRecorded();
+        removeStamp(docHash, st.id, false);
+      }
     }
     for (const wo of whiteouts) {
       if (nx >= wo.x && nx <= wo.x + wo.width && ny >= wo.y && ny <= wo.y + wo.height) {
-        removeWhiteout(docHash, wo.id);
+        ensureRecorded();
+        removeWhiteout(docHash, wo.id, false);
       }
     }
     for (const tb of textBoxes) {
       if (nx >= tb.x && nx <= tb.x + tb.width && Math.abs(ny - tb.y) < 0.06) {
-        removeTextBox(docHash, tb.id);
+        ensureRecorded();
+        removeTextBox(docHash, tb.id, false);
       }
     }
     for (const mn of mathNodes) {
-      if (Math.hypot(mn.x - nx, mn.y - ny) < 0.08) removeMathNode(docHash, mn.id);
+      if (Math.hypot(mn.x - nx, mn.y - ny) < 0.08) {
+        ensureRecorded();
+        removeMathNode(docHash, mn.id, false);
+      }
     }
     for (const hi of highlights) {
       if (hi.rects.some((r) => nx >= r.x && nx <= r.x + r.width && ny >= r.y && ny <= r.y + r.height)) {
-        removeHighlight(docHash, hi.id);
+        ensureRecorded();
+        removeHighlight(docHash, hi.id, false);
       }
     }
   };
@@ -361,6 +382,10 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
     }
 
     if (editTool === 'select') {
+      if (editingTextId) {
+        discardIfEmptyTextBox(docHash, editingTextId);
+        setEditingTextId(null);
+      }
       setSelectedElement(null);
       setEditingMathId(null);
       return;
@@ -399,9 +424,9 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
         y: Math.min(0.92, snapped.y),
         width: 0.34,
         text: '',
-        font: 'sans',
-        fontSizePt: 14,
-        color: homeworkBlue,
+        font: defaultTextFont,
+        fontSizePt: defaultTextSizePt,
+        color: defaultTextColor ?? homeworkBlue,
         snappedBaseline: snapped.snapped,
         createdAt: Date.now(),
       };
@@ -800,16 +825,29 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
               }}
               onStartEdit={() => {
                 setSelectedElement({ kind: 'text', id: tb.id, pageId });
-                setEditingTextId(tb.id);
+                if (mode === 'edit') {
+                  setEditingTextId(tb.id);
+                }
               }}
               onBlurEmptyCheck={() => {
                 discardIfEmptyTextBox(docHash, tb.id);
                 if (editingTextId === tb.id) setEditingTextId(null);
               }}
               onStartDrag={() => recordHistorySnapshot(docHash)}
-              onUpdate={(patch, record = false) =>
-                updateTextBox(docHash, tb.id, patch, record)
-              }
+              onUpdate={(patch, record = false) => {
+                if (
+                  patch.font !== undefined ||
+                  patch.fontSizePt !== undefined ||
+                  patch.color !== undefined
+                ) {
+                  setDefaultTextStyle({
+                    font: patch.font,
+                    fontSizePt: patch.fontSizePt,
+                    color: patch.color,
+                  });
+                }
+                updateTextBox(docHash, tb.id, patch, record);
+              }}
               onConvertToMath={() => {
                 const latex = tb.text.trim() || 'x = 1';
                 const mathId = `math-${Date.now()}`;
@@ -952,13 +990,15 @@ const EditableTextBox: React.FC<EditableTextBoxProps> = ({
   onDelete,
   onContextMenu,
 }) => {
-  const fontFamily =
-    textBox.font === 'mono'
-      ? 'var(--font-mono)'
-      : textBox.font === 'serif'
-      ? "'Literata', Georgia, serif"
-      : 'var(--font-ui)';
+  const fontFamily = resolveTextFontFamily(textBox.font);
   const scaledFontPx = textBox.fontSizePt * (pageWidthPx / 760);
+
+  const justDraggedRef = useRef(false);
+  const cleanupDragRef = useRef<(() => void) | null>(null);
+  const onStartDragRef = useRef(onStartDrag);
+  const onUpdateRef = useRef(onUpdate);
+  onStartDragRef.current = onStartDrag;
+  onUpdateRef.current = onUpdate;
 
   const dragRef = useRef<{
     mode: 'move' | 'resize';
@@ -970,6 +1010,42 @@ const EditableTextBox: React.FC<EditableTextBoxProps> = ({
     recorded: boolean;
   } | null>(null);
 
+  useEffect(() => () => cleanupDragRef.current?.(), []);
+
+  const endDrag = () => {
+    cleanupDragRef.current?.();
+    cleanupDragRef.current = null;
+    dragRef.current = null;
+    if (justDraggedRef.current) {
+      setTimeout(() => {
+        justDraggedRef.current = false;
+      }, 120);
+    }
+  };
+
+  const applyDragPoint = (clientX: number, clientY: number) => {
+    if (!dragRef.current || !sheetRef.current) return;
+    if (Math.hypot(clientX - dragRef.current.sx, clientY - dragRef.current.sy) < 3) return;
+    const rect = sheetRef.current.getBoundingClientRect();
+    const dx = (clientX - dragRef.current.sx) / Math.max(1, rect.width);
+    const dy = (clientY - dragRef.current.sy) / Math.max(1, rect.height);
+    justDraggedRef.current = true;
+    if (!dragRef.current.recorded) {
+      onStartDragRef.current();
+      dragRef.current.recorded = true;
+    }
+    if (dragRef.current.mode === 'move') {
+      onUpdateRef.current({
+        x: Math.max(0.01, Math.min(0.9, dragRef.current.ox + dx)),
+        y: Math.max(0.01, Math.min(0.94, dragRef.current.oy + dy)),
+      });
+    } else {
+      onUpdateRef.current({
+        width: Math.max(0.12, Math.min(0.88, dragRef.current.ow + dx)),
+      });
+    }
+  };
+
   const beginDrag = (e: React.PointerEvent, mode: 'move' | 'resize') => {
     if (!interactive) return;
     e.stopPropagation();
@@ -977,8 +1053,14 @@ const EditableTextBox: React.FC<EditableTextBoxProps> = ({
       onDelete();
       return;
     }
+    cleanupDragRef.current?.();
+    justDraggedRef.current = false;
     onSelect();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Synthetic pointer events may not support capture
+    }
     dragRef.current = {
       mode,
       sx: e.clientX,
@@ -988,32 +1070,17 @@ const EditableTextBox: React.FC<EditableTextBoxProps> = ({
       ow: textBox.width,
       recorded: false,
     };
-  };
 
-  const handleMove = (e: React.PointerEvent) => {
-    if (!dragRef.current || !sheetRef.current) return;
-    const rect = sheetRef.current.getBoundingClientRect();
-    const dx = (e.clientX - dragRef.current.sx) / Math.max(1, rect.width);
-    const dy = (e.clientY - dragRef.current.sy) / Math.max(1, rect.height);
-    if (Math.hypot(dx, dy) < 0.002) return;
-    if (!dragRef.current.recorded) {
-      onStartDrag();
-      dragRef.current.recorded = true;
-    }
-    if (dragRef.current.mode === 'move') {
-      onUpdate({
-        x: Math.max(0.01, Math.min(0.9, dragRef.current.ox + dx)),
-        y: Math.max(0.01, Math.min(0.94, dragRef.current.oy + dy)),
-      });
-    } else {
-      onUpdate({
-        width: Math.max(0.12, Math.min(0.88, dragRef.current.ow + dx)),
-      });
-    }
-  };
-
-  const endDrag = () => {
-    dragRef.current = null;
+    const onWindowMove = (ev: PointerEvent) => applyDragPoint(ev.clientX, ev.clientY);
+    const onWindowEnd = () => endDrag();
+    window.addEventListener('pointermove', onWindowMove);
+    window.addEventListener('pointerup', onWindowEnd);
+    window.addEventListener('pointercancel', onWindowEnd);
+    cleanupDragRef.current = () => {
+      window.removeEventListener('pointermove', onWindowMove);
+      window.removeEventListener('pointerup', onWindowEnd);
+      window.removeEventListener('pointercancel', onWindowEnd);
+    };
   };
 
   return (
@@ -1032,8 +1099,7 @@ const EditableTextBox: React.FC<EditableTextBoxProps> = ({
           onSelect();
         }
       }}
-      onPointerMove={handleMove}
-      onPointerUp={endDrag}
+      onPointerCancel={endDrag}
       onDoubleClick={(e) => {
         if (!interactive) return;
         e.stopPropagation();
@@ -1042,7 +1108,7 @@ const EditableTextBox: React.FC<EditableTextBoxProps> = ({
       onClick={(e) => {
         if (!interactive) return;
         e.stopPropagation();
-        if (!editing && textBox.text === '') onStartEdit();
+        if (!editing && !justDraggedRef.current && textBox.text === '') onStartEdit();
       }}
       onContextMenu={(e) => {
         if (!interactive) return;
@@ -1050,7 +1116,7 @@ const EditableTextBox: React.FC<EditableTextBoxProps> = ({
         e.stopPropagation();
         onContextMenu(e.clientX, e.clientY);
       }}
-      className="absolute z-20 group"
+      className={`absolute ${selected ? 'z-30' : 'z-20'} group`}
       style={{
         left: `${textBox.x * 100}%`,
         top: `${textBox.y * 100}%`,
@@ -1061,6 +1127,7 @@ const EditableTextBox: React.FC<EditableTextBoxProps> = ({
           : '1px solid transparent',
         borderRadius: '3px',
         cursor: interactive && !editing ? 'move' : 'text',
+        touchAction: interactive && !editing ? 'none' : 'auto',
       }}
     >
       {/* Clamped Contextual Mini-Toolbar while selected/editing */}
@@ -1078,14 +1145,14 @@ const EditableTextBox: React.FC<EditableTextBoxProps> = ({
       {selected && (
         <button
           type="button"
+          onMouseDown={(e) => e.preventDefault()}
           onPointerDown={(e) => beginDrag(e, 'move')}
-          onPointerMove={handleMove}
-          onPointerUp={endDrag}
           className="absolute -top-2.5 left-1/2 -translate-x-1/2 px-1.5 h-3.5 flex items-center justify-center border folio-radius-ui cursor-grab active:cursor-grabbing z-30"
           style={{
             backgroundColor: 'var(--bg-surface)',
             borderColor: 'var(--border-subtle)',
             color: 'var(--accent)',
+            touchAction: 'none',
           }}
           title="Drag to move"
           aria-label="Drag text box"
@@ -1102,8 +1169,10 @@ const EditableTextBox: React.FC<EditableTextBoxProps> = ({
           placeholder="Type answer…"
           onPointerDown={(e) => e.stopPropagation()}
           onFocus={onStartEdit}
-          onBlur={() => {
+          onBlur={(e) => {
             if (Date.now() - textBox.createdAt < 180) return;
+            const related = e.relatedTarget as HTMLElement | null;
+            if (related?.closest?.('[data-text-style-control="true"]')) return;
             onBlurEmptyCheck();
           }}
           onKeyDown={(e) => {
@@ -1123,9 +1192,9 @@ const EditableTextBox: React.FC<EditableTextBoxProps> = ({
       ) : (
         <div
           onClick={(e) => {
-            if (!interactive) return;
+            if (!interactive || justDraggedRef.current) return;
             e.stopPropagation();
-            onStartEdit();
+            if (!selected) onSelect();
           }}
           className="px-1.5 py-0.5 leading-snug whitespace-pre-wrap break-words"
           style={{
@@ -1142,13 +1211,13 @@ const EditableTextBox: React.FC<EditableTextBoxProps> = ({
       {/* 6px Corner Width Resize Handle */}
       {selected && (
         <div
+          onMouseDown={(e) => e.preventDefault()}
           onPointerDown={(e) => beginDrag(e, 'resize')}
-          onPointerMove={handleMove}
-          onPointerUp={endDrag}
           className="absolute -bottom-1 -right-1 w-[7px] h-[7px] rounded-[1px] cursor-ew-resize z-30"
           style={{
             backgroundColor: 'var(--bg-paper)',
             border: '1.5px solid var(--accent)',
+            touchAction: 'none',
           }}
           title="Resize width"
         />
@@ -1204,6 +1273,13 @@ const MathNodeOverlay: React.FC<MathNodeOverlayProps> = ({
     oy: number;
     recorded: boolean;
   } | null>(null);
+  const cleanupDragRef = useRef<(() => void) | null>(null);
+  const onStartDragRef = useRef(onStartDrag);
+  const onChangeRef = useRef(onChange);
+  onStartDragRef.current = onStartDrag;
+  onChangeRef.current = onChange;
+
+  useEffect(() => () => cleanupDragRef.current?.(), []);
 
   return (
     <div
@@ -1217,7 +1293,12 @@ const MathNodeOverlay: React.FC<MathNodeOverlayProps> = ({
         }
         onSelect();
         if (isEditing) return;
-        e.currentTarget.setPointerCapture(e.pointerId);
+        cleanupDragRef.current?.();
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // Synthetic pointer events may not support capture
+        }
         dragRef.current = {
           sx: e.clientX,
           sy: e.clientY,
@@ -1225,24 +1306,34 @@ const MathNodeOverlay: React.FC<MathNodeOverlayProps> = ({
           oy: node.y,
           recorded: false,
         };
-      }}
-      onPointerMove={(e) => {
-        if (!dragRef.current || !sheetRef.current) return;
-        const rect = sheetRef.current.getBoundingClientRect();
-        const dx = (e.clientX - dragRef.current.sx) / Math.max(1, rect.width);
-        const dy = (e.clientY - dragRef.current.sy) / Math.max(1, rect.height);
-        if (Math.hypot(dx, dy) < 0.002) return;
-        if (!dragRef.current.recorded) {
-          onStartDrag();
-          dragRef.current.recorded = true;
-        }
-        onChange({
-          x: Math.max(0.01, Math.min(0.9, dragRef.current.ox + dx)),
-          y: Math.max(0.01, Math.min(0.92, dragRef.current.oy + dy)),
-        });
-      }}
-      onPointerUp={() => {
-        dragRef.current = null;
+        const onWindowMove = (ev: PointerEvent) => {
+          if (!dragRef.current || !sheetRef.current) return;
+          if (Math.hypot(ev.clientX - dragRef.current.sx, ev.clientY - dragRef.current.sy) < 3) {
+            return;
+          }
+          const rect = sheetRef.current.getBoundingClientRect();
+          const dx = (ev.clientX - dragRef.current.sx) / Math.max(1, rect.width);
+          const dy = (ev.clientY - dragRef.current.sy) / Math.max(1, rect.height);
+          if (!dragRef.current.recorded) {
+            onStartDragRef.current();
+            dragRef.current.recorded = true;
+          }
+          onChangeRef.current({
+            x: Math.max(0.01, Math.min(0.9, dragRef.current.ox + dx)),
+            y: Math.max(0.01, Math.min(0.92, dragRef.current.oy + dy)),
+          });
+        };
+        const stopDrag = () => {
+          dragRef.current = null;
+          window.removeEventListener('pointermove', onWindowMove);
+          window.removeEventListener('pointerup', stopDrag);
+          window.removeEventListener('pointercancel', stopDrag);
+          cleanupDragRef.current = null;
+        };
+        cleanupDragRef.current = stopDrag;
+        window.addEventListener('pointermove', onWindowMove);
+        window.addEventListener('pointerup', stopDrag);
+        window.addEventListener('pointercancel', stopDrag);
       }}
       onDoubleClick={(e) => {
         if (!editable) return;
@@ -1255,7 +1346,7 @@ const MathNodeOverlay: React.FC<MathNodeOverlayProps> = ({
         e.stopPropagation();
         onContextMenu(e.clientX, e.clientY);
       }}
-      className="absolute z-20 group"
+      className={`absolute ${selected ? 'z-30' : 'z-20'} group`}
       style={{
         left: `${node.x * 100}%`,
         top: `${node.y * 100}%`,
@@ -1263,6 +1354,7 @@ const MathNodeOverlay: React.FC<MathNodeOverlayProps> = ({
         border: selected && !isEditing ? '1px solid var(--accent)' : '1px solid transparent',
         borderRadius: '3px',
         cursor: editable && !isEditing ? 'move' : 'default',
+        touchAction: editable && !isEditing ? 'none' : 'auto',
       }}
     >
       {isEditing ? (

@@ -95,8 +95,8 @@ export const ScratchpadDrawer: React.FC<ScratchpadDrawerProps> = ({ docHash }) =
             style={{
               bottom:
                 mode === 'study'
-                  ? 'calc(116px + var(--safe-bottom))'
-                  : 'calc(124px + var(--safe-bottom))',
+                  ? 'calc(130px + var(--safe-bottom))'
+                  : 'calc(134px + var(--safe-bottom))',
               backgroundColor: 'var(--bg-surface)',
               borderColor: 'var(--border-subtle)',
               color: 'var(--text-muted)',

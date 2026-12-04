@@ -75,7 +75,7 @@ export default defineConfig({
             options: {
               cacheName: 'google-fonts-webfonts',
               expiration: {
-                maxEntries: 30,
+                maxEntries: 100,
                 maxAgeSeconds: 60 * 60 * 24 * 365,
               },
               cacheableResponse: {

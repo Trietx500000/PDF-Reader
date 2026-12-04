@@ -5,11 +5,13 @@ import type {
   InkStroke,
   PageEntry,
   PaperTemplateId,
+  TextFontChoice,
 } from '@/types/folio';
 import { loadDocumentBinary } from '@/lib/storage';
 import { saveExportedPdf } from '@/lib/fileBridge';
 import { renderStrokeSvgPath } from '@/components/InkCanvas';
 import { renderLatexOnly, renderMarkdownWithKatex } from '@/lib/mathRender';
+import { resolveExportFontFamily, shouldRasterizeStyledFont } from '@/lib/textFonts';
 
 function hexToRgb01(hex: string): { r: number; g: number; b: number } {
   const clean = typeof hex === 'string' ? hex.replace('#', '').trim() : '';
@@ -44,18 +46,14 @@ async function rasterizePlainTextToPng(
   text: string,
   color: string,
   fontSizePt: number,
-  fontKind: 'sans' | 'serif' | 'mono',
+  fontKind: TextFontChoice,
   maxWidthPt: number
 ): Promise<{ png: Uint8Array; widthPt: number; heightPt: number } | null> {
   if (typeof document === 'undefined') return null;
   try {
     const widthPx = Math.max(80, Math.round(maxWidthPt));
-    const fontFamily =
-      fontKind === 'mono'
-        ? "'JetBrains Mono', monospace"
-        : fontKind === 'serif'
-        ? "'Times New Roman', serif"
-        : "system-ui, -apple-system, 'Segoe UI', sans-serif";
+    const fontFamily = resolveExportFontFamily(fontKind);
+    await document.fonts?.load?.(`${fontSizePt}px ${fontFamily}`).catch(() => {});
     const scale = 2;
     const lineHeight = Math.max(12, Math.round(fontSizePt * 1.32));
 
@@ -122,7 +120,7 @@ async function drawTextSafe(
     topY: number;
     size: number;
     font: PDFFont;
-    fontKind: 'sans' | 'serif' | 'mono';
+    fontKind: TextFontChoice;
     colorHex: string;
     maxWidth: number;
     lineHeight: number;
@@ -137,7 +135,7 @@ async function drawTextSafe(
   }
 
   const c = hexToRgb01(opts.colorHex);
-  if (canEncode) {
+  if (canEncode && !shouldRasterizeStyledFont(opts.fontKind)) {
     outPage.drawText(normalizedText, {
       x: opts.x,
       y: opts.topY - opts.size,
@@ -150,7 +148,7 @@ async function drawTextSafe(
     return;
   }
 
-  // Non-WinAnsi Unicode (Vietnamese, CJK, math symbols, emoji): rasterize crisp 2x PNG onto PDF
+  // Non-WinAnsi Unicode or custom web fonts (handwriting, typewriter, EB Garamond, STIX): rasterize 2x PNG onto PDF
   const pngText = await rasterizePlainTextToPng(
     normalizedText,
     opts.colorHex,
@@ -551,11 +549,15 @@ export async function buildFlattenedPdfBytes(
       }
     }
 
-    // 6. Typed Text Boxes (Unicode-safe)
+    // 6. Typed Text Boxes (Unicode-safe + custom styled font support)
     for (const tb of sidecar.textBoxes.filter((t) => t.pageId === pageId)) {
       if (!tb.text.trim()) continue;
       const font =
-        tb.font === 'mono' ? fontMono : tb.font === 'serif' ? fontSerif : fontSans;
+        tb.font === 'mono' || tb.font === 'courier'
+          ? fontMono
+          : tb.font === 'serif' || tb.font === 'garamond' || tb.font === 'stix'
+          ? fontSerif
+          : fontSans;
       const sizePt = safeFinite(tb.fontSizePt, 14, 6, 72);
       const x = safeFinite(tb.x, 0.1, 0, 0.98) * pageW;
       const topY = pageH - safeFinite(tb.y, 0.1, 0, 0.98) * pageH;

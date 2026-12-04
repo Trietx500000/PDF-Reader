@@ -1,7 +1,8 @@
 import React from 'react';
 import { Download, PenLine, Search, Sigma, Type } from 'lucide-react';
-import type { AppMode } from '@/types/folio';
+import type { AppMode, TextBoxItem } from '@/types/folio';
 import { useFolioStore } from '@/store/useFolioStore';
+import { TextStyleControls } from '@/components/TextStyleControls';
 
 interface MobileBottomBarProps {
   onExportPdf: () => void;
@@ -18,15 +19,68 @@ export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({ onExportPdf })
   const setMode = useFolioStore((s) => s.setMode);
   const editTool = useFolioStore((s) => s.editTool);
   const setEditTool = useFolioStore((s) => s.setEditTool);
+  const activeDocHash = useFolioStore((s) => s.activeDocHash);
+  const sidecars = useFolioStore((s) => s.sidecars);
+  const selectedElement = useFolioStore((s) => s.selectedElement);
+  const defaultTextFont = useFolioStore((s) => s.defaultTextFont);
+  const defaultTextSizePt = useFolioStore((s) => s.defaultTextSizePt);
+  const defaultTextColor = useFolioStore((s) => s.defaultTextColor);
+  const setDefaultTextStyle = useFolioStore((s) => s.setDefaultTextStyle);
+  const updateTextBox = useFolioStore((s) => s.updateTextBox);
+  const getActiveInkColor = useFolioStore((s) => s.getActiveInkColor);
   const comfortOpen = useFolioStore((s) => s.comfortOpen);
   const setComfortOpen = useFolioStore((s) => s.setComfortOpen);
   const openSearch = useFolioStore((s) => s.openSearch);
+
+  const selectedTextBox =
+    activeDocHash && selectedElement?.kind === 'text'
+      ? sidecars[activeDocHash]?.textBoxes.find((tb) => tb.id === selectedElement.id)
+      : undefined;
+  const showMobileTextBar =
+    mode === 'edit' && (editTool === 'text' || Boolean(selectedTextBox));
+
+  const handleTextStyleChange = (
+    patch: Partial<Pick<TextBoxItem, 'font' | 'fontSizePt' | 'color'>>
+  ) => {
+    setDefaultTextStyle(patch);
+    if (activeDocHash && selectedTextBox) {
+      updateTextBox(activeDocHash, selectedTextBox.id, patch, true);
+    }
+  };
 
   return (
     <div
       className="md:hidden fixed left-1/2 -translate-x-1/2 z-40 flex flex-col items-center gap-1.5 w-[94vw] max-w-[380px]"
       style={{ bottom: 'calc(10px + var(--safe-bottom))' }}
     >
+      {/* Text Font & Style Bar in Edit mode when Text tool active or a text box is selected */}
+      {showMobileTextBar && (
+        <div
+          data-text-style-control="true"
+          onMouseDown={(e) => {
+            const tag = (e.target as HTMLElement).tagName;
+            if (tag !== 'SELECT' && tag !== 'OPTION') e.preventDefault();
+          }}
+          onPointerDown={(e) => e.stopPropagation()}
+          className="flex items-center justify-center gap-1.5 w-full px-2 py-1.5 border folio-tray-shadow folio-radius-ui"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-ink)',
+          }}
+        >
+          <TextStyleControls
+            font={selectedTextBox?.font ?? defaultTextFont}
+            fontSizePt={selectedTextBox?.fontSizePt ?? defaultTextSizePt}
+            color={
+              selectedTextBox?.color ?? defaultTextColor ?? getActiveInkColor('pen')
+            }
+            onChange={handleTextStyleChange}
+            ariaLabelPrefix="Mobile text"
+          />
+        </div>
+      )}
+
       {/* Compact Thumb-Friendly Edit Quick Bar in Edit mode */}
       {mode === 'edit' && (
         <div
