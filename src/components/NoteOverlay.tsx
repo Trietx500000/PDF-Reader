@@ -17,13 +17,18 @@ export const NoteOverlay: React.FC<NoteOverlayProps> = ({
 }) => {
   const updateNoteBox = useFolioStore((s) => s.updateNoteBox);
   const removeNoteBox = useFolioStore((s) => s.removeNoteBox);
+  const recordHistorySnapshot = useFolioStore((s) => s.recordHistorySnapshot);
 
   const [editing, setEditing] = useState(note.content.trim() === '');
   const [dragging, setDragging] = useState(false);
   const [draft, setDraft] = useState(note.content);
-  const dragOrigin = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(
-    null
-  );
+  const dragOrigin = useRef<{
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    recorded: boolean;
+  } | null>(null);
   const cleanupDragRef = useRef<(() => void) | null>(null);
 
   useEffect(() => () => cleanupDragRef.current?.(), []);
@@ -47,18 +52,34 @@ export const NoteOverlay: React.FC<NoteOverlayProps> = ({
       startY: e.clientY,
       origX: note.x,
       origY: note.y,
+      recorded: false,
     };
     setDragging(true);
 
     const onWindowMove = (ev: PointerEvent) => {
       if (!dragOrigin.current || !containerRef.current) return;
+      if (
+        Math.hypot(ev.clientX - dragOrigin.current.startX, ev.clientY - dragOrigin.current.startY) <
+        3
+      ) {
+        return;
+      }
+      if (!dragOrigin.current.recorded) {
+        recordHistorySnapshot(docHash);
+        dragOrigin.current.recorded = true;
+      }
       const rect = containerRef.current.getBoundingClientRect();
       const dx = (ev.clientX - dragOrigin.current.startX) / Math.max(1, rect.width);
       const dy = (ev.clientY - dragOrigin.current.startY) / Math.max(1, rect.height);
-      updateNoteBox(docHash, note.id, {
-        x: Math.max(0.01, Math.min(0.85, dragOrigin.current.origX + dx)),
-        y: Math.max(0.01, Math.min(0.9, dragOrigin.current.origY + dy)),
-      });
+      updateNoteBox(
+        docHash,
+        note.id,
+        {
+          x: Math.max(0.01, Math.min(0.85, dragOrigin.current.origX + dx)),
+          y: Math.max(0.01, Math.min(0.9, dragOrigin.current.origY + dy)),
+        },
+        false
+      );
     };
 
     const stopDrag = () => {

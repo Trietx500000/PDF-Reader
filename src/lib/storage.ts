@@ -66,6 +66,7 @@ function openDb(): Promise<IDBDatabase> {
 }
 
 async function idbGet<T>(storeName: string, key: string): Promise<T | undefined> {
+  if (typeof indexedDB === 'undefined') return undefined;
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readonly');
@@ -76,6 +77,7 @@ async function idbGet<T>(storeName: string, key: string): Promise<T | undefined>
 }
 
 async function idbSet<T>(storeName: string, key: string, value: T): Promise<void> {
+  if (typeof indexedDB === 'undefined') return;
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readwrite');
@@ -86,6 +88,7 @@ async function idbSet<T>(storeName: string, key: string, value: T): Promise<void
 }
 
 async function idbDelete(storeName: string, key: string): Promise<void> {
+  if (typeof indexedDB === 'undefined') return;
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readwrite');
@@ -96,6 +99,7 @@ async function idbDelete(storeName: string, key: string): Promise<void> {
 }
 
 async function idbGetAll<T>(storeName: string): Promise<T[]> {
+  if (typeof indexedDB === 'undefined') return [];
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readonly');
@@ -265,12 +269,14 @@ export async function saveCollections(collections: string[]): Promise<void> {
 }
 
 export async function clearSearchStorage(): Promise<void> {
-  const db = await openDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_SEARCH, 'readwrite');
-    tx.objectStore(STORE_SEARCH).clear();
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  if (typeof indexedDB !== 'undefined') {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_SEARCH, 'readwrite');
+      tx.objectStore(STORE_SEARCH).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
   await invokeTauri('clear_search_index', {});
 }

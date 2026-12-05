@@ -6,6 +6,9 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: write
+
 jobs:
   build-android:
     runs-on: ubuntu-latest
@@ -83,14 +86,63 @@ jobs:
             npx --no-install tauri android init --ci --skip-targets-install
           fi
 
-      - name: Build universal Android debug APK
-        run: npx --no-install tauri android build --apk --debug --target aarch64
+      - name: Build Android APK (release-signed with apksigner if keystore secrets exist, else debug)
+        shell: bash
+        env:
+          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "${ANDROID_KEY_BASE64}" ] && [ -n "${ANDROID_KEY_ALIAS}" ] && [ -n "${ANDROID_KEY_PASSWORD}" ]; then
+            npx --no-install tauri android build --apk --target aarch64
+            UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1)"
+            if [ -z "${UNSIGNED_APK}" ]; then
+              echo "Missing built release APK"
+              exit 1
+            fi
+            BUILD_TOOLS_DIR="$(ls -d "${ANDROID_HOME}/build-tools"/* | sort -V | tail -n 1)"
+            echo "${ANDROID_KEY_BASE64}" | base64 -d > "${RUNNER_TEMP}/folio-release.jks"
+            "${BUILD_TOOLS_DIR}/zipalign" -p -f 4 "${UNSIGNED_APK}" "${RUNNER_TEMP}/aligned.apk"
+            "${BUILD_TOOLS_DIR}/apksigner" sign \
+              --ks "${RUNNER_TEMP}/folio-release.jks" \
+              --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+              --ks-pass "env:ANDROID_KEY_PASSWORD" \
+              --key-pass "env:ANDROID_KEY_PASSWORD" \
+              --out "${UNSIGNED_APK}" \
+              "${RUNNER_TEMP}/aligned.apk"
+            "${BUILD_TOOLS_DIR}/apksigner" verify "${UNSIGNED_APK}"
+          else
+            npx --no-install tauri android build --apk --debug --target aarch64
+          fi
 
-      - name: Upload universal Android APK
+      - name: Upload Android APK artifact
         uses: actions/upload-artifact@v6
         with:
-          name: folio-android-universal-debug-apk
+          name: folio-android-universal-apk
           path: |
-            src-tauri/gen/android/app/build/outputs/apk/universal/debug/*.apk
             src-tauri/gen/android/app/build/outputs/apk/**/*.apk
           if-no-files-found: error
+
+      - name: Attach APK to GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APK_PATH="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1)"
+          if [ -z "${APK_PATH}" ]; then
+            echo "No APK found to attach"
+            exit 1
+          fi
+          OUT_APK="${RUNNER_TEMP}/Folio-${GITHUB_REF_NAME}-android.apk"
+          cp "${APK_PATH}" "${OUT_APK}"
+          for i in $(seq 1 18); do
+            if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 10
+          done
+          if ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release create "${GITHUB_REF_NAME}" --title "Folio ${GITHUB_REF_NAME}" --notes "Release artifacts for Folio ${GITHUB_REF_NAME}." || true
+          fi
+          gh release upload "${GITHUB_REF_NAME}" "${OUT_APK}" --clobber

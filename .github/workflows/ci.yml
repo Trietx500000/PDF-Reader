@@ -44,8 +44,11 @@ jobs:
       - name: Path portability audit
         run: bun run audit:paths
 
+      - name: Frontend unit tests
+        run: bun test
+
       - name: TypeScript check & Vite production build
         run: bun run build
 
-      - name: Cargo check (Tauri backend)
-        run: cargo check --manifest-path src-tauri/Cargo.toml
+      - name: Cargo test (Tauri backend)
+        run: cargo test --manifest-path src-tauri/Cargo.toml

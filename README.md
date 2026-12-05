@@ -75,6 +75,7 @@ bun run tauri build
 
 ### Local Checks & Audits
 ```bash
+bun test
 bun run typecheck
 bun run audit:paths
 cargo test --manifest-path src-tauri/Cargo.toml
@@ -88,7 +89,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 Workflow: `.github/workflows/android-apk.yml`
 1. Triggers automatically on version tags (`v*`) or manually via **Actions -> Build Android APK -> Run workflow**.
 2. Provisions JDK 17, Android SDK/NDK (`platform-tools` + NDK 27), and `aarch64-linux-android` Rust toolchain cleanly without needing Android Studio locally.
-3. Uploads the universal debug APK artifact (`folio-android-universal-debug-apk`) for direct download.
+3. Builds a release-signed APK automatically when `ANDROID_KEY_BASE64`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` secrets are configured (falling back to debug APK otherwise), uploads `folio-android-universal-apk`, and attaches `Folio-<tag>-android.apk` directly to GitHub Releases on `v*` tags.
 
 ### Local Android Companion Build (Optional)
 Requires Android SDK + NDK and `rustup target add aarch64-linux-android armv7-linux-androideabi`:
@@ -102,8 +103,8 @@ bun run tauri android build -- --apk
 
 ## Automated CI & Releases (GitHub Actions)
 
-- **CI (`.github/workflows/ci.yml`):** Runs `audit:paths`, `bun run build` (`tsc --noEmit && vite build`), and `cargo check` across Ubuntu (`ubuntu-22.04`), Windows (`windows-latest`), and macOS (`macos-latest`) on every push and PR to `main`.
-- **Desktop Release Installers (`.github/workflows/release.yml`):** Builds Windows (`.msi`, `-setup.exe`), macOS Apple Silicon & Intel (`.dmg`, `.app.tar.gz`), and Linux (`.deb`, `.rpm`, `.AppImage`), and publishes them to GitHub Releases on `v*` tags:
+- **CI (`.github/workflows/ci.yml`):** Runs `audit:paths`, `bun test`, `bun run build` (`tsc --noEmit && vite build`), and `cargo test` across Ubuntu (`ubuntu-22.04`), Windows (`windows-latest`), and macOS (`macos-latest`) on every push and PR to `main`.
+- **Desktop Release Installers (`.github/workflows/release.yml`):** Builds Windows (`.msi`, `-setup.exe`), macOS Universal Apple Silicon + Intel (`.dmg`, `.app.tar.gz`), and Linux (`.deb`, `.rpm`, `.AppImage`), and publishes them to GitHub Releases on `v*` tags (supporting optional Apple/Tauri signing secrets when present):
   ```bash
   git tag -a v1.2.0 -m "Folio v1.2.0"
   git push origin v1.2.0
