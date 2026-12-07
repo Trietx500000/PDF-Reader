@@ -187,6 +187,7 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
   );
   const [thumbUrl, setThumbUrl] = useState<string>('');
   const [textSpans, setTextSpans] = useState<TextLayerSpan[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [editingMathId, setEditingMathId] = useState<string | null>(null);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -224,38 +225,57 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
 
   useEffect(() => {
     let cancelled = false;
+    setLoadError(null);
     if (entryKind === 'inserted') {
       if (entryInsertedAspect) setAspectRatio(entryInsertedAspect);
       return;
     }
     const pdfPageNum = entryPdfPageIndex + 1;
-
-    void pdfEngine.getPageMeta(docHash, pdfPageNum).then((meta) => {
+    const handlePdfError = (err: unknown) => {
       if (cancelled) return;
-      const rotated = entryRotation === 90 || entryRotation === 270;
-      setAspectRatio(rotated ? 1 / meta.aspectRatio : meta.aspectRatio);
-    });
+      const msg = err instanceof Error ? err.message : String(err);
+      setLoadError(msg || 'Unable to load PDF page.');
+    };
+
+    void pdfEngine
+      .getPageMeta(docHash, pdfPageNum)
+      .then((meta) => {
+        if (cancelled) return;
+        const rotated = entryRotation === 90 || entryRotation === 270;
+        setAspectRatio(rotated ? 1 / meta.aspectRatio : meta.aspectRatio);
+      })
+      .catch(handlePdfError);
 
     if (!shouldRenderFull) {
-      void pdfEngine.renderThumbnail(docHash, pdfPageNum, 360).then((url) => {
-        if (!cancelled && url) setThumbUrl(url);
-      });
+      void pdfEngine
+        .renderThumbnail(docHash, pdfPageNum, 360)
+        .then((url) => {
+          if (!cancelled && url) setThumbUrl(url);
+        })
+        .catch(handlePdfError);
       return;
     }
 
     if (canvasRef.current) {
-      void pdfEngine.renderPageToCanvas(
-        docHash,
-        pdfPageNum,
-        canvasRef.current,
-        pageWidthPx,
-        entryRotation
-      );
+      void pdfEngine
+        .renderPageToCanvas(
+          docHash,
+          pdfPageNum,
+          canvasRef.current,
+          pageWidthPx,
+          entryRotation
+        )
+        .catch(handlePdfError);
     }
 
-    void pdfEngine.getTextItems(docHash, pdfPageNum).then((spans) => {
-      if (!cancelled) setTextSpans(spans);
-    });
+    void pdfEngine
+      .getTextItems(docHash, pdfPageNum)
+      .then((spans) => {
+        if (!cancelled) setTextSpans(spans);
+      })
+      .catch(() => {
+        if (!cancelled) setTextSpans([]);
+      });
 
     return () => {
       cancelled = true;
@@ -619,7 +639,23 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
             className="absolute inset-0 w-full h-full"
             style={{ filter: opticalStyle.filter }}
           >
-            {shouldRenderFull ? (
+            {loadError ? (
+              <div
+                data-pdf-load-error="true"
+                className="w-full h-full flex flex-col items-center justify-center gap-1.5 px-6 text-center"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <span
+                  className="text-xs font-medium"
+                  style={{ color: 'var(--text-ink)' }}
+                >
+                  Unable to load page {visualPageNum}
+                </span>
+                <span className="text-[11px] max-w-xs break-words opacity-80">
+                  {loadError}
+                </span>
+              </div>
+            ) : shouldRenderFull ? (
               <canvas
                 ref={canvasRef}
                 className="w-full h-full block"

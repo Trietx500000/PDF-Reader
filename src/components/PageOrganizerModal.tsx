@@ -48,9 +48,13 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
         if (cancelled) break;
         if (entry.kind === 'pdf' && entry.pdfPageIndex !== undefined) {
           const pNum = entry.pdfPageIndex + 1;
-          const url = await pdfEngine.renderThumbnail(docHash, pNum, 150);
-          if (!cancelled && url) {
-            setThumbs((p) => (p[pNum] ? p : { ...p, [pNum]: url }));
+          try {
+            const url = await pdfEngine.renderThumbnail(docHash, pNum, 150);
+            if (!cancelled && url) {
+              setThumbs((p) => (p[pNum] ? p : { ...p, [pNum]: url }));
+            }
+          } catch {
+            break;
           }
         }
       }

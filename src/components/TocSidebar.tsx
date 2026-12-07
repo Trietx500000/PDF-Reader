@@ -34,9 +34,14 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
   useEffect(() => {
     if (!tocOpen) return;
     let cancelled = false;
-    void pdfEngine.getOutline(docHash).then((entries) => {
-      if (!cancelled) setOutlineState({ docHash, entries });
-    });
+    void pdfEngine
+      .getOutline(docHash)
+      .then((entries) => {
+        if (!cancelled) setOutlineState({ docHash, entries });
+      })
+      .catch(() => {
+        if (!cancelled) setOutlineState({ docHash, entries: [] });
+      });
 
     // Progressive thumbnail generation scoped to active docHash so doc switching never shows stale thumbs
     const loadThumbs = async () => {
@@ -50,14 +55,18 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
         if (entry.kind === 'pdf' && entry.pdfPageIndex !== undefined) {
           const pNum = entry.pdfPageIndex + 1;
           if (!urls[pNum]) {
-            const url = await pdfEngine.renderThumbnail(docHash, pNum, 130);
-            if (!cancelled && url) {
-              urls[pNum] = url;
-              setThumbState((prev) =>
-                prev.docHash === docHash
-                  ? { docHash, urls: { ...prev.urls, [pNum]: url } }
-                  : { docHash, urls: { [pNum]: url } }
-              );
+            try {
+              const url = await pdfEngine.renderThumbnail(docHash, pNum, 130);
+              if (!cancelled && url) {
+                urls[pNum] = url;
+                setThumbState((prev) =>
+                  prev.docHash === docHash
+                    ? { docHash, urls: { ...prev.urls, [pNum]: url } }
+                    : { docHash, urls: { [pNum]: url } }
+                );
+              }
+            } catch {
+              break;
             }
           }
         }
