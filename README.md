@@ -1,6 +1,6 @@
 # Folio — Warm Tactile Academic PDF Reader, Study & Homework Studio
 
-Folio (**v1.2.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
+Folio (**v1.2.2**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
 
 ---
 
@@ -12,7 +12,9 @@ Folio (**v1.2.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and 
   - **Read:** Auto-retracting top bar, `Single` / `Continuous` / `Spread` layouts with scroll-synced active page tracking, adjustable margins, Reading Ruler, Bookmarks & TOC thumbnail sidebar, Zen mode (`Z`), and a 4-action text selection popover.
   - **Study:** Pull-out Engineering Scratchpad (docked side-by-side on desktop, responsive sheet on mobile), `perfect-freehand` vector ink, multiply highlighter, atomic single-Undo stroke & element eraser, draggable Markdown + KaTeX `NoteOverlay` cards, collapsible & removable **Formula Peek** cards (`Pin Peek` button or `Alt+Drag`), and `+ Page` inserted solution sheets.
   - **Edit:** Click-anywhere homework typewriter with printed-line baseline snapping, **9 curated fonts** across **Core** (*Sans*, *Literata Serif*, *JetBrains Mono*), **Academic & Form** (*EB Garamond*, *STIX Math*, *Courier Prime*), and **Handwriting** (*Patrick Hand*, *Caveat Script*, *Shantell Sans*), persistent bottom **Font / Size / Ink** bars (`EditToolbar` & `MobileBottomBar`) plus inline contextual mini-toolbar, direct drag-to-move / corner-resize / double-click-to-edit text boxes, live `fx` KaTeX math nodes, stamps (`✓`, `✗`, circle, box, date), color-sampling whiteouts, clipboard/file image pasting, Page Organizer (reorder, rotate, insert sheets, extract subset PDF), and 1-click flattened **Export PDF** via `pdf-lib` (with crisp 2× rasterization for non-WinAnsi Unicode & styled web fonts).
-- **Cross-Lecture Search & Command Palette:** Full-text search across all indexed PDFs and annotations (`Ctrl+Shift+F` or `/`), backed by SQLite FTS5 (`rusqlite` bundled) in Tauri Desktop/Mobile and an IndexedDB indexer in web/PWA mode.
+- **Cross-Lecture Search & Command Palette:** Instant **PDF name / filename search** (matches title, raw filename with or without `.pdf`, `_`/`-` separators, diacritics, and collection) shown as **Document** hits above in-page passage hits, plus full-text search across all indexed PDFs and annotations (`Ctrl+Shift+F` or `/`), backed by SQLite FTS5 (`rusqlite` bundled) in Tauri Desktop/Mobile and an IndexedDB indexer in web/PWA mode.
+- **Free-Form Reading Desk:** Drag book covers to reorder your shelf (order persists across sessions and is not reset by re-opening a book), drag a cover onto a collection tab to move it, or use **Move Earlier / Move Later** from the cover `...` menu for touch and keyboard.
+- **Sharp Zoom & Visible Scrollbars:** PDF pages render through a double-buffered HiDPI canvas (up to 8192px per side, high-quality smoothing) so zooming never flashes blank or pixelates, and warm-toned 10px scrollbars with a stable gutter stay clearly visible beside the desk and pages.
 - **Installable PWA & Zero-Android-Studio Mobile Support:** Built-in `vite-plugin-pwa` Warm Washi manifest (`#F5F2EA`, `display: "standalone"`, Workbox offline precaching + Google Fonts runtime caching), mobile safe-area inset layout (`env(safe-area-inset-top/bottom)`), mobile window-control hiding, and automated GitHub Actions `.apk` builds.
 
 ---
@@ -106,8 +108,8 @@ bun run tauri android build -- --apk
 - **CI (`.github/workflows/ci.yml`):** Runs `audit:paths`, `bun test`, `bun run build` (`tsc --noEmit && vite build`), and `cargo test` across Ubuntu (`ubuntu-22.04`), Windows (`windows-latest`), and macOS (`macos-latest`) on every push and PR to `main`.
 - **Desktop Release Installers (`.github/workflows/release.yml`):** Builds Windows (`.msi`, `-setup.exe`), macOS Universal Apple Silicon + Intel (`.dmg`, `.app.tar.gz`), and Linux (`.deb`, `.rpm`, `.AppImage`), and publishes them to GitHub Releases on `v*` tags (supporting optional Apple/Tauri signing secrets when present):
   ```bash
-  git tag -a v1.2.0 -m "Folio v1.2.0"
-  git push origin v1.2.0
+  git tag -a v1.2.2 -m "Folio v1.2.2"
+  git push origin v1.2.2
   ```
   Or run **Release Desktop Installers -> Run workflow** manually to build and upload installer workflow artifacts.
 
@@ -117,8 +119,8 @@ bun run tauri android build -- --apk
 
 ```text
 ├── .github/workflows/
-│   ├── android-apk.yml   # Zero-Android-Studio universal APK build workflow
-│   ├── ci.yml            # Cross-platform typecheck, Vite build, path audit & cargo check
+│   ├── android-apk.yml   # Zero-Android-Studio universal APK build & Release upload workflow
+│   ├── ci.yml            # Cross-platform audit, bun test, Vite build & cargo test
 │   └── release.yml       # Cross-platform desktop installer & GitHub Release workflow
 ├── public/
 │   ├── favicon.svg
@@ -141,6 +143,7 @@ bun run tauri android build -- --apk
 │   ├── src/              # Tauri v2 backend (lib.rs, pdf_native.rs, search_index.rs)
 │   ├── Cargo.toml        # Rust crate config (rusqlite bundled, tauri plugins)
 │   └── tauri.conf.json   # Tauri v2 cross-platform app & bundle config
+├── tests/                # Unit test suites (bun test: store, search, storage, fonts, math XSS)
 ├── index.html            # PWA metadata & Google Fonts stylesheet
 └── vite.config.ts        # Vite + Tailwind v4 + Workbox PWA configuration
 ```

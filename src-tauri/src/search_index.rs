@@ -81,12 +81,12 @@ pub fn build_fts_query(query: &str) -> Option<String> {
         return None;
     }
 
-    // Split on anything other than alphanumeric or '_' (FTS5 unicode61 treats '-' as separator,
-    // so including '-' in quoted prefix tokens like "---"* triggers FTS5 syntax errors).
+    // Split on anything other than alphanumeric so queries containing '_', '-', or '.'
+    // match SQLite FTS5 unicode61 tokens cleanly.
     let tokens: Vec<String> = trimmed
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .split(|c: char| !c.is_alphanumeric())
         .map(str::trim)
-        .filter(|tok| !tok.is_empty() && !tok.chars().all(|c| c == '_'))
+        .filter(|tok| !tok.is_empty())
         .take(16)
         .map(|tok| {
             let capped: String = tok.chars().take(64).collect();
@@ -227,6 +227,7 @@ mod tests {
         assert!(!search_fts(&db, "Bellman", usize::MAX).unwrap().is_empty());
         assert!(!search_fts(&db, "Giải", 10).unwrap().is_empty());
         assert!(!search_fts(&db, "eigen-decomposition", 10).unwrap().is_empty());
+        assert!(!search_fts(&db, "eigen_decomposition", 10).unwrap().is_empty());
 
         let _ = std::fs::remove_file(&db);
         let _ = std::fs::remove_file(format!("{}-wal", db.display()));

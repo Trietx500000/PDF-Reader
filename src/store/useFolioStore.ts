@@ -40,6 +40,7 @@ import {
   saveDocumentMeta,
   savePreferences,
   saveSidecar,
+  sortLibraryDocs,
 } from '@/lib/storage';
 import { pdfEngine } from '@/lib/pdfEngine';
 
@@ -101,6 +102,7 @@ interface FolioState {
   renameCollection: (oldName: string, newName: string) => void;
   deleteCollection: (name: string) => void;
   moveDocumentToCollection: (docHash: string, collection: string) => void;
+  reorderLibraryDoc: (dragDocHash: string, targetDocHash: string) => void;
   setLibrary: (docs: FolioDocumentMeta[]) => void;
   upsertLibraryDoc: (doc: FolioDocumentMeta) => void;
   removeLibraryDoc: (docHash: string) => Promise<void>;
@@ -344,15 +346,47 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       return { collections: nextCollections, library: nextLib };
     });
   },
-  setLibrary: (library) => set({ library }),
-  upsertLibraryDoc: (doc) => {
-    void saveDocumentMeta(doc);
+  reorderLibraryDoc: (dragDocHash, targetDocHash) => {
+    if (dragDocHash === targetDocHash) return;
     set((s) => {
-      const exists = s.library.some((d) => d.docHash === doc.docHash);
-      const next = exists
-        ? s.library.map((d) => (d.docHash === doc.docHash ? doc : d))
-        : [doc, ...s.library];
-      return { library: next.sort((a, b) => b.lastOpenedAt - a.lastOpenedAt) };
+      const ordered = sortLibraryDocs(s.library);
+      const fromIdx = ordered.findIndex((d) => d.docHash === dragDocHash);
+      const toIdx = ordered.findIndex((d) => d.docHash === targetDocHash);
+      if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return {};
+
+      const copy = [...ordered];
+      const [moved] = copy.splice(fromIdx, 1);
+      copy.splice(toIdx, 0, moved);
+
+      const reindexed = copy.map((doc, idx) => {
+        if (doc.sortOrder === idx) return doc;
+        const updated = { ...doc, sortOrder: idx };
+        void saveDocumentMeta(updated);
+        return updated;
+      });
+      return { library: reindexed };
+    });
+  },
+  setLibrary: (library) => set({ library: sortLibraryDocs(library) }),
+  upsertLibraryDoc: (doc) => {
+    set((s) => {
+      const existing = s.library.find((d) => d.docHash === doc.docHash);
+      const minSort = s.library.reduce(
+        (acc, d) => (typeof d.sortOrder === 'number' ? Math.min(acc, d.sortOrder) : acc),
+        0
+      );
+      const hasCustomSort = s.library.some((d) => typeof d.sortOrder === 'number');
+      const normalizedDoc: FolioDocumentMeta = existing
+        ? { ...doc, sortOrder: existing.sortOrder ?? doc.sortOrder }
+        : hasCustomSort && doc.sortOrder === undefined
+        ? { ...doc, sortOrder: minSort - 1 }
+        : doc;
+      void saveDocumentMeta(normalizedDoc);
+
+      const next = existing
+        ? s.library.map((d) => (d.docHash === doc.docHash ? normalizedDoc : d))
+        : [normalizedDoc, ...s.library];
+      return { library: sortLibraryDocs(next) };
     });
   },
   removeLibraryDoc: async (docHash) => {

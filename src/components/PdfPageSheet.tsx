@@ -217,22 +217,27 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
     }
   }, [mode, editTool, editingTextId, discardIfEmptyTextBox, docHash]);
 
+  const entryKind = entry.kind;
+  const entryPdfPageIndex = entry.pdfPageIndex ?? 0;
+  const entryRotation = entry.rotation;
+  const entryInsertedAspect = entry.insertedPage?.aspectRatio;
+
   useEffect(() => {
     let cancelled = false;
-    if (entry.kind === 'inserted') {
-      if (entry.insertedPage) setAspectRatio(entry.insertedPage.aspectRatio);
+    if (entryKind === 'inserted') {
+      if (entryInsertedAspect) setAspectRatio(entryInsertedAspect);
       return;
     }
-    const pdfPageNum = (entry.pdfPageIndex ?? 0) + 1;
+    const pdfPageNum = entryPdfPageIndex + 1;
 
     void pdfEngine.getPageMeta(docHash, pdfPageNum).then((meta) => {
       if (cancelled) return;
-      const rotated = entry.rotation === 90 || entry.rotation === 270;
+      const rotated = entryRotation === 90 || entryRotation === 270;
       setAspectRatio(rotated ? 1 / meta.aspectRatio : meta.aspectRatio);
     });
 
     if (!shouldRenderFull) {
-      void pdfEngine.renderThumbnail(docHash, pdfPageNum, 160).then((url) => {
+      void pdfEngine.renderThumbnail(docHash, pdfPageNum, 360).then((url) => {
         if (!cancelled && url) setThumbUrl(url);
       });
       return;
@@ -244,7 +249,7 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
         pdfPageNum,
         canvasRef.current,
         pageWidthPx,
-        entry.rotation
+        entryRotation
       );
     }
 
@@ -255,7 +260,15 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [docHash, entry, pageWidthPx, shouldRenderFull]);
+  }, [
+    docHash,
+    entryKind,
+    entryPdfPageIndex,
+    entryRotation,
+    entryInsertedAspect,
+    pageWidthPx,
+    shouldRenderFull,
+  ]);
 
   const highlights = (sidecar?.highlights ?? []).filter((h) => h.pageId === pageId);
   const strokes = (sidecar?.strokes ?? []).filter((s) => s.pageId === pageId);
@@ -607,7 +620,11 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
             style={{ filter: opticalStyle.filter }}
           >
             {shouldRenderFull ? (
-              <canvas ref={canvasRef} className="w-full h-full block" />
+              <canvas
+                ref={canvasRef}
+                className="w-full h-full block"
+                style={{ imageRendering: 'auto' }}
+              />
             ) : thumbUrl ? (
               <img
                 src={thumbUrl}
@@ -1848,6 +1865,7 @@ const EditableImageBox: React.FC<EditableImageBoxProps> = ({
         src={image.dataUrl}
         alt="Inserted diagram"
         className="w-full h-full object-contain pointer-events-none"
+        style={{ imageRendering: 'auto' }}
       />
       {editable && (
         <>

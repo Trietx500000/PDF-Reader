@@ -75,6 +75,7 @@ export interface FolioDocumentMeta {
   fileSize: number;
   lastOpenedAt: number;
   addedAt: number;
+  sortOrder?: number;
   currentPage: number; // 1-indexed
   progress: number; // 0..1
   thumbnailDataUrl?: string;
@@ -265,7 +266,9 @@ export interface IndexedPageText {
 export interface SearchMatch {
   docHash: string;
   title: string;
+  fileName?: string;
   collection: string;
   pageNum: number;
   snippet: string;
+  isTitleMatch?: boolean;
 }

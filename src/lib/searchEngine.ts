@@ -1,4 +1,4 @@
-import type { SearchMatch } from '@/types/folio';
+import type { FolioDocumentMeta, SearchMatch } from '@/types/folio';
 import { isTauriRuntime, loadAllSearchPages } from '@/lib/storage';
 
 interface TauriSearchHit {
@@ -6,6 +6,82 @@ interface TauriSearchHit {
   title: string;
   page_num: number;
   snippet: string;
+}
+
+function normalizeForSearch(text: string): string {
+  return text
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[_\-./\\]+/g, ' ')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Matches PDF titles, raw filenames (with or without .pdf), and collections directly
+ * from the active library—independent of whether the full-text page index is populated.
+ */
+export function searchLibraryMetadata(
+  library: FolioDocumentMeta[],
+  query: string,
+  opts?: { onlyDocHash?: string | null; limit?: number }
+): SearchMatch[] {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+  const limit = opts?.limit ?? 12;
+
+  const rawLower = trimmed.toLowerCase();
+  const normTerms = normalizeForSearch(trimmed).split(' ').filter(Boolean);
+  if (normTerms.length === 0) return [];
+
+  const scored: { score: number; match: SearchMatch }[] = [];
+
+  for (const doc of library) {
+    if (opts?.onlyDocHash && doc.docHash !== opts.onlyDocHash) continue;
+
+    const rawHay = `${doc.title} ${doc.fileName} ${doc.collection}`.toLowerCase();
+    const normTitle = normalizeForSearch(doc.title);
+    const normFile = normalizeForSearch(doc.fileName);
+    const normCol = normalizeForSearch(doc.collection);
+    const combinedNorm = `${normTitle} ${normFile} ${normCol}`;
+
+    const matches =
+      normTerms.every((t) => combinedNorm.includes(t)) || rawHay.includes(rawLower);
+    if (!matches) continue;
+
+    let score = 1;
+    if (
+      normTitle === normTerms.join(' ') ||
+      doc.fileName.toLowerCase() === rawLower ||
+      normFile === normTerms.join(' ')
+    ) {
+      score = 100;
+    } else if (
+      normTitle.startsWith(normTerms[0]) ||
+      normFile.startsWith(normTerms[0]) ||
+      doc.fileName.toLowerCase().startsWith(rawLower)
+    ) {
+      score = 50;
+    }
+
+    const colLabel = doc.collection ? ` · ${doc.collection}` : '';
+    scored.push({
+      score,
+      match: {
+        docHash: doc.docHash,
+        title: doc.title,
+        fileName: doc.fileName,
+        collection: doc.collection,
+        pageNum: Math.max(1, doc.currentPage || 1),
+        snippet: `${doc.fileName}${colLabel} · ${doc.pageCount} page${doc.pageCount === 1 ? '' : 's'}`,
+        isTitleMatch: true,
+      },
+    });
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, limit).map((s) => s.match);
 }
 
 export async function searchLibrary(

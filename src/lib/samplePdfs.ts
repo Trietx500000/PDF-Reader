@@ -408,6 +408,10 @@ export async function importPdfBytes(
   }
 
   const extracted = await pdfEngine.extractAllPagesText(docHash);
+  const searchableTitle =
+    meta.fileName && meta.fileName.toLowerCase() !== `${meta.title.toLowerCase()}.pdf`
+      ? `${meta.title} (${meta.fileName})`
+      : `${meta.title} ${meta.fileName}`;
   const indexed: IndexedPageText[] = extracted.map((p) => ({
     docHash,
     title: meta.title,
@@ -415,7 +419,7 @@ export async function importPdfBytes(
     pageNum: p.pageNum,
     body: p.body,
   }));
-  await saveSearchPages(docHash, meta.title, indexed);
+  await saveSearchPages(docHash, searchableTitle, indexed);
 
   return meta;
 }

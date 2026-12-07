@@ -174,39 +174,61 @@ class PdfJsEngine implements PdfEngine {
       return { width: cssWidth, height: cssWidth };
     }
     const scale = cssWidth / baseVp.width;
-    const rawDpr = Math.min(window.devicePixelRatio || 1, 2.5);
-    const maxCanvasSide = 4096;
+    const rawDpr = Math.min(window.devicePixelRatio || 1, 3);
+    const maxCanvasSide = 8192;
+    const maxCanvasPixels = 36_000_000;
+    const areaScale = Math.sqrt(
+      maxCanvasPixels / Math.max(1, baseVp.width * baseVp.height)
+    );
     const maxScaleByCanvas = Math.min(
       maxCanvasSide / baseVp.width,
-      maxCanvasSide / baseVp.height
+      maxCanvasSide / baseVp.height,
+      areaScale
     );
     const effectiveScale = Math.min(scale * rawDpr, maxScaleByCanvas);
     const renderVp = page.getViewport({ scale: effectiveScale, rotation: rotationDeg });
 
     const pixelW = Math.max(1, Math.min(maxCanvasSide, Math.round(renderVp.width)));
     const pixelH = Math.max(1, Math.min(maxCanvasSide, Math.round(renderVp.height)));
-    if (canvas.width !== pixelW || canvas.height !== pixelH) {
-      canvas.width = pixelW;
-      canvas.height = pixelH;
-    }
 
+    // Render to an offscreen buffer first so zooming or re-rendering never clears or
+    // pixel-stretches an incomplete frame on the visible page canvas.
+    const offscreen = document.createElement('canvas');
+    offscreen.width = pixelW;
+    offscreen.height = pixelH;
+    const offCtx = offscreen.getContext('2d', { willReadFrequently: true });
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) {
+    if (!offCtx || !ctx) {
+      offscreen.width = 0;
+      offscreen.height = 0;
       return { width: cssWidth, height: cssWidth / (baseVp.width / baseVp.height) };
     }
 
-    ctx.clearRect(0, 0, pixelW, pixelH);
-    const renderTask = page.render({ canvasContext: ctx, viewport: renderVp });
+    offCtx.imageSmoothingEnabled = true;
+    offCtx.imageSmoothingQuality = 'high';
+    const renderTask = page.render({ canvasContext: offCtx, viewport: renderVp });
     this.activeRenders.set(canvas, renderTask);
 
     try {
       await renderTask.promise;
+      if (this.renderTokens.get(canvas) === token) {
+        if (canvas.width !== pixelW || canvas.height !== pixelH) {
+          canvas.width = pixelW;
+          canvas.height = pixelH;
+        }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.clearRect(0, 0, pixelW, pixelH);
+        ctx.drawImage(offscreen, 0, 0);
+      }
     } catch (err) {
       const msg = String(err);
       if (!msg.includes('RenderingCancelledException')) {
         throw err;
       }
     } finally {
+      offscreen.width = 0;
+      offscreen.height = 0;
       if (this.activeRenders.get(canvas) === renderTask) {
         this.activeRenders.delete(canvas);
       }

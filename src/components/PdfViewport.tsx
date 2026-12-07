@@ -248,11 +248,12 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
             setSelectionInfo(null);
           }
         }}
-        className="flex-1 overflow-auto py-6 sm:py-8 pb-28"
+        className="flex-1 overflow-y-scroll overflow-x-auto py-6 sm:py-8 pb-28"
         style={{
           paddingLeft: horizontalMargin,
           paddingRight: horizontalMargin,
           backgroundColor: 'var(--bg-desk)',
+          scrollbarGutter: 'stable',
         }}
       >
         <div
@@ -344,7 +345,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
 
       {/* Subtle Bottom-Right Zoom Pill (Desktop) */}
       <div
-        className="hidden md:flex fixed right-4 z-20 items-center gap-1 px-1.5 py-1 border folio-tray-shadow folio-radius-ui text-xs tabular-nums"
+        className="hidden md:flex fixed right-5 z-20 items-center gap-1 px-1.5 py-1 border folio-tray-shadow folio-radius-ui text-xs tabular-nums"
         style={{
           bottom:
             mode === 'read'

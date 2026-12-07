@@ -1,5 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  ArrowRight,
   BookOpen,
   FileUp,
   FolderInput,
@@ -39,6 +41,7 @@ export const ReadingDesk: React.FC = () => {
   const renameCollection = useFolioStore((s) => s.renameCollection);
   const deleteCollection = useFolioStore((s) => s.deleteCollection);
   const moveDocumentToCollection = useFolioStore((s) => s.moveDocumentToCollection);
+  const reorderLibraryDoc = useFolioStore((s) => s.reorderLibraryDoc);
   const openDocument = useFolioStore((s) => s.openDocument);
   const upsertLibraryDoc = useFolioStore((s) => s.upsertLibraryDoc);
   const removeLibraryDoc = useFolioStore((s) => s.removeLibraryDoc);
@@ -50,6 +53,9 @@ export const ReadingDesk: React.FC = () => {
   const showToast = useFolioStore((s) => s.showToast);
 
   const [dragActive, setDragActive] = useState(false);
+  const [draggingDocHash, setDraggingDocHash] = useState<string | null>(null);
+  const [dragOverDocHash, setDragOverDocHash] = useState<string | null>(null);
+  const [dragOverCol, setDragOverCol] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
 
   // Inline collection creation & rename state
@@ -168,6 +174,7 @@ export const ReadingDesk: React.FC = () => {
         setDocMenu(null);
       }}
       onDragOver={(e) => {
+        if (draggingDocHash || !e.dataTransfer.types.includes('Files')) return;
         e.preventDefault();
         setDragActive(true);
       }}
@@ -176,6 +183,13 @@ export const ReadingDesk: React.FC = () => {
         setDragActive(false);
       }}
       onDrop={(e) => {
+        if (draggingDocHash) {
+          setDraggingDocHash(null);
+          setDragOverDocHash(null);
+          setDragOverCol(null);
+          return;
+        }
+        if (!e.dataTransfer.files || e.dataTransfer.files.length === 0) return;
         e.preventDefault();
         void handleFiles(e.dataTransfer.files);
       }}
@@ -310,7 +324,7 @@ export const ReadingDesk: React.FC = () => {
       </header>
 
       {/* Main Desk Surface */}
-      <main className="flex-1 overflow-y-auto">
+      <main className="flex-1 overflow-y-scroll">
         <div className="w-full max-w-6xl mx-auto px-5 sm:px-10 pt-7 pb-14">
           {/* Clean Borderless Underline Course / Collection Tabs */}
           <div
@@ -356,7 +370,30 @@ export const ReadingDesk: React.FC = () => {
               return (
                 <div
                   key={col}
-                  className="group relative flex items-center gap-1 pb-2.5 shrink-0"
+                  className={`group relative flex items-center gap-1 pb-2.5 shrink-0 px-1 folio-radius-ui transition-colors ${
+                    dragOverCol === col ? 'bg-black/5 ring-1 ring-[var(--accent)]' : ''
+                  }`}
+                  onDragOver={(e) => {
+                    if (!draggingDocHash) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.dataTransfer.dropEffect = 'move';
+                    setDragOverCol(col);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverCol === col) setDragOverCol(null);
+                  }}
+                  onDrop={(e) => {
+                    if (!draggingDocHash) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const targetCol = isAll ? '' : col;
+                    moveDocumentToCollection(draggingDocHash, targetCol);
+                    showToast(isAll ? 'Moved to All (Unassigned)' : `Moved to "${col}"`);
+                    setDraggingDocHash(null);
+                    setDragOverDocHash(null);
+                    setDragOverCol(null);
+                  }}
                   onContextMenu={(e) => {
                     if (isAll) return;
                     e.preventDefault();
@@ -492,10 +529,50 @@ export const ReadingDesk: React.FC = () => {
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-6 sm:gap-8">
                 {filteredDocs.map((doc) => {
                   const pct = Math.round(doc.progress * 100);
+                  const isDragging = draggingDocHash === doc.docHash;
+                  const isDropTarget =
+                    dragOverDocHash === doc.docHash && draggingDocHash !== doc.docHash;
                   return (
                     <div
                       key={doc.docHash}
-                      className="group flex flex-col"
+                      data-desk-card={doc.docHash}
+                      draggable
+                      onDragStart={(e) => {
+                        setDraggingDocHash(doc.docHash);
+                        e.dataTransfer.effectAllowed = 'move';
+                        e.dataTransfer.setData('text/plain', doc.docHash);
+                      }}
+                      onDragEnd={() => {
+                        setDraggingDocHash(null);
+                        setDragOverDocHash(null);
+                        setDragOverCol(null);
+                      }}
+                      onDragOver={(e) => {
+                        if (!draggingDocHash || draggingDocHash === doc.docHash) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        e.dataTransfer.dropEffect = 'move';
+                        setDragOverDocHash(doc.docHash);
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverDocHash === doc.docHash) setDragOverDocHash(null);
+                      }}
+                      onDrop={(e) => {
+                        if (!draggingDocHash || draggingDocHash === doc.docHash) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        reorderLibraryDoc(draggingDocHash, doc.docHash);
+                        setDraggingDocHash(null);
+                        setDragOverDocHash(null);
+                        setDragOverCol(null);
+                      }}
+                      className={`group flex flex-col transition-all ${
+                        isDragging ? 'opacity-45 scale-[0.98]' : ''
+                      } ${
+                        isDropTarget
+                          ? 'ring-2 ring-[var(--accent)] ring-offset-2 folio-radius-paper'
+                          : ''
+                      }`}
                       onContextMenu={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
@@ -532,6 +609,7 @@ export const ReadingDesk: React.FC = () => {
                             <img
                               src={doc.thumbnailDataUrl}
                               alt={doc.title}
+                              draggable={false}
                               className="max-h-full max-w-full object-contain folio-radius-paper"
                             />
                           ) : (
@@ -717,6 +795,47 @@ export const ReadingDesk: React.FC = () => {
             className="my-1 border-t"
             style={{ borderColor: 'var(--divider-hairline)' }}
           />
+
+          {filteredDocs.length > 1 && (() => {
+            const curIdx = filteredDocs.findIndex((d) => d.docHash === docMenu.docHash);
+            const prevDoc = curIdx > 0 ? filteredDocs[curIdx - 1] : null;
+            const nextDoc =
+              curIdx >= 0 && curIdx < filteredDocs.length - 1 ? filteredDocs[curIdx + 1] : null;
+            return (
+              <>
+                {prevDoc && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      reorderLibraryDoc(docMenu.docHash, prevDoc.docHash);
+                      setDocMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left text-xs flex items-center gap-2 hover:bg-black/5 cursor-pointer"
+                  >
+                    <ArrowLeft size={12} />
+                    <span>Move Earlier</span>
+                  </button>
+                )}
+                {nextDoc && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      reorderLibraryDoc(docMenu.docHash, nextDoc.docHash);
+                      setDocMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left text-xs flex items-center gap-2 hover:bg-black/5 cursor-pointer"
+                  >
+                    <ArrowRight size={12} />
+                    <span>Move Later</span>
+                  </button>
+                )}
+                <div
+                  className="my-1 border-t"
+                  style={{ borderColor: 'var(--divider-hairline)' }}
+                />
+              </>
+            );
+          })()}
 
           <button
             type="button"

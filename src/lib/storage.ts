@@ -145,9 +145,23 @@ export async function saveDocumentMeta(meta: FolioDocumentMeta): Promise<void> {
   await idbSet(STORE_LIBRARY, meta.docHash, meta);
 }
 
+export function sortLibraryDocs(metas: FolioDocumentMeta[]): FolioDocumentMeta[] {
+  return [...metas].sort((a, b) => {
+    const aHas = typeof a.sortOrder === 'number' && Number.isFinite(a.sortOrder);
+    const bHas = typeof b.sortOrder === 'number' && Number.isFinite(b.sortOrder);
+    if (aHas && bHas && a.sortOrder !== b.sortOrder) {
+      return (a.sortOrder as number) - (b.sortOrder as number);
+    }
+    if (aHas !== bHas) {
+      return aHas ? 1 : -1;
+    }
+    return b.lastOpenedAt - a.lastOpenedAt;
+  });
+}
+
 export async function loadAllDocumentMetas(): Promise<FolioDocumentMeta[]> {
   const metas = await idbGetAll<FolioDocumentMeta>(STORE_LIBRARY);
-  return metas.sort((a, b) => b.lastOpenedAt - a.lastOpenedAt);
+  return sortLibraryDocs(metas);
 }
 
 export function normalizeSidecar(docHash: string, raw: unknown): DocumentSidecar {

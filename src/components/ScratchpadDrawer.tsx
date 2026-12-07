@@ -69,12 +69,11 @@ export const ScratchpadDrawer: React.FC<ScratchpadDrawerProps> = ({ docHash }) =
           <button
             type="button"
             onClick={() => setScratchpadOpen(true)}
-            className="hidden md:flex fixed right-0 top-1/2 -translate-y-1/2 z-30 flex-col items-center gap-1.5 py-3 px-1.5 border border-r-0 folio-tray-shadow cursor-pointer transition-transform hover:-translate-x-0.5"
+            className="hidden md:flex fixed right-3.5 top-1/2 -translate-y-1/2 z-30 flex-col items-center gap-1.5 py-3 px-1.5 border folio-tray-shadow folio-radius-ui cursor-pointer transition-transform hover:-translate-x-0.5"
             style={{
               backgroundColor: 'var(--bg-surface)',
               borderColor: 'var(--border-subtle)',
               color: 'var(--text-ink)',
-              borderRadius: '7px 0 0 7px',
             }}
             title="Pull out Engineering Scratchpad (s)"
           >
