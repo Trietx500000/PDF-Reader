@@ -1,6 +1,15 @@
 import { useEffect, useRef } from 'react';
-import { loadCollections, saveCollections } from '@/lib/storage';
-import { ensureSampleLibrary } from '@/lib/samplePdfs';
+import {
+  loadAllDocumentMetas,
+  loadCollections,
+  saveCollections,
+} from '@/lib/storage';
+import {
+  listenForHostOpenedPdfs,
+  openLaunchPdfsOnce,
+  type ImportedPdfPayload,
+} from '@/lib/fileBridge';
+import { ensureSampleLibrary, importPdfBytes } from '@/lib/samplePdfs';
 import { useFolioStore } from '@/store/useFolioStore';
 import { ReadingDesk } from '@/components/ReadingDesk';
 import { ReaderWorkspace } from '@/components/ReaderWorkspace';
@@ -27,12 +36,76 @@ export function App() {
 
   useEffect(() => {
     let cancelled = false;
+    let unlistenHostOpen: (() => void) | null = null;
+
+    const openIncomingPdfs = async (payloads: ImportedPdfPayload[]) => {
+      let lastImportedHash: string | null = null;
+      const store = useFolioStore.getState();
+      for (const item of payloads) {
+        try {
+          const meta = await importPdfBytes(item.bytes, {
+            fileName: item.fileName,
+            deferIndexing: true,
+            onMetaUpdated: (updated) => {
+              if (!cancelled) useFolioStore.getState().upsertLibraryDoc(updated);
+            },
+          });
+          if (cancelled) return;
+          if (meta.collection && !store.collections.includes(meta.collection)) {
+            store.addCollection(meta.collection);
+          }
+          store.upsertLibraryDoc(meta);
+          lastImportedHash = meta.docHash;
+        } catch (err) {
+          if (!cancelled) {
+            store.showToast(`Could not open "${item.fileName}": ${String(err)}`);
+          }
+        }
+      }
+      if (!cancelled && lastImportedHash) {
+        await useFolioStore.getState().openDocument(lastImportedHash);
+      }
+    };
+
     const bootstrap = async () => {
       try {
-        await loadInitialPreferences();
-        const docs = await ensureSampleLibrary();
-        const storedCols = await loadCollections();
-        if (!cancelled) {
+        const [, existingMetas, storedCols, launchPdfs] = await Promise.all([
+          loadInitialPreferences(),
+          loadAllDocumentMetas(),
+          loadCollections(),
+          openLaunchPdfsOnce(),
+        ]);
+        if (cancelled) return;
+
+        if (launchPdfs.length > 0) {
+          setLibrary(existingMetas);
+          if (storedCols === null) {
+            const seededCols = Array.from(
+              new Set(
+                existingMetas
+                  .map((d) => d.collection)
+                  .filter((c) => c && c.trim() !== '')
+              )
+            );
+            await saveCollections(seededCols);
+            setCollections(seededCols);
+          }
+          await openIncomingPdfs(launchPdfs);
+          setInitialized(true);
+
+          // If first-ever launch happened via File Explorer, seed sample folios in background
+          if (existingMetas.length === 0) {
+            void ensureSampleLibrary().then((samples) => {
+              if (cancelled) return;
+              for (const sample of samples) {
+                useFolioStore.getState().upsertLibraryDoc(sample);
+              }
+            });
+          }
+        } else {
+          const docs =
+            existingMetas.length > 0 ? existingMetas : await ensureSampleLibrary();
+          if (cancelled) return;
           setLibrary(docs);
           if (storedCols === null) {
             const seeded = Array.from(
@@ -50,9 +123,20 @@ export function App() {
         }
       }
     };
+
     void bootstrap();
+    void listenForHostOpenedPdfs((payloads) => {
+      if (!cancelled) {
+        void openIncomingPdfs(payloads);
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenHostOpen = fn;
+    });
+
     return () => {
       cancelled = true;
+      unlistenHostOpen?.();
     };
   }, [loadInitialPreferences, setCollections, setInitialized, setLibrary]);
 

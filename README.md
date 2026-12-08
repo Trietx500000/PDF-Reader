@@ -1,6 +1,6 @@
 # Folio — Warm Tactile Academic PDF Reader, Study & Homework Studio
 
-Folio (**v1.2.2**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
+Folio (**v1.3.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
 
 ---
 
@@ -16,6 +16,8 @@ Folio (**v1.2.2**) is a cross-platform (Windows, macOS, Linux, Android APK, and 
 - **Free-Form Reading Desk:** Drag book covers to reorder your shelf (order persists across sessions and is not reset by re-opening a book), drag a cover onto a collection tab to move it, or use **Move Earlier / Move Later** from the cover `...` menu for touch and keyboard.
 - **Sharp Zoom & Visible Scrollbars:** PDF pages render through a double-buffered HiDPI canvas (up to 8192px per side, high-quality smoothing) so zooming never flashes blank or pixelates, and warm-toned 10px scrollbars with a stable gutter stay clearly visible beside the desk and pages.
 - **Graceful Recovery From Missing/Corrupt PDFs:** If a document's stored binary is missing or unreadable, the page sheet shows an inline "Unable to load page" card with the reason, and the Contents sidebar and Page Organizer simply skip thumbnails — no unhandled errors or blank crashes.
+- **Open Straight From File Explorer:** Register Folio as your default PDF app (or use *Open with*) and double-clicking a `.pdf` opens it directly in the reader instead of the library. A second double-click while Folio is already running forwards the file to the existing window (single-instance, token-authenticated loopback) and focuses it. Launch is fast: startup work runs in parallel, the Google Fonts stylesheet no longer blocks first paint, `pdf-lib`/export code is lazy-loaded, and cover thumbnails plus full-text indexing happen in the background after page 1 is visible.
+- **Readable In Every Theme:** The Font and Size pickers are theme-matched custom menus, and native dropdowns now follow each theme's light/dark `color-scheme`, so text keeps strong contrast across all 10 palettes.
 - **Installable PWA & Zero-Android-Studio Mobile Support:** Built-in `vite-plugin-pwa` Warm Washi manifest (`#F5F2EA`, `display: "standalone"`, Workbox offline precaching + Google Fonts runtime caching), mobile safe-area inset layout (`env(safe-area-inset-top/bottom)`), mobile window-control hiding, and automated GitHub Actions `.apk` builds.
 
 ---
@@ -109,10 +111,31 @@ bun run tauri android build -- --apk
 - **CI (`.github/workflows/ci.yml`):** Runs `audit:paths`, `bun test`, `bun run build` (`tsc --noEmit && vite build`), and `cargo test` across Ubuntu (`ubuntu-22.04`), Windows (`windows-latest`), and macOS (`macos-latest`) on every push and PR to `main`.
 - **Desktop Release Installers (`.github/workflows/release.yml`):** Builds Windows (`.msi`, `-setup.exe`), macOS Universal Apple Silicon + Intel (`.dmg`, `.app.tar.gz`), and Linux (`.deb`, `.rpm`, `.AppImage`), and publishes them to GitHub Releases on `v*` tags (supporting optional Apple/Tauri signing secrets when present):
   ```bash
-  git tag -a v1.2.2 -m "Folio v1.2.2"
-  git push origin v1.2.2
+  git tag -a v1.3.0 -m "Folio v1.3.0"
+  git push origin v1.3.0
   ```
   Or run **Release Desktop Installers -> Run workflow** manually to build and upload installer workflow artifacts.
+
+---
+
+## Release Notes
+
+### v1.3.0
+
+**Added**
+- Open PDFs directly from Windows File Explorer / *Open with* / default-app association; PDF `fileAssociations` registered in `tauri.conf.json`.
+- Single-instance forwarding: opening another PDF while Folio runs focuses the existing window and opens the file there.
+- Free-form Reading Desk: drag-to-reorder covers, drag onto collection tabs, *Move Earlier / Move Later*.
+- PDF filename / title search surfaced as **Document** hits above passage hits.
+- Inline "Unable to load page" recovery for missing or corrupt PDFs.
+
+**Improved**
+- Much faster File Explorer open: parallel bootstrap, non-blocking fonts, lazy-loaded `pdf-lib`, deferred thumbnail + FTS indexing, and a stale Service Worker cleanup inside the desktop shell so rebuilt bundles always take effect.
+- Sharper HiDPI zoom (double-buffered canvas up to 8192px per side) and clearly visible warm 10px scrollbars.
+
+**Fixed**
+- Low-contrast Font/Size dropdown text on every theme (custom theme-matched menus + per-theme `color-scheme`).
+- Unhandled promise rejections when a PDF binary is missing.
 
 ---
 

@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type { PageEntry } from '@/types/folio';
-import { exportFlattenedPdf } from '@/lib/pdfExporter';
 import { useFolioStore } from '@/store/useFolioStore';
 import { TopBar } from '@/components/TopBar';
 import { TocSidebar } from '@/components/TocSidebar';
@@ -110,6 +109,7 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
     if (!activeDocHash || !sidecar || !meta) return;
     setExporting(true);
     try {
+      const { exportFlattenedPdf } = await import('@/lib/pdfExporter');
       const base = meta.fileName.replace(/\.pdf$/i, '');
       await exportFlattenedPdf(
         activeDocHash,

@@ -1,8 +1,60 @@
+import fs from 'node:fs';
 import path from 'node:path';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { VitePWA } from 'vite-plugin-pwa';
+
+/**
+ * Ensures the Workbox service worker is strictly for web browser PWA hosting.
+ * Inside Tauri desktop/mobile (`tauri.localhost` or `tauri:` protocol), bundled
+ * assets already live inside the binary; any previously registered SW from older
+ * builds automatically unregisters itself, clears stale caches, and reloads once.
+ */
+function tauriSwCleanupPlugin(): Plugin {
+  return {
+    name: 'folio-tauri-sw-cleanup',
+    apply: 'build',
+    enforce: 'post',
+    closeBundle: {
+      sequential: true,
+      order: 'post',
+      handler() {
+        const swPath = path.resolve(__dirname, 'dist', 'sw.js');
+        if (!fs.existsSync(swPath)) return;
+        const original = fs.readFileSync(swPath, 'utf8');
+        if (original.includes('folio-tauri-sw-cleanup')) return;
+        const wrapped = `/* folio-tauri-sw-cleanup */
+if (typeof self !== 'undefined' && (self.location.hostname === 'tauri.localhost' || self.location.protocol === 'tauri:')) {
+  self.addEventListener('install', () => {
+    self.skipWaiting();
+  });
+  self.addEventListener('activate', (event) => {
+    event.waitUntil((async () => {
+      try {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      } catch {}
+      try {
+        await self.registration.unregister();
+      } catch {}
+      try {
+        const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        for (const c of clients) {
+          c.postMessage({ type: 'FOLIO_SW_CLEARED' });
+        }
+      } catch {}
+    })());
+  });
+} else {
+${original}
+}
+`;
+        fs.writeFileSync(swPath, wrapped, 'utf8');
+      },
+    },
+  };
+}
 
 export default defineConfig({
   plugins: [
@@ -10,7 +62,7 @@ export default defineConfig({
     tailwindcss(),
     VitePWA({
       registerType: 'autoUpdate',
-      injectRegister: 'auto',
+      injectRegister: null,
       includeAssets: [
         'favicon.svg',
         'icons/apple-touch-icon.png',
@@ -86,6 +138,7 @@ export default defineConfig({
         ],
       },
     }),
+    tauriSwCleanupPlugin(),
   ],
   resolve: {
     alias: {

@@ -1,4 +1,3 @@
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import type { FolioDocumentMeta, IndexedPageText } from '@/types/folio';
 import { computeDocumentFingerprint } from '@/lib/fingerprint';
 import { pdfEngine } from '@/lib/pdfEngine';
@@ -6,6 +5,8 @@ import {
   createEmptySidecar,
   hasSidecar,
   loadAllDocumentMetas,
+  loadDocumentBinary,
+  loadDocumentMeta,
   saveDocumentBinary,
   saveDocumentMeta,
   saveSearchPages,
@@ -13,6 +14,7 @@ import {
 } from '@/lib/storage';
 
 async function buildCs204SamplePdf(): Promise<Uint8Array> {
+  const { PDFDocument, StandardFonts, rgb } = await import('pdf-lib');
   const pdfDoc = await PDFDocument.create();
   const sans = await pdfDoc.embedFont(StandardFonts.Helvetica);
   const sansBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
@@ -228,6 +230,7 @@ async function buildCs204SamplePdf(): Promise<Uint8Array> {
 }
 
 async function buildBookSamplePdf(): Promise<Uint8Array> {
+  const { PDFDocument, StandardFonts, rgb } = await import('pdf-lib');
   const pdfDoc = await PDFDocument.create();
   const serif = await pdfDoc.embedFont(StandardFonts.TimesRoman);
   const serifBold = await pdfDoc.embedFont(StandardFonts.TimesRomanBold);
@@ -355,6 +358,8 @@ export async function importPdfBytes(
     collection?: string;
     isSample?: boolean;
     initialPage?: number;
+    deferIndexing?: boolean;
+    onMetaUpdated?: (meta: FolioDocumentMeta) => void;
   }
 ): Promise<FolioDocumentMeta> {
   if (!bytes || bytes.byteLength === 0) {
@@ -363,6 +368,21 @@ export async function importPdfBytes(
 
   const docHash = await computeDocumentFingerprint(bytes);
 
+  // Fast path: if this exact PDF is already stored locally, skip re-writing,
+  // re-thumbnailing, and re-indexing so opening from File Explorer is instant.
+  const [existingMeta, existingBinary] = await Promise.all([
+    loadDocumentMeta(docHash),
+    loadDocumentBinary(docHash),
+  ]);
+  if (existingMeta && existingBinary && existingBinary.byteLength > 0) {
+    const touched: FolioDocumentMeta = {
+      ...existingMeta,
+      lastOpenedAt: Date.now(),
+    };
+    void saveDocumentMeta(touched);
+    return touched;
+  }
+
   // Validate PDF structure BEFORE writing to persistent storage so corrupt files don't pollute IndexedDB
   const doc = await pdfEngine.loadDocument(docHash, bytes);
   if (!doc || doc.numPages < 1) {
@@ -370,9 +390,14 @@ export async function importPdfBytes(
     throw new Error('PDF contains zero readable pages.');
   }
 
-  await saveDocumentBinary(docHash, bytes);
+  if (opts.deferIndexing) {
+    // Persist the PDF binary in the background (tracked by pendingBinaryWrites)
+    // so page 1 paints immediately from pdfEngine's in-memory cache.
+    void saveDocumentBinary(docHash, bytes).catch(() => {});
+  } else {
+    await saveDocumentBinary(docHash, bytes);
+  }
   const firstPage = await pdfEngine.getPageMeta(docHash, 1);
-  const thumbnailDataUrl = await pdfEngine.renderThumbnail(docHash, 1, 180);
 
   const cleanTitle =
     (opts.title ??
@@ -394,9 +419,13 @@ export async function importPdfBytes(
     addedAt: Date.now(),
     currentPage: opts.initialPage ?? 1,
     progress: Number(((opts.initialPage ?? 1) / Math.max(1, doc.numPages)).toFixed(2)),
-    thumbnailDataUrl,
+    thumbnailDataUrl: undefined,
     isSample: opts.isSample,
   };
+
+  if (!opts.deferIndexing) {
+    meta.thumbnailDataUrl = await pdfEngine.renderThumbnail(docHash, 1, 180);
+  }
 
   await saveDocumentMeta(meta);
 
@@ -407,19 +436,44 @@ export async function importPdfBytes(
     await saveSidecar(emptySidecar);
   }
 
-  const extracted = await pdfEngine.extractAllPagesText(docHash);
-  const searchableTitle =
-    meta.fileName && meta.fileName.toLowerCase() !== `${meta.title.toLowerCase()}.pdf`
-      ? `${meta.title} (${meta.fileName})`
-      : `${meta.title} ${meta.fileName}`;
-  const indexed: IndexedPageText[] = extracted.map((p) => ({
-    docHash,
-    title: meta.title,
-    collection: meta.collection,
-    pageNum: p.pageNum,
-    body: p.body,
-  }));
-  await saveSearchPages(docHash, searchableTitle, indexed);
+  const runSearchIndexing = async () => {
+    const extracted = await pdfEngine.extractAllPagesText(docHash);
+    const searchableTitle =
+      meta.fileName && meta.fileName.toLowerCase() !== `${meta.title.toLowerCase()}.pdf`
+        ? `${meta.title} (${meta.fileName})`
+        : `${meta.title} ${meta.fileName}`;
+    const indexed: IndexedPageText[] = extracted.map((p) => ({
+      docHash,
+      title: meta.title,
+      collection: meta.collection,
+      pageNum: p.pageNum,
+      body: p.body,
+    }));
+    await saveSearchPages(docHash, searchableTitle, indexed);
+  };
+
+  if (opts.deferIndexing) {
+    // Generate thumbnail & full-text FTS index in background so page 1 renders immediately
+    void (async () => {
+      try {
+        const thumb = await pdfEngine.renderThumbnail(docHash, 1, 180);
+        if (thumb) {
+          const updated: FolioDocumentMeta = { ...meta, thumbnailDataUrl: thumb };
+          await saveDocumentMeta(updated);
+          opts.onMetaUpdated?.(updated);
+        }
+      } catch {
+        // Non-fatal background thumbnail error
+      }
+      try {
+        await runSearchIndexing();
+      } catch {
+        // Non-fatal background search indexing error
+      }
+    })();
+  } else {
+    await runSearchIndexing();
+  }
 
   return meta;
 }

@@ -10,7 +10,6 @@ import {
 } from 'lucide-react';
 import type { PageEntry } from '@/types/folio';
 import { pdfEngine } from '@/lib/pdfEngine';
-import { exportFlattenedPdf } from '@/lib/pdfExporter';
 import { useFolioStore } from '@/store/useFolioStore';
 
 interface PageOrganizerModalProps {
@@ -115,6 +114,7 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
       return;
     }
     try {
+      const { exportFlattenedPdf } = await import('@/lib/pdfExporter');
       await exportFlattenedPdf(
         docHash,
         `${(meta?.fileName.replace(/\.pdf$/i, '') || 'folio')}-extract.pdf`,

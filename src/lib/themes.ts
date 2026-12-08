@@ -435,4 +435,5 @@ export function applyThemeToDocument(prefs: AppPreferences): void {
   root.style.setProperty('--radius-paper', corner.paperRadius);
   root.dataset.theme = theme.id;
   root.dataset.dark = theme.isDark ? 'true' : 'false';
+  root.style.colorScheme = theme.isDark ? 'dark' : 'light';
 }

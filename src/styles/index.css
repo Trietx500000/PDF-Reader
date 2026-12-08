@@ -2,6 +2,7 @@
 @import "katex/dist/katex.min.css";
 
 :root {
+  color-scheme: light;
   --bg-desk: #eae5d9;
   --bg-surface: #f5f2ea;
   --bg-chrome: var(--bg-surface);
@@ -33,6 +34,7 @@
 }
 
 [data-dark='true'] {
+  color-scheme: dark;
   --shadow-paper: 0 2px 14px rgba(0, 0, 0, 0.36);
   --shadow-tray: 0 4px 20px rgba(0, 0, 0, 0.48);
   --shadow-float: 0 10px 32px rgba(0, 0, 0, 0.55);
@@ -195,4 +197,25 @@ body,
   background: color-mix(in srgb, var(--text-muted) 68%, transparent);
   border: 2px solid transparent;
   background-clip: content-box;
+}
+
+/* Guarantee high contrast across all light/dark themes for native select menus and custom pickers */
+select {
+  background-color: var(--bg-surface);
+  color: var(--text-ink);
+}
+
+select option,
+select optgroup {
+  background-color: var(--bg-paper);
+  color: var(--text-ink);
+}
+
+select optgroup {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.folio-menu-item:hover {
+  background-color: color-mix(in srgb, var(--text-ink) 9%, transparent);
 }

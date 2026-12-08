@@ -133,3 +133,82 @@ export async function saveExportedPdf(
 
   void getPlatformInfoSync();
 }
+
+interface LaunchPdfRef {
+  path: string;
+  fileName: string;
+}
+
+/**
+ * Reads any PDF file paths passed by the OS when launching Folio (e.g. Windows
+ * File Explorer "Open with" / default PDF association) via raw binary Tauri IPC.
+ */
+export async function openLaunchPdfsFromHost(): Promise<ImportedPdfPayload[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const refs = await invoke<LaunchPdfRef[]>('take_launch_pdf_paths');
+    if (!Array.isArray(refs) || refs.length === 0) return [];
+
+    const results: ImportedPdfPayload[] = [];
+    for (const entry of refs) {
+      try {
+        const raw = await invoke<ArrayBuffer | number[] | Uint8Array>(
+          'read_pdf_file_bytes',
+          { path: entry.path }
+        );
+        const bytes =
+          raw instanceof Uint8Array
+            ? raw
+            : raw instanceof ArrayBuffer
+            ? new Uint8Array(raw)
+            : new Uint8Array(raw);
+        if (bytes.byteLength > 0) {
+          results.push({
+            fileName: extractFileNameFromUri(entry.fileName || entry.path),
+            bytes,
+          });
+        }
+      } catch {
+        // Skip unreadable launch path without blocking startup
+      }
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+let initialLaunchPromise: Promise<ImportedPdfPayload[]> | null = null;
+
+/**
+ * Fetches initial CLI/host launch PDFs once per page session so React StrictMode
+ * double-mounts cannot accidentally drain and lose launch files.
+ */
+export function openLaunchPdfsOnce(): Promise<ImportedPdfPayload[]> {
+  if (!initialLaunchPromise) {
+    initialLaunchPromise = openLaunchPdfsFromHost();
+  }
+  return initialLaunchPromise;
+}
+
+/**
+ * Listens for OS file-open events emitted while the app is already running.
+ */
+export async function listenForHostOpenedPdfs(
+  onPdfs: (payloads: ImportedPdfPayload[]) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    const { listen } = await import('@tauri-apps/api/event');
+    const unlisten = await listen('folio://launch-pdfs', async () => {
+      const payloads = await openLaunchPdfsFromHost();
+      if (payloads.length > 0) {
+        onPdfs(payloads);
+      }
+    });
+    return unlisten;
+  } catch {
+    return () => {};
+  }
+}

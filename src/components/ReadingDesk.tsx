@@ -96,6 +96,8 @@ export const ReadingDesk: React.FC = () => {
           const meta = await importPdfBytes(item.bytes, {
             fileName: item.fileName,
             collection: activeCollection !== 'All' ? activeCollection : '',
+            deferIndexing: true,
+            onMetaUpdated: (updated) => upsertLibraryDoc(updated),
           });
           if (meta.collection && !collections.includes(meta.collection)) {
             addCollection(meta.collection);

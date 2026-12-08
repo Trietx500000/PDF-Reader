@@ -132,17 +132,40 @@ export function createEmptySidecar(docHash: string): DocumentSidecar {
   };
 }
 
+const pendingBinaryWrites = new Map<string, Promise<void>>();
+
 export async function saveDocumentBinary(docHash: string, bytes: Uint8Array): Promise<void> {
-  await idbSet(STORE_DOCS, docHash, bytes);
+  const prev = pendingBinaryWrites.get(docHash) ?? Promise.resolve();
+  const writePromise = prev
+    .catch(() => {})
+    .then(() => idbSet(STORE_DOCS, docHash, bytes))
+    .finally(() => {
+      if (pendingBinaryWrites.get(docHash) === writePromise) {
+        pendingBinaryWrites.delete(docHash);
+      }
+    });
+  pendingBinaryWrites.set(docHash, writePromise);
+  await writePromise;
 }
 
 export async function loadDocumentBinary(docHash: string): Promise<Uint8Array | null> {
+  const pending = pendingBinaryWrites.get(docHash);
+  if (pending) {
+    await pending.catch(() => {});
+  }
   const res = await idbGet<Uint8Array>(STORE_DOCS, docHash);
   return res ?? null;
 }
 
 export async function saveDocumentMeta(meta: FolioDocumentMeta): Promise<void> {
   await idbSet(STORE_LIBRARY, meta.docHash, meta);
+}
+
+export async function loadDocumentMeta(
+  docHash: string
+): Promise<FolioDocumentMeta | null> {
+  const res = await idbGet<FolioDocumentMeta>(STORE_LIBRARY, docHash);
+  return res ?? null;
 }
 
 export function sortLibraryDocs(metas: FolioDocumentMeta[]): FolioDocumentMeta[] {
