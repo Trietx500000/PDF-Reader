@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import type { PageEntry } from '@/types/folio';
 import { useFolioStore } from '@/store/useFolioStore';
 import { TopBar } from '@/components/TopBar';
@@ -10,6 +10,12 @@ import { EditToolbar } from '@/components/EditToolbar';
 import { FormulaPeekCard } from '@/components/FormulaPeekCard';
 import { PageOrganizerModal } from '@/components/PageOrganizerModal';
 import { MobileBottomBar } from '@/components/MobileBottomBar';
+
+const ExportOptionsModal = React.lazy(() =>
+  import('@/components/ExportOptionsModal').then((m) => ({
+    default: m.ExportOptionsModal,
+  }))
+);
 
 export const buildPageEntries = (
   pageCount: number,
@@ -62,9 +68,10 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
   const addNoteBox = useFolioStore((s) => s.addNoteBox);
   const addPastedImage = useFolioStore((s) => s.addPastedImage);
   const setCurrentPage = useFolioStore((s) => s.setCurrentPage);
+  const openExportModal = useFolioStore((s) => s.openExportModal);
+  const exportModalOpen = useFolioStore((s) => s.exportModalOpen);
   const showToast = useFolioStore((s) => s.showToast);
 
-  const [exporting, setExporting] = useState(false);
   const [pinPeekMode, setPinPeekMode] = useState(false);
 
   const meta = library.find((d) => d.docHash === activeDocHash);
@@ -105,27 +112,12 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
     insertScratchPage(activeDocHash, anchorPdfIdx);
   }, [activeDocHash, insertScratchPage, pageEntries, sidecar]);
 
-  const handleExportPdf = useCallback(async () => {
+  const handleExportPdf = useCallback(() => {
     if (!activeDocHash || !sidecar || !meta) return;
-    setExporting(true);
-    try {
-      const { exportFlattenedPdf } = await import('@/lib/pdfExporter');
-      const base = meta.fileName.replace(/\.pdf$/i, '');
-      await exportFlattenedPdf(
-        activeDocHash,
-        `${base}-folio-edited.pdf`,
-        pageEntries,
-        sidecar
-      );
-      showToast('Exported flattened PDF');
-    } catch (err) {
-      showToast(`Export failed: ${String(err)}`);
-    } finally {
-      setExporting(false);
-    }
-  }, [activeDocHash, meta, pageEntries, showToast, sidecar]);
+    openExportModal(null);
+  }, [activeDocHash, meta, openExportModal, sidecar]);
 
-  onExportRef.current = () => void handleExportPdf();
+  onExportRef.current = handleExportPdf;
   onInsertPageRef.current = handleInsertPageBelow;
   onJumpPageRef.current = jumpToPage;
 
@@ -198,8 +190,8 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
     >
       <TopBar
         totalVisualPages={pageEntries.length}
-        onExportPdf={() => void handleExportPdf()}
-        exporting={exporting}
+        onExportPdf={handleExportPdf}
+        exporting={false}
         onJumpToPage={jumpToPage}
       />
 
@@ -243,7 +235,7 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
 
       <EditToolbar onInsertImageFile={handleInsertImageFile} />
 
-      <MobileBottomBar onExportPdf={() => void handleExportPdf()} />
+      <MobileBottomBar onExportPdf={handleExportPdf} />
 
       {/* Pinned Reference Formula Peek Cards */}
       {(sidecar?.formulaPeeks ?? []).map((peek) => (
@@ -251,6 +243,15 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
       ))}
 
       <PageOrganizerModal docHash={activeDocHash} pageEntries={pageEntries} />
+      {exportModalOpen && sidecar && (
+        <Suspense fallback={null}>
+          <ExportOptionsModal
+            docHash={activeDocHash}
+            pageEntries={pageEntries}
+            sidecar={sidecar}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

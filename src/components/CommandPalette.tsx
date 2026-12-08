@@ -98,7 +98,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         {
           id: 'export',
           group: 'Workspace',
-          label: 'Export Flattened PDF',
+          label: 'Export PDF & Security Options…',
           run: () => onExportPdf(),
         }
       );

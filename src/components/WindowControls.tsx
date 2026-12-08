@@ -1,6 +1,7 @@
 import React from 'react';
 import { Minus, Square, X } from 'lucide-react';
 import { usePlatform } from '@/lib/platform';
+import { flushPendingSaves } from '@/store/useFolioStore';
 
 export const WindowControls: React.FC = () => {
   const { isDesktopTauri } = usePlatform();
@@ -25,6 +26,11 @@ export const WindowControls: React.FC = () => {
   };
 
   const handleClose = async () => {
+    try {
+      await flushPendingSaves();
+    } catch {
+      // Never block window close if storage flush errors
+    }
     try {
       const { getCurrentWindow } = await import('@tauri-apps/api/window');
       await getCurrentWindow().close();

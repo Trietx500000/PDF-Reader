@@ -114,6 +114,7 @@ export function createEmptySidecar(docHash: string): DocumentSidecar {
     version: 1,
     docHash,
     currentPage: 1,
+    scrollPageOffset: 0,
     zoom: 1,
     bookmarks: [],
     pageOrder: null,
@@ -133,6 +134,21 @@ export function createEmptySidecar(docHash: string): DocumentSidecar {
 }
 
 const pendingBinaryWrites = new Map<string, Promise<void>>();
+const activeStorageWrites = new Set<Promise<void>>();
+
+function trackStorageWrite(promise: Promise<void>): Promise<void> {
+  const tracked = promise.finally(() => {
+    activeStorageWrites.delete(tracked);
+  });
+  activeStorageWrites.add(tracked);
+  return tracked;
+}
+
+export async function awaitPendingStorageWrites(): Promise<void> {
+  while (activeStorageWrites.size > 0) {
+    await Promise.allSettled(Array.from(activeStorageWrites));
+  }
+}
 
 export async function saveDocumentBinary(docHash: string, bytes: Uint8Array): Promise<void> {
   const prev = pendingBinaryWrites.get(docHash) ?? Promise.resolve();
@@ -158,7 +174,7 @@ export async function loadDocumentBinary(docHash: string): Promise<Uint8Array | 
 }
 
 export async function saveDocumentMeta(meta: FolioDocumentMeta): Promise<void> {
-  await idbSet(STORE_LIBRARY, meta.docHash, meta);
+  await trackStorageWrite(idbSet(STORE_LIBRARY, meta.docHash, meta));
 }
 
 export async function loadDocumentMeta(
@@ -200,6 +216,7 @@ export function normalizeSidecar(docHash: string, raw: unknown): DocumentSidecar
     version: 1,
     docHash: typeof r.docHash === 'string' && r.docHash.trim() ? r.docHash : docHash,
     currentPage: Math.round(safeNum(r.currentPage, 1, 1, 100_000)),
+    scrollPageOffset: Number(safeNum(r.scrollPageOffset, 0, 0, 1).toFixed(3)),
     zoom: Number(safeNum(r.zoom, 1, 0.5, 4).toFixed(2)),
     bookmarks: Array.isArray(r.bookmarks)
       ? r.bookmarks.filter((b): b is number => typeof b === 'number' && Number.isFinite(b) && b >= 1)
@@ -246,27 +263,68 @@ export async function hasSidecar(docHash: string): Promise<boolean> {
 }
 
 export async function loadSidecar(docHash: string): Promise<DocumentSidecar> {
-  const tauriJson = await invokeTauri<string | null>('read_sidecar', { docHash });
+  const [tauriJson, rawLocal] = await Promise.all([
+    invokeTauri<string | null>('read_sidecar', { docHash }),
+    idbGet<DocumentSidecar>(STORE_SIDECARS, docHash),
+  ]);
+
+  let diskSidecar: DocumentSidecar | null = null;
+  let diskTimestamp = -1;
   if (tauriJson) {
     try {
-      const parsed = normalizeSidecar(docHash, JSON.parse(tauriJson));
-      await idbSet(STORE_SIDECARS, docHash, parsed);
-      return parsed;
+      const parsedRaw = JSON.parse(tauriJson) as Partial<DocumentSidecar> | null;
+      if (parsedRaw && typeof parsedRaw === 'object') {
+        diskTimestamp =
+          typeof parsedRaw.updatedAt === 'number' && Number.isFinite(parsedRaw.updatedAt)
+            ? parsedRaw.updatedAt
+            : 0;
+        diskSidecar = normalizeSidecar(docHash, parsedRaw);
+      }
     } catch {
-      // fall through to IndexedDB
+      diskSidecar = null;
     }
   }
-  const local = await idbGet<DocumentSidecar>(STORE_SIDECARS, docHash);
-  return local ? normalizeSidecar(docHash, local) : createEmptySidecar(docHash);
+
+  const localSidecar = rawLocal ? normalizeSidecar(docHash, rawLocal) : null;
+  const localTimestamp =
+    rawLocal && typeof rawLocal.updatedAt === 'number' && Number.isFinite(rawLocal.updatedAt)
+      ? rawLocal.updatedAt
+      : 0;
+
+  if (diskSidecar && localSidecar) {
+    if (localTimestamp > diskTimestamp) {
+      // Heal stale disk sidecar asynchronously when IndexedDB holds newer edits/page position
+      void invokeTauri('write_sidecar', {
+        docHash,
+        payload: JSON.stringify(localSidecar),
+      });
+      return localSidecar;
+    }
+    if (diskTimestamp > localTimestamp) {
+      void idbSet(STORE_SIDECARS, docHash, diskSidecar);
+    }
+    return diskSidecar;
+  }
+
+  if (diskSidecar) {
+    await idbSet(STORE_SIDECARS, docHash, diskSidecar);
+    return diskSidecar;
+  }
+
+  return localSidecar ?? createEmptySidecar(docHash);
 }
 
 export async function saveSidecar(sidecar: DocumentSidecar): Promise<void> {
   const payload: DocumentSidecar = { ...sidecar, updatedAt: Date.now() };
-  await idbSet(STORE_SIDECARS, sidecar.docHash, payload);
-  await invokeTauri('write_sidecar', {
-    docHash: sidecar.docHash,
-    payload: JSON.stringify(payload),
-  });
+  await trackStorageWrite(
+    Promise.all([
+      idbSet(STORE_SIDECARS, sidecar.docHash, payload),
+      invokeTauri('write_sidecar', {
+        docHash: sidecar.docHash,
+        payload: JSON.stringify(payload),
+      }),
+    ]).then(() => undefined)
+  );
 }
 
 export async function saveSearchPages(

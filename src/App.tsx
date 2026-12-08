@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { Suspense, lazy, useEffect, useRef } from 'react';
 import {
   loadAllDocumentMetas,
   loadCollections,
@@ -10,15 +10,30 @@ import {
   type ImportedPdfPayload,
 } from '@/lib/fileBridge';
 import { ensureSampleLibrary, importPdfBytes } from '@/lib/samplePdfs';
-import { useFolioStore } from '@/store/useFolioStore';
-import { ReadingDesk } from '@/components/ReadingDesk';
-import { ReaderWorkspace } from '@/components/ReaderWorkspace';
-import { SettingsView } from '@/components/SettingsView';
+import { flushPendingSaves, useFolioStore } from '@/store/useFolioStore';
 import { ComfortPopover } from '@/components/ComfortPopover';
-import { AppearanceStudioModal } from '@/components/AppearanceStudioModal';
-import { SearchOverlay } from '@/components/SearchOverlay';
-import { CommandPalette } from '@/components/CommandPalette';
 import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts';
+
+const ReadingDesk = lazy(() =>
+  import('@/components/ReadingDesk').then((m) => ({ default: m.ReadingDesk }))
+);
+const ReaderWorkspace = lazy(() =>
+  import('@/components/ReaderWorkspace').then((m) => ({ default: m.ReaderWorkspace }))
+);
+const SettingsView = lazy(() =>
+  import('@/components/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const AppearanceStudioModal = lazy(() =>
+  import('@/components/AppearanceStudioModal').then((m) => ({
+    default: m.AppearanceStudioModal,
+  }))
+);
+const SearchOverlay = lazy(() =>
+  import('@/components/SearchOverlay').then((m) => ({ default: m.SearchOverlay }))
+);
+const CommandPalette = lazy(() =>
+  import('@/components/CommandPalette').then((m) => ({ default: m.CommandPalette }))
+);
 
 export function App() {
   const initialized = useFolioStore((s) => s.initialized);
@@ -140,6 +155,57 @@ export function App() {
     };
   }, [loadInitialPreferences, setCollections, setInitialized, setLibrary]);
 
+  // Flush pending page/scroll/annotation saves on close, hide, or OS close request
+  useEffect(() => {
+    let unlistenClose: (() => void) | null = null;
+    let disposed = false;
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        void flushPendingSaves();
+      }
+    };
+    const handlePageHide = () => {
+      void flushPendingSaves();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
+
+    const hasTauri =
+      typeof window !== 'undefined' &&
+      Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+
+    if (hasTauri) {
+      void (async () => {
+        try {
+          const { listen } = await import('@tauri-apps/api/event');
+          const { invoke } = await import('@tauri-apps/api/core');
+          const fn = await listen('folio://flush-before-close', async () => {
+            try {
+              await flushPendingSaves();
+            } finally {
+              await invoke('confirm_window_close').catch(() => {});
+            }
+          });
+          if (disposed) fn();
+          else unlistenClose = fn;
+        } catch {
+          // ignore outside Tauri
+        }
+      })();
+    }
+
+    return () => {
+      disposed = true;
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handlePageHide);
+      unlistenClose?.();
+    };
+  }, []);
+
   useKeyboardShortcuts({
     onNextPage: () => {
       const s = useFolioStore.getState();
@@ -173,25 +239,29 @@ export function App() {
 
   return (
     <div className="h-full w-full relative overflow-hidden">
-      {screen === 'desk' && <ReadingDesk />}
-      {screen === 'reader' && (
-        <ReaderWorkspace
-          scrollContainerRef={scrollContainerRef}
-          onExportRef={onExportRef}
-          onInsertPageRef={onInsertPageRef}
-          onJumpPageRef={onJumpPageRef}
-        />
-      )}
-      {screen === 'settings' && <SettingsView />}
+      <Suspense fallback={null}>
+        {screen === 'desk' && <ReadingDesk />}
+        {screen === 'reader' && (
+          <ReaderWorkspace
+            scrollContainerRef={scrollContainerRef}
+            onExportRef={onExportRef}
+            onInsertPageRef={onInsertPageRef}
+            onJumpPageRef={onJumpPageRef}
+          />
+        )}
+        {screen === 'settings' && <SettingsView />}
+      </Suspense>
 
       {/* Global Overlays */}
       <ComfortPopover />
-      <AppearanceStudioModal />
-      <SearchOverlay />
-      <CommandPalette
-        onInsertPageBelow={() => onInsertPageRef.current()}
-        onExportPdf={() => onExportRef.current()}
-      />
+      <Suspense fallback={null}>
+        <AppearanceStudioModal />
+        <SearchOverlay />
+        <CommandPalette
+          onInsertPageBelow={() => onInsertPageRef.current()}
+          onExportPdf={() => onExportRef.current()}
+        />
+      </Suspense>
 
       {/* Quiet Tactile Toast */}
       {toast && (

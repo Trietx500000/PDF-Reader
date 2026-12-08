@@ -344,7 +344,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 mode === 'edit' ? 'var(--accent)' : 'var(--border-subtle)',
               color: mode === 'edit' ? '#FCFBF8' : 'var(--text-ink)',
             }}
-            title="Flatten edits and download standard PDF"
+            title="Export PDF, password-protect, images, or notes backup"
           >
             <Download size={13} />
             <span className="hidden sm:inline">

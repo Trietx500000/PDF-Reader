@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
 import { createEmptySidecar } from '@/lib/storage';
-import { useFolioStore } from '@/store/useFolioStore';
+import { flushPendingSaves, useFolioStore } from '@/store/useFolioStore';
 import type { InkStroke, TextBoxItem } from '@/types/folio';
 
 const DOC = 'test-doc-hash-01';
@@ -142,5 +142,45 @@ describe('useFolioStore workspace & undo behavior', () => {
     const note = useFolioStore.getState().sidecars[DOC].noteBoxes[0];
     expect(note.x).toBe(0.1);
     expect(note.y).toBe(0.1);
+  });
+
+  test('setCurrentPage persists sub-page scrollPageOffset, flushPendingSaves settles immediately, and openDocument preserves vs jumps cleanly', async () => {
+    const store = useFolioStore.getState();
+    store.setLibrary([
+      {
+        docHash: DOC,
+        title: 'Multi Page Doc',
+        fileName: 'multi.pdf',
+        collection: 'Lectures',
+        pageCount: 12,
+        aspectRatio: 1.3,
+        fileSize: 2048,
+        lastOpenedAt: 1000,
+        addedAt: 1000,
+        currentPage: 1,
+        progress: 0.08,
+      },
+    ]);
+
+    store.setCurrentPage(DOC, 7, 12, 0.482);
+    const sc = useFolioStore.getState().sidecars[DOC];
+    expect(sc.currentPage).toBe(7);
+    expect(sc.scrollPageOffset).toBe(0.482);
+    expect(useFolioStore.getState().library[0].currentPage).toBe(7);
+
+    // Flushing cancels pending 180ms save timers and completes without error
+    await flushPendingSaves();
+
+    // Reopening without targetPage preserves viewed page and offset and bumps scrollRestoreNonce
+    const prevNonce = useFolioStore.getState().scrollRestoreNonce;
+    await useFolioStore.getState().openDocument(DOC);
+    expect(useFolioStore.getState().sidecars[DOC].currentPage).toBe(7);
+    expect(useFolioStore.getState().sidecars[DOC].scrollPageOffset).toBe(0.482);
+    expect(useFolioStore.getState().scrollRestoreNonce).toBe(prevNonce + 1);
+
+    // Opening with explicit targetPage jumps to top of targetPage
+    await useFolioStore.getState().openDocument(DOC, 3);
+    expect(useFolioStore.getState().sidecars[DOC].currentPage).toBe(3);
+    expect(useFolioStore.getState().sidecars[DOC].scrollPageOffset).toBe(0);
   });
 });

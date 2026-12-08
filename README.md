@@ -1,6 +1,6 @@
 # Folio — Warm Tactile Academic PDF Reader, Study & Homework Studio
 
-Folio (**v1.3.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
+Folio (**v1.4.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
 
 ---
 
@@ -11,7 +11,9 @@ Folio (**v1.3.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and 
 - **Three Focused Modes (`Read | Study | Edit`):**
   - **Read:** Auto-retracting top bar, `Single` / `Continuous` / `Spread` layouts with scroll-synced active page tracking, adjustable margins, Reading Ruler, Bookmarks & TOC thumbnail sidebar, Zen mode (`Z`), and a 4-action text selection popover.
   - **Study:** Pull-out Engineering Scratchpad (docked side-by-side on desktop, responsive sheet on mobile), `perfect-freehand` vector ink, multiply highlighter, atomic single-Undo stroke & element eraser, draggable Markdown + KaTeX `NoteOverlay` cards, collapsible & removable **Formula Peek** cards (`Pin Peek` button or `Alt+Drag`), and `+ Page` inserted solution sheets.
-  - **Edit:** Click-anywhere homework typewriter with printed-line baseline snapping, **9 curated fonts** across **Core** (*Sans*, *Literata Serif*, *JetBrains Mono*), **Academic & Form** (*EB Garamond*, *STIX Math*, *Courier Prime*), and **Handwriting** (*Patrick Hand*, *Caveat Script*, *Shantell Sans*), persistent bottom **Font / Size / Ink** bars (`EditToolbar` & `MobileBottomBar`) plus inline contextual mini-toolbar, direct drag-to-move / corner-resize / double-click-to-edit text boxes, live `fx` KaTeX math nodes, stamps (`✓`, `✗`, circle, box, date), color-sampling whiteouts, clipboard/file image pasting, Page Organizer (reorder, rotate, insert sheets, extract subset PDF), and 1-click flattened **Export PDF** via `pdf-lib` (with crisp 2× rasterization for non-WinAnsi Unicode & styled web fonts).
+  - **Edit:** Click-anywhere homework typewriter with printed-line baseline snapping, **9 curated fonts** across **Core** (*Sans*, *Literata Serif*, *JetBrains Mono*), **Academic & Form** (*EB Garamond*, *STIX Math*, *Courier Prime*), and **Handwriting** (*Patrick Hand*, *Caveat Script*, *Shantell Sans*), persistent bottom **Font / Size / Ink** bars (`EditToolbar` & `MobileBottomBar`) plus inline contextual mini-toolbar, direct drag-to-move / corner-resize / double-click-to-edit text boxes, live `fx` KaTeX math nodes, stamps (`✓`, `✗`, circle, box, date), color-sampling whiteouts, clipboard/file image pasting, Page Organizer (reorder, rotate, insert sheets, extract subset PDF, send selection to Export Studio), and the full **Export Studio** (`pdf-lib` + pure-TS ISO 32000 encryption).
+- **Export Studio (PDF, Password Encryption, PNG/ZIP & Notes Backup):** Customize every export with Open & Owner passwords (`AES-256`, `AES-128`, `RC4-128`) and granular permission locks (printing, copying, modifying, annotating, forms, assembly); page range filters (`All`, `Current`, `Custom Range`, `Annotated`, `Study Sheets`, `PDF Pages`); `Original` / `A4` / `US Letter` sizing & orientation; individual layer toggles; paper look/theme bake-in; watermarks, headers/footers (`{title}`, `{date}`, `{page}`, `{total}`), and page numbers; quality/object-stream compression; metadata editing or privacy stripping; and annotated `.png`/`.zip` or `.folio-notes.json` backups.
+- **Exact Reading Position Persistence:** Sub-page fractional scroll offsets (`scrollPageOffset`) and `currentPage` are persisted into sidecars and flushed immediately on window close, app hide, or tab close so reopening a PDF lands on the exact spot you left off.
 - **Cross-Lecture Search & Command Palette:** Instant **PDF name / filename search** (matches title, raw filename with or without `.pdf`, `_`/`-` separators, diacritics, and collection) shown as **Document** hits above in-page passage hits, plus full-text search across all indexed PDFs and annotations (`Ctrl+Shift+F` or `/`), backed by SQLite FTS5 (`rusqlite` bundled) in Tauri Desktop/Mobile and an IndexedDB indexer in web/PWA mode.
 - **Free-Form Reading Desk:** Drag book covers to reorder your shelf (order persists across sessions and is not reset by re-opening a book), drag a cover onto a collection tab to move it, or use **Move Earlier / Move Later** from the cover `...` menu for touch and keyboard.
 - **Sharp Zoom & Visible Scrollbars:** PDF pages render through a double-buffered HiDPI canvas (up to 8192px per side, high-quality smoothing) so zooming never flashes blank or pixelates, and warm-toned 10px scrollbars with a stable gutter stay clearly visible beside the desk and pages.
@@ -111,14 +113,29 @@ bun run tauri android build -- --apk
 - **CI (`.github/workflows/ci.yml`):** Runs `audit:paths`, `bun test`, `bun run build` (`tsc --noEmit && vite build`), and `cargo test` across Ubuntu (`ubuntu-22.04`), Windows (`windows-latest`), and macOS (`macos-latest`) on every push and PR to `main`.
 - **Desktop Release Installers (`.github/workflows/release.yml`):** Builds Windows (`.msi`, `-setup.exe`), macOS Universal Apple Silicon + Intel (`.dmg`, `.app.tar.gz`), and Linux (`.deb`, `.rpm`, `.AppImage`), and publishes them to GitHub Releases on `v*` tags (supporting optional Apple/Tauri signing secrets when present):
   ```bash
-  git tag -a v1.3.0 -m "Folio v1.3.0"
-  git push origin v1.3.0
+  git tag -a v1.4.0 -m "Folio v1.4.0"
+  git push origin v1.4.0
   ```
   Or run **Release Desktop Installers -> Run workflow** manually to build and upload installer workflow artifacts.
 
 ---
 
 ## Release Notes
+
+### v1.4.0
+
+**Added**
+- **Export Studio (`ExportOptionsModal`):** Multi-tab export configuration supporting:
+  - **Security & Encryption (`pdfEncrypt`):** Password-protect PDFs with **AES-256** (R=6 `AESV3`), **AES-128** (R=4 `AESV2`), or **RC4-128** (R=3), optional Document Open & Permissions (Owner) passwords, and granular permission flags (High/Low/No Print, Copy, Modify, Annotate, Fill Forms, Document Assembly).
+  - **Page Range & Layout:** Export All, Current Page, Custom Range (`1-3, 5, 8-10`), Annotated Pages, Study Sheets, or PDF-only pages; normalize page size (`Original`, `A4`, `US Letter`) and orientation (`Keep`, `Portrait`, `Landscape`).
+  - **Layers & Paper Look:** Toggle any of the 8 annotation layers individually (plus *All On*, *Clean Copy*, *Study Only* presets) and bake *Original*, *Warm Cream*, *Grayscale*, or *Active Theme* looks.
+  - **Marks, Quality & Metadata:** Watermarks (diagonal, top-right, bottom-center), 6-slot headers & footers with `{title}`, `{date}`, `{page}`, `{total}` tokens, page numbering, `High` / `Standard` / `Compact` quality presets, and *Edit* / *Keep* / *Strip* metadata modes.
+  - **Additional Formats:** Export annotated pages as high-resolution `.png` or `.zip` bundles (`zipBuilder`), or portable `.folio-notes.json` annotation backups.
+- **Page Organizer → Export Studio handoff:** Send selected pages straight into Export Studio via **Options…** with the range pre-filled.
+
+**Improved**
+- **Close & Reopen Scroll Restoration:** Sub-page `scrollPageOffset` is tracked and immediately flushed via `flushPendingSaves()` on window close (`CloseRequested` / `folio://flush-before-close`), `visibilitychange`, `pagehide`, and `beforeunload` so PDFs reopen at your exact reading position.
+- **Production Bundle Chunking:** Configured `vite.config.ts` manual vendor chunks (`vendor-pdfjs`, `vendor-pdf-lib`, `vendor-fontkit`, `vendor-katex`, `vendor-react`, `vendor-ui`) and lazy-loaded `ExportOptionsModal` cleanly.
 
 ### v1.3.0
 
@@ -156,10 +173,10 @@ bun run tauri android build -- --apk
 │   ├── components/       # ReadingDesk, ReaderWorkspace, TopBar, WindowControls, PdfViewport,
 │   │                     # PdfPageSheet, InkCanvas, NoteOverlay, FormulaPeekCard, EditToolbar,
 │   │                     # StudyToolbar, TextMiniToolbar, TextStyleControls, MobileBottomBar,
-│   │                     # ScratchpadDrawer, TocSidebar, PageOrganizerModal, SettingsView, etc.
+│   │                     # ScratchpadDrawer, TocSidebar, PageOrganizerModal, ExportOptionsModal, etc.
 │   ├── hooks/            # useKeyboardShortcuts (global shortcuts & canvas nudging)
-│   ├── lib/              # pdfEngine, pdfExporter, searchEngine, storage, fileBridge,
-│   │                     # fingerprint, textFonts, themes, mathRender, platform, samplePdfs
+│   ├── lib/              # pdfEngine, pdfExporter, pdfEncrypt, zipBuilder, searchEngine, storage,
+│   │                     # fileBridge, fingerprint, textFonts, themes, mathRender, platform, samplePdfs
 │   ├── store/            # Zustand workspace, undo/redo history & preferences store
 │   ├── styles/           # Tailwind v4, KaTeX, tactile stationery CSS tokens & paper templates
 │   └── types/            # TypeScript schema for sidecars, fonts & preferences
@@ -167,7 +184,7 @@ bun run tauri android build -- --apk
 │   ├── src/              # Tauri v2 backend (lib.rs, pdf_native.rs, search_index.rs)
 │   ├── Cargo.toml        # Rust crate config (rusqlite bundled, tauri plugins)
 │   └── tauri.conf.json   # Tauri v2 cross-platform app & bundle config
-├── tests/                # Unit test suites (bun test: store, search, storage, fonts, math XSS)
+├── tests/                # Unit test suites (bun test: encryption, exporter, store, search, storage, fonts, math XSS)
 ├── index.html            # PWA metadata & Google Fonts stylesheet
 └── vite.config.ts        # Vite + Tailwind v4 + Workbox PWA configuration
 ```

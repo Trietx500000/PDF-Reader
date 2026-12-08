@@ -91,6 +91,7 @@ export function useKeyboardShortcuts(handlers: ShortcutHandlers) {
         store.setComfortOpen(false);
         store.setAppearanceStudioOpen(false);
         store.setPageOrganizerOpen(false);
+        store.setExportModalOpen(false);
         if (store.activeDocHash && store.selectedTextBoxId) {
           store.discardIfEmptyTextBox(store.activeDocHash, store.selectedTextBoxId);
         }

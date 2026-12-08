@@ -30,6 +30,7 @@ import {
   getThemeById,
 } from '@/lib/themes';
 import {
+  awaitPendingStorageWrites,
   createEmptySidecar,
   deleteDocumentCompletely,
   loadAllDocumentMetas,
@@ -84,12 +85,15 @@ interface FolioState {
   searchGlobalMode: boolean;
   commandPaletteOpen: boolean;
   pageOrganizerOpen: boolean;
+  exportModalOpen: boolean;
+  exportSelectedKeys: string[] | null;
   bookZenMode: boolean;
   hudVisible: boolean;
   selectedTextBoxId: string | null;
   selectedElement: SelectedElement | null;
   draftTextSnapshots: Record<string, DocumentSidecar>;
   pendingSearchJump: { docHash: string; pageNum: number; query: string } | null;
+  scrollRestoreNonce: number;
   toast: ToastMessage | null;
 
   // Actions
@@ -123,7 +127,12 @@ interface FolioState {
   canUndo: () => boolean;
   canRedo: () => boolean;
 
-  setCurrentPage: (docHash: string, pageNum: number, totalPages?: number) => void;
+  setCurrentPage: (
+    docHash: string,
+    pageNum: number,
+    totalPages?: number,
+    scrollPageOffset?: number
+  ) => void;
   setZoom: (docHash: string, zoom: number) => void;
   adjustZoom: (docHash: string, delta: number) => void;
   toggleBookmark: (docHash: string, pdfPageNum: number) => void;
@@ -198,6 +207,8 @@ interface FolioState {
   setSearchOpen: (open: boolean) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setPageOrganizerOpen: (open: boolean) => void;
+  openExportModal: (selectedKeys?: string[] | null) => void;
+  setExportModalOpen: (open: boolean) => void;
   setBookZenMode: (zen: boolean) => void;
   setHudVisible: (visible: boolean) => void;
   setSelectedTextBoxId: (id: string | null) => void;
@@ -228,6 +239,36 @@ function scheduleSaveSidecar(sidecar: DocumentSidecar) {
   sidecarSaveTimers.set(sidecar.docHash, timer);
 }
 
+/**
+ * Cancels all pending debounced sidecar save timers and persists latest sidecar
+ * + active document metadata immediately (used before window close / tab hide).
+ */
+export async function flushPendingSaves(): Promise<void> {
+  const state = useFolioStore.getState();
+  const pendingHashes = Array.from(sidecarSaveTimers.keys());
+  const writes: Promise<void>[] = [];
+
+  for (const hash of pendingHashes) {
+    cancelPendingSave(hash);
+    const sidecar = state.sidecars[hash];
+    if (sidecar) {
+      writes.push(saveSidecar(sidecar));
+    }
+  }
+
+  if (state.activeDocHash) {
+    const activeMeta = state.library.find((d) => d.docHash === state.activeDocHash);
+    if (activeMeta) {
+      writes.push(saveDocumentMeta(activeMeta));
+    }
+  }
+
+  if (writes.length > 0) {
+    await Promise.allSettled(writes);
+  }
+  await awaitPendingStorageWrites();
+}
+
 export const useFolioStore = create<FolioState>((set, get) => ({
   initialized: false,
   screen: 'desk',
@@ -255,12 +296,15 @@ export const useFolioStore = create<FolioState>((set, get) => ({
   searchGlobalMode: true,
   commandPaletteOpen: false,
   pageOrganizerOpen: false,
+  exportModalOpen: false,
+  exportSelectedKeys: null,
   bookZenMode: false,
   hudVisible: true,
   selectedTextBoxId: null,
   selectedElement: null,
   draftTextSnapshots: {},
   pendingSearchJump: null,
+  scrollRestoreNonce: 0,
   toast: null,
 
   setInitialized: (initialized) => set({ initialized }),
@@ -424,7 +468,7 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       return;
     }
     if (targetPage && Number.isFinite(targetPage) && targetPage >= 1) {
-      sidecar = { ...sidecar, currentPage: targetPage };
+      sidecar = { ...sidecar, currentPage: targetPage, scrollPageOffset: 0 };
     }
 
     // Smart Auto-Mode Detection: landscape slide decks open in Study mode; portrait books in Read mode
@@ -450,10 +494,12 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       bookZenMode: false,
       selectedTextBoxId: null,
       selectedElement: null,
+      scrollRestoreNonce: s.scrollRestoreNonce + 1,
     }));
   },
 
-  closeTab: (docHash) =>
+  closeTab: (docHash) => {
+    void flushPendingSaves();
     set((s) => {
       const nextTabs = s.openTabs.filter((t) => t !== docHash);
       if (nextTabs.length === 0) {
@@ -461,10 +507,18 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       }
       const nextActive =
         s.activeDocHash === docHash ? nextTabs[nextTabs.length - 1] : s.activeDocHash;
-      return { openTabs: nextTabs, activeDocHash: nextActive };
-    }),
+      return {
+        openTabs: nextTabs,
+        activeDocHash: nextActive,
+        scrollRestoreNonce: s.scrollRestoreNonce + 1,
+      };
+    });
+  },
 
-  goToDesk: () => set({ screen: 'desk', comfortOpen: false, selectedTextBoxId: null }),
+  goToDesk: () => {
+    void flushPendingSaves();
+    set({ screen: 'desk', comfortOpen: false, selectedTextBoxId: null });
+  },
 
   getActiveSidecar: () => {
     const s = get();
@@ -545,7 +599,7 @@ export const useFolioStore = create<FolioState>((set, get) => ({
     return (s.history[s.activeDocHash]?.future.length ?? 0) > 0;
   },
 
-  setCurrentPage: (docHash, pageNum, totalPages) => {
+  setCurrentPage: (docHash, pageNum, totalPages, scrollPageOffset) => {
     if (!Number.isFinite(pageNum)) return;
     const s = get();
     const meta = s.library.find((d) => d.docHash === docHash);
@@ -553,8 +607,28 @@ export const useFolioStore = create<FolioState>((set, get) => ({
     const total = Number.isFinite(rawTotal) && rawTotal >= 1 ? rawTotal : 1;
     const clamped = Math.max(1, Math.min(Math.round(pageNum), total));
     const progress = total <= 1 ? 1 : Number((clamped / total).toFixed(2));
+    const nextOffset =
+      typeof scrollPageOffset === 'number' && Number.isFinite(scrollPageOffset)
+        ? Math.max(0, Math.min(1, Number(scrollPageOffset.toFixed(3))))
+        : undefined;
 
-    s.mutateSidecar(docHash, (prev) => ({ ...prev, currentPage: clamped }), false);
+    s.mutateSidecar(
+      docHash,
+      (prev) => {
+        const prevOffset = prev.scrollPageOffset ?? 0;
+        const offsetChanged =
+          nextOffset !== undefined && Math.abs(prevOffset - nextOffset) >= 0.005;
+        if (prev.currentPage === clamped && !offsetChanged) {
+          return prev;
+        }
+        return {
+          ...prev,
+          currentPage: clamped,
+          ...(nextOffset !== undefined ? { scrollPageOffset: nextOffset } : {}),
+        };
+      },
+      false
+    );
     if (meta && (meta.currentPage !== clamped || meta.progress !== progress)) {
       const updated = { ...meta, currentPage: clamped, progress };
       void saveDocumentMeta(updated);
@@ -1202,6 +1276,16 @@ export const useFolioStore = create<FolioState>((set, get) => ({
   setSearchOpen: (searchOpen) => set({ searchOpen }),
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
   setPageOrganizerOpen: (pageOrganizerOpen) => set({ pageOrganizerOpen }),
+  openExportModal: (selectedKeys = null) =>
+    set({
+      exportModalOpen: true,
+      exportSelectedKeys: selectedKeys && selectedKeys.length > 0 ? selectedKeys : null,
+    }),
+  setExportModalOpen: (exportModalOpen) =>
+    set((s) => ({
+      exportModalOpen,
+      exportSelectedKeys: exportModalOpen ? s.exportSelectedKeys : null,
+    })),
   setBookZenMode: (bookZenMode) => set({ bookZenMode, hudVisible: !bookZenMode }),
   setHudVisible: (hudVisible) => set({ hudVisible }),
   setSelectedTextBoxId: (selectedTextBoxId) => set({ selectedTextBoxId }),

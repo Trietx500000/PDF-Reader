@@ -11,12 +11,14 @@ use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(desktop)]
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 #[cfg(desktop)]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 struct LaunchFilesState(Mutex<Vec<PathBuf>>);
+struct CloseFlushState(AtomicBool);
 
 #[cfg(desktop)]
 struct InstanceLockPathState(Mutex<Option<PathBuf>>);
@@ -352,12 +354,18 @@ async fn read_pdf_file_bytes(path: String) -> Result<tauri::ipc::Response, Strin
     Ok(tauri::ipc::Response::new(bytes))
 }
 
+#[tauri::command]
+fn confirm_window_close(window: tauri::WebviewWindow) {
+    let _ = window.destroy();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let initial_launch_pdfs = collect_launch_pdfs_from_args(std::env::args_os());
 
     let builder = tauri::Builder::default()
-        .manage(LaunchFilesState(Mutex::new(initial_launch_pdfs.clone())));
+        .manage(LaunchFilesState(Mutex::new(initial_launch_pdfs.clone())))
+        .manage(CloseFlushState(AtomicBool::new(false)));
 
     #[cfg(desktop)]
     let builder = builder.manage(InstanceLockPathState(Mutex::new(None)));
@@ -461,6 +469,26 @@ pub fn run() {
                 );
             }
         })
+        .on_window_event(|window, event| {
+            #[cfg(desktop)]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<CloseFlushState>();
+                if state
+                    .0
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    api.prevent_close();
+                    let _ = window.emit("folio://flush-before-close", ());
+                    let win_clone = window.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(450));
+                        let _ = win_clone.destroy();
+                    });
+                }
+            }
+            let _ = (window, event);
+        })
         .invoke_handler(tauri::generate_handler![
             read_sidecar,
             write_sidecar,
@@ -470,7 +498,8 @@ pub fn run() {
             delete_document_index,
             clear_search_index,
             take_launch_pdf_paths,
-            read_pdf_file_bytes
+            read_pdf_file_bytes,
+            confirm_window_close
         ])
         .build(tauri::generate_context!())
         .expect("error while building Folio");

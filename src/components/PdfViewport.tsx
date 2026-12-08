@@ -24,6 +24,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
   const mode = useFolioStore((s) => s.mode);
   const preferences = useFolioStore((s) => s.preferences);
   const sidecar = useFolioStore((s) => s.sidecars[docHash]);
+  const scrollRestoreNonce = useFolioStore((s) => s.scrollRestoreNonce);
   const setCurrentPage = useFolioStore((s) => s.setCurrentPage);
   const setZoom = useFolioStore((s) => s.setZoom);
   const adjustZoom = useFolioStore((s) => s.adjustZoom);
@@ -35,8 +36,13 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
   const pendingSearchJump = useFolioStore((s) => s.pendingSearchJump);
   const setPendingSearchJump = useFolioStore((s) => s.setPendingSearchJump);
 
+  const currentPage = sidecar?.currentPage ?? 1;
+  const zoom = sidecar?.zoom ?? 1;
+
   const [containerWidth, setContainerWidth] = useState<number>(860);
-  const [inViewPages, setInViewPages] = useState<Set<number>>(() => new Set([1, 2]));
+  const [inViewPages, setInViewPages] = useState<Set<number>>(
+    () => new Set([Math.max(1, currentPage - 1), currentPage, currentPage + 1])
+  );
   const [selectionInfo, setSelectionInfo] = useState<{
     x: number;
     y: number;
@@ -46,15 +52,15 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     rects: { x: number; y: number; width: number; height: number }[];
   } | null>(null);
 
+  const pagesStackRef = useRef<HTMLDivElement>(null);
   const lastScrollTop = useRef(0);
+  const isRestoringScrollRef = useRef(false);
+  const restoredKeyRef = useRef<string>('');
   const twoFingerTouchStart = useRef<{ time: number; count: number; moved: boolean }>({
     time: 0,
     count: 0,
     moved: false,
   });
-
-  const currentPage = sidecar?.currentPage ?? 1;
-  const zoom = sidecar?.zoom ?? 1;
 
   // Measure viewport width continuously
   useEffect(() => {
@@ -113,6 +119,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
   }, [pageEntries, currentPage, isSinglePage, isSpread]);
 
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    if (isRestoringScrollRef.current) return;
     const el = e.currentTarget;
     const st = el.scrollTop;
 
@@ -126,11 +133,14 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     }
     lastScrollTop.current = st;
 
-    // Detect centermost visible page in continuous scroll
+    // Detect centermost visible page and sub-page offset in continuous scroll
     if (!isSinglePage && !isSpread) {
       const children = el.querySelectorAll<HTMLElement>('[data-page-num]');
-      const viewportMid = el.getBoundingClientRect().top + el.clientHeight * 0.42;
+      const rootRect = el.getBoundingClientRect();
+      const viewportMid = rootRect.top + el.clientHeight * 0.42;
+      const topAnchor = rootRect.top + 24;
       let closestPage = currentPage;
+      let closestRect: DOMRect | null = null;
       let closestDist = Infinity;
       children.forEach((child) => {
         const r = child.getBoundingClientRect();
@@ -138,13 +148,22 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
         const d = Math.abs(mid - viewportMid);
         if (d < closestDist) {
           closestDist = d;
+          closestRect = r;
           const num = Number(child.dataset.pageNum);
           if (!Number.isNaN(num)) closestPage = num;
         }
       });
-      if (closestPage !== currentPage) {
-        setCurrentPage(docHash, closestPage, pageEntries.length);
-      }
+      const offsetRatio = closestRect
+        ? Math.max(
+            0,
+            Math.min(
+              1,
+              (topAnchor - (closestRect as DOMRect).top) /
+                Math.max(1, (closestRect as DOMRect).height)
+            )
+          )
+        : 0;
+      setCurrentPage(docHash, closestPage, pageEntries.length, offsetRatio);
     }
   };
 
@@ -180,20 +199,112 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     return () => io.disconnect();
   }, [scrollContainerRef, docHash, pageEntries.length, isSinglePage, isSpread]);
 
-  // Keep currentPage synchronized with what is actually visible when returning to continuous scroll
-  const prevPaginatedRef = useRef(isSinglePage || isSpread);
+  // Restore last viewed page and sub-page scroll offset whenever a document opens
+  // or layout switches back to continuous scroll, keeping alignment steady while page metas settle.
   useEffect(() => {
-    const wasPaginated = prevPaginatedRef.current;
-    prevPaginatedRef.current = isSinglePage || isSpread;
-    if (wasPaginated && !isSinglePage && !isSpread && scrollContainerRef.current) {
-      const target = scrollContainerRef.current.querySelector<HTMLElement>(
-        `[data-page-num="${currentPage}"]`
-      );
-      if (target) {
-        target.scrollIntoView({ behavior: 'auto', block: 'start' });
-      }
+    if (isSinglePage || isSpread) {
+      restoredKeyRef.current = '';
+      return;
     }
-  }, [isSinglePage, isSpread, currentPage, scrollContainerRef]);
+    const latestSidecar = useFolioStore.getState().sidecars[docHash];
+    if (!latestSidecar) return;
+    const root = scrollContainerRef.current;
+    if (!root) return;
+
+    const restoreKey = `${docHash}:${scrollRestoreNonce}:cont`;
+    if (restoredKeyRef.current === restoreKey) return;
+
+    const targetPage = Math.max(
+      1,
+      Math.min(pageEntries.length, latestSidecar.currentPage ?? 1)
+    );
+    const targetOffset = Math.max(0, Math.min(1, latestSidecar.scrollPageOffset ?? 0));
+
+    setInViewPages(new Set([Math.max(1, targetPage - 1), targetPage, targetPage + 1]));
+
+    if (targetPage <= 1 && targetOffset <= 0.005) {
+      root.scrollTop = 0;
+      lastScrollTop.current = 0;
+      restoredKeyRef.current = restoreKey;
+      return;
+    }
+
+    let cancelled = false;
+    let rafId = 0;
+    isRestoringScrollRef.current = true;
+
+    const alignToSaved = () => {
+      if (cancelled) return;
+      const targetEl = root.querySelector<HTMLElement>(`[data-page-num="${targetPage}"]`);
+      if (!targetEl) return;
+      const rootRect = root.getBoundingClientRect();
+      const targetRect = targetEl.getBoundingClientRect();
+      const nextTop = Math.max(
+        0,
+        root.scrollTop + (targetRect.top - (rootRect.top + 24)) + targetOffset * targetRect.height
+      );
+      root.scrollTop = nextTop;
+      lastScrollTop.current = nextTop;
+      restoredKeyRef.current = restoreKey;
+    };
+
+    const stopRestoring = () => {
+      if (cancelled) return;
+      cancelled = true;
+      isRestoringScrollRef.current = false;
+      ro?.disconnect();
+      if (rafId) cancelAnimationFrame(rafId);
+      clearTimeout(settleTimer);
+      root.removeEventListener('wheel', stopRestoring);
+      root.removeEventListener('pointerdown', stopRestoring);
+      root.removeEventListener('touchstart', stopRestoring);
+      window.removeEventListener('keydown', stopRestoring);
+    };
+
+    const ro =
+      typeof ResizeObserver !== 'undefined' && pagesStackRef.current
+        ? new ResizeObserver(() => {
+            if (!cancelled) {
+              if (rafId) cancelAnimationFrame(rafId);
+              rafId = requestAnimationFrame(alignToSaved);
+            }
+          })
+        : null;
+    if (ro && pagesStackRef.current) {
+      ro.observe(pagesStackRef.current);
+    }
+
+    rafId = requestAnimationFrame(() => {
+      alignToSaved();
+      rafId = requestAnimationFrame(alignToSaved);
+    });
+
+    root.addEventListener('wheel', stopRestoring, { passive: true });
+    root.addEventListener('pointerdown', stopRestoring, { passive: true });
+    root.addEventListener('touchstart', stopRestoring, { passive: true });
+    window.addEventListener('keydown', stopRestoring, { passive: true });
+
+    const settleTimer = setTimeout(stopRestoring, 550);
+
+    return () => {
+      cancelled = true;
+      isRestoringScrollRef.current = false;
+      ro?.disconnect();
+      if (rafId) cancelAnimationFrame(rafId);
+      clearTimeout(settleTimer);
+      root.removeEventListener('wheel', stopRestoring);
+      root.removeEventListener('pointerdown', stopRestoring);
+      root.removeEventListener('touchstart', stopRestoring);
+      window.removeEventListener('keydown', stopRestoring);
+    };
+  }, [
+    docHash,
+    scrollRestoreNonce,
+    isSinglePage,
+    isSpread,
+    pageEntries.length,
+    scrollContainerRef,
+  ]);
 
   // Ctrl+Wheel smooth zoom
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
@@ -257,6 +368,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
         }}
       >
         <div
+          ref={pagesStackRef}
           className={
             isSpread
               ? 'flex items-start justify-center gap-5 min-w-fit mx-auto'

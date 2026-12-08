@@ -59,16 +59,23 @@ export async function pickPdfFiles(
   }
 }
 
+export interface ExportFileKindOptions {
+  mimeType: string;
+  filterName: string;
+  extensions: string[];
+}
+
 /**
- * Exports flattened PDF bytes safely on Desktop Tauri, Android/iOS (SAF Save / Share Sheet / Downloads),
- * and standard Web browser Blob downloads.
+ * Saves arbitrary exported binary bytes cleanly on Desktop Tauri, Android/iOS
+ * (SAF Save / Share Sheet / Downloads), and standard Web browser Blob downloads.
  */
-export async function saveExportedPdf(
-  pdfBytes: Uint8Array,
-  outputFileName: string
+export async function saveExportedFile(
+  bytes: Uint8Array,
+  outputFileName: string,
+  kind: ExportFileKindOptions
 ): Promise<void> {
-  const copy = new Uint8Array(pdfBytes.byteLength);
-  copy.set(pdfBytes);
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
 
   if (isTauriRuntime()) {
     const os = await resolveRuntimeOs();
@@ -79,7 +86,7 @@ export async function saveExportedPdf(
       const { writeFile } = await import('@tauri-apps/plugin-fs');
       const target = await save({
         defaultPath: outputFileName,
-        filters: [{ name: 'PDF Document', extensions: ['pdf'] }],
+        filters: [{ name: kind.filterName, extensions: kind.extensions }],
       });
       if (target) {
         await writeFile(target, copy);
@@ -94,16 +101,16 @@ export async function saveExportedPdf(
     if (isMobile) {
       // Android / iOS native Share Sheet fallback
       try {
-        const pdfFile = new File([copy.buffer], outputFileName, {
-          type: 'application/pdf',
+        const exportFile = new File([copy.buffer], outputFileName, {
+          type: kind.mimeType,
         });
         if (
           typeof navigator !== 'undefined' &&
           typeof navigator.share === 'function' &&
           typeof navigator.canShare === 'function' &&
-          navigator.canShare({ files: [pdfFile] })
+          navigator.canShare({ files: [exportFile] })
         ) {
-          await navigator.share({ files: [pdfFile], title: outputFileName });
+          await navigator.share({ files: [exportFile], title: outputFileName });
           return;
         }
       } catch {
@@ -121,7 +128,7 @@ export async function saveExportedPdf(
   }
 
   // Standard Web / WebView Blob download fallback
-  const blob = new Blob([copy.buffer], { type: 'application/pdf' });
+  const blob = new Blob([copy.buffer], { type: kind.mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -132,6 +139,21 @@ export async function saveExportedPdf(
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 
   void getPlatformInfoSync();
+}
+
+/**
+ * Exports flattened PDF bytes safely on Desktop Tauri, Android/iOS (SAF Save / Share Sheet / Downloads),
+ * and standard Web browser Blob downloads.
+ */
+export async function saveExportedPdf(
+  pdfBytes: Uint8Array,
+  outputFileName: string
+): Promise<void> {
+  await saveExportedFile(pdfBytes, outputFileName, {
+    mimeType: 'application/pdf',
+    filterName: 'PDF Document',
+    extensions: ['pdf'],
+  });
 }
 
 interface LaunchPdfRef {

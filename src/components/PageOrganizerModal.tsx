@@ -23,6 +23,7 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
 }) => {
   const open = useFolioStore((s) => s.pageOrganizerOpen);
   const setOpen = useFolioStore((s) => s.setPageOrganizerOpen);
+  const openExportModal = useFolioStore((s) => s.openExportModal);
   const setPageOrder = useFolioStore((s) => s.setPageOrder);
   const insertScratchPage = useFolioStore((s) => s.insertScratchPage);
   const sidecar = useFolioStore((s) => s.sidecars[docHash]);
@@ -173,15 +174,33 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
             </button>
 
             {selectedKeys.length > 0 && (
-              <button
-                type="button"
-                onClick={() => void handleExtractSelected()}
-                className="h-8 px-2.5 flex items-center gap-1.5 text-xs font-medium folio-radius-ui cursor-pointer"
-                style={{ backgroundColor: 'var(--accent)', color: '#FCFBF8' }}
-              >
-                <Download size={13} />
-                <span>Extract ({selectedKeys.length})</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleExtractSelected()}
+                  className="h-8 px-2.5 flex items-center gap-1.5 text-xs font-medium folio-radius-ui cursor-pointer"
+                  style={{ backgroundColor: 'var(--accent)', color: '#FCFBF8' }}
+                >
+                  <Download size={13} />
+                  <span>Extract ({selectedKeys.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    openExportModal(selectedKeys);
+                    setOpen(false);
+                  }}
+                  className="h-8 px-2.5 flex items-center gap-1 text-xs font-medium border folio-radius-ui cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--bg-paper)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-ink)',
+                  }}
+                  title="Open full Export Studio with selected pages"
+                >
+                  <span>Options…</span>
+                </button>
+              </>
             )}
 
             <button

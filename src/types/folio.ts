@@ -213,6 +213,7 @@ export interface DocumentSidecar {
   version: 1;
   docHash: string;
   currentPage: number; // 1-indexed visual page
+  scrollPageOffset?: number; // 0..1 fractional vertical scroll offset within currentPage
   zoom: number; // 0.5..4.0
   bookmarks: number[]; // 1-indexed pdf pages
   pageOrder: PageEntry[] | null; // null = natural order + inserted pages
