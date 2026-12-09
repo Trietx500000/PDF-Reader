@@ -330,6 +330,7 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   readingRuler: false,
   readingRulerLines: 2,
   autoHideTopBarInRead: true,
+  autoHideBottomToolbar: true,
 };
 
 export function getThemeById(id: ThemeId): FolioTheme {

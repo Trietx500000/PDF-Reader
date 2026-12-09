@@ -17,7 +17,7 @@ import {
 import { computePageFilterStyle } from '@/lib/themes';
 import { pickPdfFiles } from '@/lib/fileBridge';
 import { usePlatform } from '@/lib/platform';
-import { importPdfBytes } from '@/lib/samplePdfs';
+import { importPdfBytes, MAX_IMPORT_PDF_BYTES } from '@/lib/samplePdfs';
 import { useFolioStore } from '@/store/useFolioStore';
 import { WindowControls } from '@/components/WindowControls';
 
@@ -44,6 +44,7 @@ export const ReadingDesk: React.FC = () => {
   const reorderLibraryDoc = useFolioStore((s) => s.reorderLibraryDoc);
   const openDocument = useFolioStore((s) => s.openDocument);
   const upsertLibraryDoc = useFolioStore((s) => s.upsertLibraryDoc);
+  const replaceMigratedDoc = useFolioStore((s) => s.replaceMigratedDoc);
   const removeLibraryDoc = useFolioStore((s) => s.removeLibraryDoc);
   const setScreen = useFolioStore((s) => s.setScreen);
   const setComfortOpen = useFolioStore((s) => s.setComfortOpen);
@@ -93,16 +94,23 @@ export const ReadingDesk: React.FC = () => {
       let importedCount = 0;
       for (const item of items) {
         try {
+          let migratedFromLegacy = false;
           const meta = await importPdfBytes(item.bytes, {
             fileName: item.fileName,
             collection: activeCollection !== 'All' ? activeCollection : '',
             deferIndexing: true,
             onMetaUpdated: (updated) => upsertLibraryDoc(updated),
+            onMigrated: (oldHash, migrated) => {
+              migratedFromLegacy = true;
+              replaceMigratedDoc(oldHash, migrated);
+            },
           });
           if (meta.collection && !collections.includes(meta.collection)) {
             addCollection(meta.collection);
           }
-          upsertLibraryDoc(meta);
+          if (!migratedFromLegacy) {
+            upsertLibraryDoc(meta);
+          }
           importedCount++;
           showToast(`Added "${meta.title}"`);
         } catch (err) {
@@ -123,6 +131,7 @@ export const ReadingDesk: React.FC = () => {
     if (!files || files.length === 0) return;
     const payloads: { fileName: string; bytes: Uint8Array }[] = [];
     let skipped = 0;
+    let oversizedName: string | null = null;
     for (const file of Array.from(files)) {
       if (
         !file.name.toLowerCase().endsWith('.pdf') &&
@@ -131,10 +140,19 @@ export const ReadingDesk: React.FC = () => {
         skipped++;
         continue;
       }
+      if (file.size > MAX_IMPORT_PDF_BYTES) {
+        oversizedName = file.name;
+        continue;
+      }
       const buf = await file.arrayBuffer();
       payloads.push({ fileName: file.name, bytes: new Uint8Array(buf) });
     }
-    if (payloads.length === 0 && skipped > 0) {
+    if (oversizedName) {
+      showToast(
+        `"${oversizedName}" exceeds the ${Math.round(MAX_IMPORT_PDF_BYTES / (1024 * 1024))} MB safety limit`
+      );
+    }
+    if (payloads.length === 0 && skipped > 0 && !oversizedName) {
       showToast('Only PDF files (.pdf) can be imported onto your desk');
       return;
     }

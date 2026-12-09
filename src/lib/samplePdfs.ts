@@ -1,17 +1,101 @@
-import type { FolioDocumentMeta, IndexedPageText } from '@/types/folio';
-import { computeDocumentFingerprint } from '@/lib/fingerprint';
+import type { DocumentSidecar, FolioDocumentMeta, IndexedPageText } from '@/types/folio';
+import {
+  bytesEqual,
+  computeDocumentFingerprint,
+  computeLegacyDocumentFingerprint,
+} from '@/lib/fingerprint';
 import { pdfEngine } from '@/lib/pdfEngine';
 import {
   createEmptySidecar,
+  deleteDocumentCompletely,
   hasSidecar,
   loadAllDocumentMetas,
   loadDocumentBinary,
   loadDocumentMeta,
+  loadSidecar,
   saveDocumentBinary,
   saveDocumentMeta,
   saveSearchPages,
   saveSidecar,
 } from '@/lib/storage';
+
+export const MAX_IMPORT_PDF_BYTES = 250 * 1024 * 1024;
+
+/**
+ * Checks for a `%PDF-` signature within the first 1024 bytes per PDF spec.
+ */
+export function hasPdfHeader(bytes: Uint8Array): boolean {
+  const limit = Math.min(bytes.byteLength, 1024) - 5;
+  for (let i = 0; i <= limit; i++) {
+    if (
+      bytes[i] === 0x25 && // '%'
+      bytes[i + 1] === 0x50 && // 'P'
+      bytes[i + 2] === 0x44 && // 'D'
+      bytes[i + 3] === 0x46 && // 'F'
+      bytes[i + 4] === 0x2d // '-'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface LegacyMigrationStorage {
+  loadDocumentMeta: (docHash: string) => Promise<FolioDocumentMeta | null>;
+  loadDocumentBinary: (docHash: string) => Promise<Uint8Array | null>;
+  hasSidecar: (docHash: string) => Promise<boolean>;
+  loadSidecar: (docHash: string) => Promise<DocumentSidecar>;
+  saveDocumentBinary: (docHash: string, bytes: Uint8Array) => Promise<void>;
+  saveSidecar: (sidecar: DocumentSidecar) => Promise<void>;
+  saveDocumentMeta: (meta: FolioDocumentMeta) => Promise<void>;
+  deleteDocumentCompletely: (docHash: string) => Promise<void>;
+}
+
+/**
+ * Migrates an existing document/sidecar stored under a legacy 64 KB prefix hash
+ * to a full-file SHA-256 fingerprint ONLY when stored bytes match byte-for-byte.
+ */
+export async function tryMigrateLegacyDocumentRecords(
+  fullHash: string,
+  legacyHash: string,
+  bytes: Uint8Array,
+  deferBinaryWrite: boolean,
+  storage: LegacyMigrationStorage
+): Promise<FolioDocumentMeta | null> {
+  if (!legacyHash || legacyHash === fullHash) return null;
+  const [legacyMeta, legacyBinary] = await Promise.all([
+    storage.loadDocumentMeta(legacyHash),
+    storage.loadDocumentBinary(legacyHash),
+  ]);
+  if (!legacyMeta || !legacyBinary || !bytesEqual(legacyBinary, bytes)) {
+    return null;
+  }
+
+  const migratedMeta: FolioDocumentMeta = {
+    ...legacyMeta,
+    docHash: fullHash,
+    lastOpenedAt: Date.now(),
+  };
+
+  const legacyHasSidecar = await storage.hasSidecar(legacyHash);
+  if (legacyHasSidecar) {
+    const legacySidecar = await storage.loadSidecar(legacyHash);
+    await storage.saveSidecar({
+      ...legacySidecar,
+      docHash: fullHash,
+      updatedAt: Date.now(),
+    });
+  }
+
+  if (deferBinaryWrite) {
+    void storage.saveDocumentBinary(fullHash, bytes).catch(() => {});
+  } else {
+    await storage.saveDocumentBinary(fullHash, bytes);
+  }
+  await storage.saveDocumentMeta(migratedMeta);
+  await storage.deleteDocumentCompletely(legacyHash).catch(() => {});
+  return migratedMeta;
+}
 
 async function buildCs204SamplePdf(): Promise<Uint8Array> {
   const { PDFDocument, StandardFonts, rgb } = await import('pdf-lib');
@@ -350,6 +434,25 @@ async function buildBookSamplePdf(): Promise<Uint8Array> {
   return await pdfDoc.save();
 }
 
+async function indexDocumentSearchPages(
+  docHash: string,
+  meta: FolioDocumentMeta
+): Promise<void> {
+  const extracted = await pdfEngine.extractAllPagesText(docHash);
+  const searchableTitle =
+    meta.fileName && meta.fileName.toLowerCase() !== `${meta.title.toLowerCase()}.pdf`
+      ? `${meta.title} (${meta.fileName})`
+      : `${meta.title} ${meta.fileName}`;
+  const indexed: IndexedPageText[] = extracted.map((p) => ({
+    docHash,
+    title: meta.title,
+    collection: meta.collection,
+    pageNum: p.pageNum,
+    body: p.body,
+  }));
+  await saveSearchPages(docHash, searchableTitle, indexed);
+}
+
 export async function importPdfBytes(
   bytes: Uint8Array,
   opts: {
@@ -360,10 +463,19 @@ export async function importPdfBytes(
     initialPage?: number;
     deferIndexing?: boolean;
     onMetaUpdated?: (meta: FolioDocumentMeta) => void;
+    onMigrated?: (oldDocHash: string, migratedMeta: FolioDocumentMeta) => void;
   }
 ): Promise<FolioDocumentMeta> {
   if (!bytes || bytes.byteLength === 0) {
     throw new Error('Cannot import an empty PDF file (0 bytes).');
+  }
+  if (bytes.byteLength > MAX_IMPORT_PDF_BYTES) {
+    throw new Error(
+      `PDF exceeds the maximum supported size (${Math.round(MAX_IMPORT_PDF_BYTES / (1024 * 1024))} MB).`
+    );
+  }
+  if (!hasPdfHeader(bytes)) {
+    throw new Error('Invalid PDF file (missing %PDF- signature).');
   }
 
   const docHash = await computeDocumentFingerprint(bytes);
@@ -381,6 +493,34 @@ export async function importPdfBytes(
     };
     void saveDocumentMeta(touched);
     return touched;
+  }
+
+  // Upgrade path: if previously opened under a 64 KB prefix hash with identical bytes,
+  // preserve its annotations/sidecar under the collision-resistant full SHA-256 hash.
+  const legacyHash = await computeLegacyDocumentFingerprint(bytes);
+  const migratedMeta = await tryMigrateLegacyDocumentRecords(
+    docHash,
+    legacyHash,
+    bytes,
+    Boolean(opts.deferIndexing),
+    {
+      loadDocumentMeta,
+      loadDocumentBinary,
+      hasSidecar,
+      loadSidecar,
+      saveDocumentBinary,
+      saveSidecar,
+      saveDocumentMeta,
+      deleteDocumentCompletely,
+    }
+  );
+  if (migratedMeta) {
+    opts.onMigrated?.(legacyHash, migratedMeta);
+    void pdfEngine
+      .loadDocument(docHash, bytes)
+      .then(() => indexDocumentSearchPages(docHash, migratedMeta))
+      .catch(() => {});
+    return migratedMeta;
   }
 
   // Validate PDF structure BEFORE writing to persistent storage so corrupt files don't pollute IndexedDB
@@ -436,21 +576,7 @@ export async function importPdfBytes(
     await saveSidecar(emptySidecar);
   }
 
-  const runSearchIndexing = async () => {
-    const extracted = await pdfEngine.extractAllPagesText(docHash);
-    const searchableTitle =
-      meta.fileName && meta.fileName.toLowerCase() !== `${meta.title.toLowerCase()}.pdf`
-        ? `${meta.title} (${meta.fileName})`
-        : `${meta.title} ${meta.fileName}`;
-    const indexed: IndexedPageText[] = extracted.map((p) => ({
-      docHash,
-      title: meta.title,
-      collection: meta.collection,
-      pageNum: p.pageNum,
-      body: p.body,
-    }));
-    await saveSearchPages(docHash, searchableTitle, indexed);
-  };
+  const runSearchIndexing = () => indexDocumentSearchPages(docHash, meta);
 
   if (opts.deferIndexing) {
     // Generate thumbnail & full-text FTS index in background so page 1 renders immediately

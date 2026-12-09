@@ -575,7 +575,7 @@ function computeHash2B(
     : concatBytes(passwordBytes, salt8);
   let k = sha256(initialInput);
 
-  let round = 0;
+  let round = 1;
   while (true) {
     const unit = userKey48
       ? concatBytes(passwordBytes, k, userKey48)
@@ -593,7 +593,7 @@ function computeHash2B(
     else if (mod3 === 1) k = sha512Family(e, 384);
     else k = sha512Family(e, 512);
 
-    if (round >= 63 && e[e.length - 1] <= round - 32) {
+    if (round >= 64 && e[e.length - 1] <= round - 32) {
       break;
     }
     round++;

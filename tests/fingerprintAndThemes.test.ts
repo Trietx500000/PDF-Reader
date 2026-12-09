@@ -1,5 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import { computeDocumentFingerprint } from '@/lib/fingerprint';
+import {
+  computeDocumentFingerprint,
+  computeLegacyDocumentFingerprint,
+} from '@/lib/fingerprint';
 import {
   computePageFilterStyle,
   DEFAULT_PREFERENCES,
@@ -15,12 +18,20 @@ describe('document fingerprinting', () => {
     expect(await computeDocumentFingerprint(a)).toBe(await computeDocumentFingerprint(b));
   });
 
-  test('differentiates files with identical first 64KB but different byte sizes', async () => {
-    const prefix = new Uint8Array(65536).fill(42);
-    const larger = new Uint8Array(65540).fill(42);
-    expect(await computeDocumentFingerprint(prefix)).not.toBe(
-      await computeDocumentFingerprint(larger)
+  test('differentiates files with identical first 64KB and identical byte sizes when content differs past 64KB', async () => {
+    const a = new Uint8Array(72_000).fill(42);
+    const b = new Uint8Array(72_000).fill(42);
+    b[70_000] = 99;
+
+    // Legacy 64 KB prefix hash would collide on these two distinct payloads
+    expect(await computeLegacyDocumentFingerprint(a)).toBe(
+      await computeLegacyDocumentFingerprint(b)
     );
+    // Full-file SHA-256 strictly separates them
+    const fullA = await computeDocumentFingerprint(a);
+    const fullB = await computeDocumentFingerprint(b);
+    expect(fullA.length).toBe(64);
+    expect(fullA).not.toBe(fullB);
   });
 });
 

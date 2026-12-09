@@ -58,18 +58,27 @@ export function App() {
       const store = useFolioStore.getState();
       for (const item of payloads) {
         try {
+          let migratedFromLegacy = false;
           const meta = await importPdfBytes(item.bytes, {
             fileName: item.fileName,
             deferIndexing: true,
             onMetaUpdated: (updated) => {
               if (!cancelled) useFolioStore.getState().upsertLibraryDoc(updated);
             },
+            onMigrated: (oldHash, migrated) => {
+              migratedFromLegacy = true;
+              if (!cancelled) {
+                useFolioStore.getState().replaceMigratedDoc(oldHash, migrated);
+              }
+            },
           });
           if (cancelled) return;
           if (meta.collection && !store.collections.includes(meta.collection)) {
             store.addCollection(meta.collection);
           }
-          store.upsertLibraryDoc(meta);
+          if (!migratedFromLegacy) {
+            store.upsertLibraryDoc(meta);
+          }
           lastImportedHash = meta.docHash;
         } catch (err) {
           if (!cancelled) {

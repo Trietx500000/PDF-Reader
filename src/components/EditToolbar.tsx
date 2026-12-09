@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { EditToolId, StampKind, TextBoxItem } from '@/types/folio';
 import { useFolioStore } from '@/store/useFolioStore';
+import { FloatingBottomTray } from '@/components/FloatingBottomTray';
 import { TextStyleControls } from '@/components/TextStyleControls';
 
 interface EditToolbarProps {
@@ -171,10 +172,7 @@ export const EditToolbar: React.FC<EditToolbarProps> = ({ onInsertImageFile }) =
   ];
 
   return (
-    <div
-      className="hidden md:block fixed left-1/2 -translate-x-1/2 z-30 max-w-[96vw]"
-      style={{ bottom: 'calc(16px + var(--safe-bottom))' }}
-    >
+    <FloatingBottomTray className="hidden md:block" keepOpen={stampPickerOpen}>
       {/* Floating Text Style Bar (Font, Size, Ink) when Text tool active or a text box is selected */}
       {showTextStyleBar && (
         <div
@@ -321,6 +319,6 @@ export const EditToolbar: React.FC<EditToolbarProps> = ({ onInsertImageFile }) =
           );
         })}
       </div>
-    </div>
+    </FloatingBottomTray>
   );
 };

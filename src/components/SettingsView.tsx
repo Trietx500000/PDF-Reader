@@ -531,6 +531,18 @@ export const SettingsView: React.FC = () => {
                   onChange={(v) => updatePreference('autoHideTopBarInRead', v)}
                 />
               </SettingRow>
+
+              <SettingRow
+                label="Auto-hide bottom toolbars"
+                description="Hide Study & Edit bottom toolbars until you hover near the bottom edge."
+                modified={isModified('autoHideBottomToolbar')}
+                onReset={() => resetPreference('autoHideBottomToolbar')}
+              >
+                <Switch
+                  checked={preferences.autoHideBottomToolbar}
+                  onChange={(v) => updatePreference('autoHideBottomToolbar', v)}
+                />
+              </SettingRow>
             </SettingsSection>
           )}
 

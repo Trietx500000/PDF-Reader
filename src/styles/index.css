@@ -219,3 +219,14 @@ select optgroup {
 .folio-menu-item:hover {
   background-color: color-mix(in srgb, var(--text-ink) 9%, transparent);
 }
+
+/* Unified bottom floating toolbar position (above MobileBottomBar on phones, aligned on desktop) */
+.folio-bottom-tray {
+  bottom: calc(64px + var(--safe-bottom));
+}
+
+@media (min-width: 768px) {
+  .folio-bottom-tray {
+    bottom: calc(16px + var(--safe-bottom));
+  }
+}

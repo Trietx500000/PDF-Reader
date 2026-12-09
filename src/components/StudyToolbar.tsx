@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { StudyToolId } from '@/types/folio';
 import { useFolioStore } from '@/store/useFolioStore';
+import { FloatingBottomTray } from '@/components/FloatingBottomTray';
 
 interface StudyToolbarProps {
   onInsertPageBelow: () => void;
@@ -82,10 +83,7 @@ export const StudyToolbar: React.FC<StudyToolbarProps> = ({
   ];
 
   return (
-    <div
-      className="fixed md:bottom-4 left-1/2 -translate-x-1/2 z-30 max-w-[96vw]"
-      style={{ bottom: 'calc(64px + var(--safe-bottom))' }}
-    >
+    <FloatingBottomTray>
       <div
         className="flex items-center gap-1 px-2 py-1.5 border folio-tray-shadow folio-radius-ui overflow-x-auto"
         style={{
@@ -221,6 +219,6 @@ export const StudyToolbar: React.FC<StudyToolbarProps> = ({
           <span>+ Page</span>
         </button>
       </div>
-    </div>
+    </FloatingBottomTray>
   );
 };

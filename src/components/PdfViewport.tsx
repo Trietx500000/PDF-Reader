@@ -459,10 +459,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
       <div
         className="hidden md:flex fixed right-5 z-20 items-center gap-1 px-1.5 py-1 border folio-tray-shadow folio-radius-ui text-xs tabular-nums"
         style={{
-          bottom:
-            mode === 'read'
-              ? 'calc(16px + var(--safe-bottom))'
-              : 'calc(64px + var(--safe-bottom))',
+          bottom: 'calc(16px + var(--safe-bottom))',
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',
           color: 'var(--text-muted)',

@@ -109,6 +109,7 @@ interface FolioState {
   reorderLibraryDoc: (dragDocHash: string, targetDocHash: string) => void;
   setLibrary: (docs: FolioDocumentMeta[]) => void;
   upsertLibraryDoc: (doc: FolioDocumentMeta) => void;
+  replaceMigratedDoc: (oldDocHash: string, migratedDoc: FolioDocumentMeta) => void;
   removeLibraryDoc: (docHash: string) => Promise<void>;
 
   openDocument: (docHash: string, targetPage?: number) => Promise<void>;
@@ -431,6 +432,42 @@ export const useFolioStore = create<FolioState>((set, get) => ({
         ? s.library.map((d) => (d.docHash === doc.docHash ? normalizedDoc : d))
         : [normalizedDoc, ...s.library];
       return { library: sortLibraryDocs(next) };
+    });
+  },
+  replaceMigratedDoc: (oldDocHash, migratedDoc) => {
+    cancelPendingSave(oldDocHash);
+    pdfEngine.evictDocument(oldDocHash);
+    set((s) => {
+      const nextLib = sortLibraryDocs([
+        migratedDoc,
+        ...s.library.filter(
+          (d) => d.docHash !== oldDocHash && d.docHash !== migratedDoc.docHash
+        ),
+      ]);
+      const nextTabs = Array.from(
+        new Set(s.openTabs.map((h) => (h === oldDocHash ? migratedDoc.docHash : h)))
+      );
+      const nextSidecars = { ...s.sidecars };
+      if (nextSidecars[oldDocHash] && !nextSidecars[migratedDoc.docHash]) {
+        nextSidecars[migratedDoc.docHash] = {
+          ...nextSidecars[oldDocHash],
+          docHash: migratedDoc.docHash,
+        };
+      }
+      delete nextSidecars[oldDocHash];
+      const nextHistory = { ...s.history };
+      if (nextHistory[oldDocHash] && !nextHistory[migratedDoc.docHash]) {
+        nextHistory[migratedDoc.docHash] = nextHistory[oldDocHash];
+      }
+      delete nextHistory[oldDocHash];
+      return {
+        library: nextLib,
+        openTabs: nextTabs,
+        activeDocHash:
+          s.activeDocHash === oldDocHash ? migratedDoc.docHash : s.activeDocHash,
+        sidecars: nextSidecars,
+        history: nextHistory,
+      };
     });
   },
   removeLibraryDoc: async (docHash) => {

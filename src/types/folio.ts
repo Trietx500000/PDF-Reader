@@ -254,6 +254,7 @@ export interface AppPreferences {
   readingRuler: boolean;
   readingRulerLines: 1 | 2 | 3;
   autoHideTopBarInRead: boolean;
+  autoHideBottomToolbar: boolean;
 }
 
 export interface IndexedPageText {

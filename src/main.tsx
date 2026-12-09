@@ -9,6 +9,23 @@ const inTauriShell =
     window.location.hostname === 'tauri.localhost' ||
     window.location.protocol === 'tauri:');
 
+if (typeof document !== 'undefined') {
+  const fontsLink = document.getElementById('folio-google-fonts') as HTMLLinkElement | null;
+  if (fontsLink && fontsLink.media === 'print') {
+    if (fontsLink.sheet) {
+      fontsLink.media = 'all';
+    } else {
+      fontsLink.addEventListener(
+        'load',
+        () => {
+          fontsLink.media = 'all';
+        },
+        { once: true }
+      );
+    }
+  }
+}
+
 if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
   if (inTauriShell) {
     // Tauri serves local bundled assets natively; remove any legacy Workbox SW so rebuilds apply immediately.

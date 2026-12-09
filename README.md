@@ -1,12 +1,12 @@
 # Folio — Warm Tactile Academic PDF Reader, Study & Homework Studio
 
-Folio (**v1.4.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
+Folio (**v1.5.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
 
 ---
 
 ## Highlights
 
-- **Non-Destructive Sidecar Architecture:** Original PDFs are never altered while studying or annotating. Highlights, vector ink strokes, text boxes, KaTeX math blocks, stamps, whiteouts, pasted diagrams, Formula Peek cards, and inserted solution sheets are saved in normalized page space (`0.0–1.0`) inside `.notes.json` sidecars keyed by document fingerprint (`SHA-256` of the first 64 KB + byte size).
+- **Non-Destructive Sidecar Architecture:** Original PDFs are never altered while studying or annotating. Highlights, vector ink strokes, text boxes, KaTeX math blocks, stamps, whiteouts, pasted diagrams, Formula Peek cards, and inserted solution sheets are saved in normalized page space (`0.0–1.0`) inside `.notes.json` sidecars keyed by full-file `SHA-256` fingerprint (with byte-verified automatic migration of legacy 64 KB hashes).
 - **10 Curated Optical Themes & 5 Mix-and-Match Layers:** Warm Washi, Penguin Classic, Moleskine Ivory, Swiss Grid, Kyoto Moss, Nordic Fjord, Obsidian Espresso, Tokyo Midnight, Kindle E-Ink, and Cyanotype — paired independently with 5 **Paper Looks** (*Original*, *Warm Paper*, *Smart Dark*, *Clean up messy scans*, *Grayscale*), 5 scratchpad templates (`dot`, `grid`, `ruled`, `cornell`, `blank`), 4 pen sets, 3 typography pairings, and 3 corner geometries.
 - **Three Focused Modes (`Read | Study | Edit`):**
   - **Read:** Auto-retracting top bar, `Single` / `Continuous` / `Spread` layouts with scroll-synced active page tracking, adjustable margins, Reading Ruler, Bookmarks & TOC thumbnail sidebar, Zen mode (`Z`), and a 4-action text selection popover.
@@ -18,7 +18,8 @@ Folio (**v1.4.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and 
 - **Free-Form Reading Desk:** Drag book covers to reorder your shelf (order persists across sessions and is not reset by re-opening a book), drag a cover onto a collection tab to move it, or use **Move Earlier / Move Later** from the cover `...` menu for touch and keyboard.
 - **Sharp Zoom & Visible Scrollbars:** PDF pages render through a double-buffered HiDPI canvas (up to 8192px per side, high-quality smoothing) so zooming never flashes blank or pixelates, and warm-toned 10px scrollbars with a stable gutter stay clearly visible beside the desk and pages.
 - **Graceful Recovery From Missing/Corrupt PDFs:** If a document's stored binary is missing or unreadable, the page sheet shows an inline "Unable to load page" card with the reason, and the Contents sidebar and Page Organizer simply skip thumbnails — no unhandled errors or blank crashes.
-- **Open Straight From File Explorer:** Register Folio as your default PDF app (or use *Open with*) and double-clicking a `.pdf` opens it directly in the reader instead of the library. A second double-click while Folio is already running forwards the file to the existing window (single-instance, token-authenticated loopback) and focuses it. Launch is fast: startup work runs in parallel, the Google Fonts stylesheet no longer blocks first paint, `pdf-lib`/export code is lazy-loaded, and cover thumbnails plus full-text indexing happen in the background after page 1 is visible.
+- **Open Straight From File Explorer & Security Hardening:** Register Folio as your default PDF app (or use *Open with*) and double-clicking a `.pdf` opens it directly in the reader instead of the library. A second double-click while Folio is already running forwards the file via a CSPRNG-authenticated localhost channel and focuses the window. The Tauri WebView enforces a strict Content Security Policy (no `'unsafe-eval'` or inline scripts), disables PDF.js `eval`/XFA evaluation, rejects Windows UNC/network paths, uses one-time opaque launch handles instead of arbitrary file path reads, and bounds image/file memory budgets (`250 MB` / `36 MP`).
+- **Consistent Auto-Hiding Bottom Toolbars:** Both the Study and Edit floating toolbars share one unified desktop baseline (`16px` from bottom) alongside the zoom pill and auto-hide cleanly until hovering near the bottom edge (toggleable in Settings).
 - **Readable In Every Theme:** The Font and Size pickers are theme-matched custom menus, and native dropdowns now follow each theme's light/dark `color-scheme`, so text keeps strong contrast across all 10 palettes.
 - **Installable PWA & Zero-Android-Studio Mobile Support:** Built-in `vite-plugin-pwa` Warm Washi manifest (`#F5F2EA`, `display: "standalone"`, Workbox offline precaching + Google Fonts runtime caching), mobile safe-area inset layout (`env(safe-area-inset-top/bottom)`), mobile window-control hiding, and automated GitHub Actions `.apk` builds.
 
@@ -113,14 +114,28 @@ bun run tauri android build -- --apk
 - **CI (`.github/workflows/ci.yml`):** Runs `audit:paths`, `bun test`, `bun run build` (`tsc --noEmit && vite build`), and `cargo test` across Ubuntu (`ubuntu-22.04`), Windows (`windows-latest`), and macOS (`macos-latest`) on every push and PR to `main`.
 - **Desktop Release Installers (`.github/workflows/release.yml`):** Builds Windows (`.msi`, `-setup.exe`), macOS Universal Apple Silicon + Intel (`.dmg`, `.app.tar.gz`), and Linux (`.deb`, `.rpm`, `.AppImage`), and publishes them to GitHub Releases on `v*` tags (supporting optional Apple/Tauri signing secrets when present):
   ```bash
-  git tag -a v1.4.0 -m "Folio v1.4.0"
-  git push origin v1.4.0
+  git tag -a v1.5.0 -m "Folio v1.5.0"
+  git push origin v1.5.0
   ```
   Or run **Release Desktop Installers -> Run workflow** manually to build and upload installer workflow artifacts.
 
 ---
 
 ## Release Notes
+
+### v1.5.0
+
+**Added**
+- **Hover-to-Reveal Bottom Toolbars (`FloatingBottomTray`):** Desktop **Study** and **Edit** floating toolbars now auto-hide and slide up smoothly when hovering near the bottom `84px` edge strip (configurable via **Auto-hide bottom toolbars** in Settings).
+- **Strict Tauri CSP & PDF Security Hardening:**
+  - Enforced Content Security Policy (`script-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`) in `tauri.conf.json` and removed inline script/eval triggers (`index.html`, `main.tsx`, `lib.rs`).
+  - Disabled PDF.js `isEvalSupported` and `enableXfa` and capped decoded XObject image size (`maxImageSize = 36 MP`), file import size (`250 MB`), `%PDF-` signature validation, LRU caches, text spans (`15,000`/page), and FTS page indexing (`500` pages).
+  - Replaced arbitrary `read_pdf_file_bytes(path)` IPC with one-time opaque launch handles (`read_launch_pdf_bytes`), blocked Windows UNC/network paths (`\\server\share`, `file://host/...`), and switched single-instance tokens to 256-bit `getrandom` CSPRNG secrets with constant-time comparison.
+  - Upgraded document fingerprinting to full-file 256-bit `SHA-256` to prevent 64 KB prefix collisions, with automatic byte-verified migration of legacy `<= v1.4.0` sidecars on reopen.
+
+**Fixed**
+- **Bottom Toolbar Alignment:** Unified **Study**, **Edit**, and the desktop zoom pill onto the same `calc(16px + var(--safe-bottom))` vertical baseline on desktop while preserving `64px` mobile clearance above `MobileBottomBar`.
+- **AES-256 Key Derivation:** Fixed an off-by-one round termination check in ISO 32000-2 Algorithm 2.B (`pdfEncrypt`) that could intermittently mismatch stream keys.
 
 ### v1.4.0
 
@@ -172,8 +187,8 @@ bun run tauri android build -- --apk
 ├── src/
 │   ├── components/       # ReadingDesk, ReaderWorkspace, TopBar, WindowControls, PdfViewport,
 │   │                     # PdfPageSheet, InkCanvas, NoteOverlay, FormulaPeekCard, EditToolbar,
-│   │                     # StudyToolbar, TextMiniToolbar, TextStyleControls, MobileBottomBar,
-│   │                     # ScratchpadDrawer, TocSidebar, PageOrganizerModal, ExportOptionsModal, etc.
+│   │                     # StudyToolbar, EditToolbar, FloatingBottomTray, TextMiniToolbar, TextStyleControls,
+│   │                     # MobileBottomBar, ScratchpadDrawer, TocSidebar, PageOrganizerModal, ExportOptionsModal, etc.
 │   ├── hooks/            # useKeyboardShortcuts (global shortcuts & canvas nudging)
 │   ├── lib/              # pdfEngine, pdfExporter, pdfEncrypt, zipBuilder, searchEngine, storage,
 │   │                     # fileBridge, fingerprint, textFonts, themes, mathRender, platform, samplePdfs
@@ -184,7 +199,7 @@ bun run tauri android build -- --apk
 │   ├── src/              # Tauri v2 backend (lib.rs, pdf_native.rs, search_index.rs)
 │   ├── Cargo.toml        # Rust crate config (rusqlite bundled, tauri plugins)
 │   └── tauri.conf.json   # Tauri v2 cross-platform app & bundle config
-├── tests/                # Unit test suites (bun test: encryption, exporter, store, search, storage, fonts, math XSS)
+├── tests/                # Unit test suites (bun test: security, encryption, exporter, toolbar, store, search, storage, fonts, math XSS)
 ├── index.html            # PWA metadata & Google Fonts stylesheet
 └── vite.config.ts        # Vite + Tailwind v4 + Workbox PWA configuration
 ```

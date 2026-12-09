@@ -8,6 +8,37 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   import.meta.url
 ).toString();
 
+export const PDF_MAX_IMAGE_PIXELS = 36_000_000;
+export const PDF_MAX_THUMB_CACHE = 120;
+export const PDF_MAX_TEXT_CACHE = 60;
+export const PDF_MAX_INDEX_PAGES = 500;
+export const PDF_MAX_TEXT_SPANS_PER_PAGE = 15_000;
+export const PDF_MAX_OUTLINE_ITEMS = 1_000;
+
+export function buildPdfDocumentInitParams(bytes: Uint8Array) {
+  // Clone slice so pdf.js worker transfer doesn't detach caller's Uint8Array
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return {
+    data: copy,
+    isEvalSupported: false,
+    enableXfa: false,
+    maxImageSize: PDF_MAX_IMAGE_PIXELS,
+  };
+}
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= limit) {
+    const oldest = map.keys().next();
+    if (!oldest.done) {
+      map.delete(oldest.value);
+    }
+  }
+  map.set(key, value);
+}
+
 export interface PdfPageMeta {
   pageNumber: number; // 1-indexed
   widthPt: number;
@@ -65,10 +96,7 @@ class PdfJsEngine implements PdfEngine {
       if (!raw) {
         throw new Error(`Document binary not found for ${docHash}`);
       }
-      // Clone slice so pdf.js worker transfer doesn't detach caller's Uint8Array
-      const copy = new Uint8Array(raw.byteLength);
-      copy.set(raw);
-      const task = pdfjsLib.getDocument({ data: copy });
+      const task = pdfjsLib.getDocument(buildPdfDocumentInitParams(raw));
       return await task.promise;
     })();
 
@@ -123,7 +151,7 @@ class PdfJsEngine implements PdfEngine {
 
     await page.render({ canvasContext: ctx, viewport: vp }).promise;
     const dataUrl = canvas.toDataURL('image/png');
-    this.thumbCache.set(key, dataUrl);
+    setBoundedMap(this.thumbCache, key, dataUrl, PDF_MAX_THUMB_CACHE);
     return dataUrl;
   }
 
@@ -252,6 +280,7 @@ class PdfJsEngine implements PdfEngine {
 
     const spans: TextLayerSpan[] = [];
     for (const item of textContent.items) {
+      if (spans.length >= PDF_MAX_TEXT_SPANS_PER_PAGE) break;
       if (!('str' in item) || !item.str) continue;
       const tx = pdfjsLib.Util.transform(vp.transform, item.transform);
       const fontHeight = Math.hypot(tx[2], tx[3]) || Math.abs(item.height) || 10;
@@ -272,21 +301,23 @@ class PdfJsEngine implements PdfEngine {
       });
     }
 
-    this.textCache.set(key, spans);
+    setBoundedMap(this.textCache, key, spans, PDF_MAX_TEXT_CACHE);
     return spans;
   }
 
   async extractAllPagesText(docHash: string): Promise<{ pageNum: number; body: string }[]> {
     const doc = await this.loadDocument(docHash);
     const results: { pageNum: number; body: string }[] = [];
-    for (let p = 1; p <= doc.numPages; p++) {
+    const maxPages = Math.min(doc.numPages, PDF_MAX_INDEX_PAGES);
+    for (let p = 1; p <= maxPages; p++) {
       const page = await doc.getPage(p);
       const content = await page.getTextContent();
       const body = content.items
         .map((it) => ('str' in it ? it.str : ''))
         .join(' ')
         .replace(/\s+/g, ' ')
-        .trim();
+        .trim()
+        .slice(0, 100_000);
       results.push({ pageNum: p, body });
     }
     return results;
@@ -297,7 +328,7 @@ class PdfJsEngine implements PdfEngine {
     const outline = await doc.getOutline();
     if (!outline || outline.length === 0) return [];
     const entries: PdfOutlineEntry[] = [];
-    for (const item of outline) {
+    for (const item of outline.slice(0, PDF_MAX_OUTLINE_ITEMS)) {
       let pageNumber = 1;
       try {
         if (typeof item.dest === 'string') {

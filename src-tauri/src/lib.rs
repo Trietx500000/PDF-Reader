@@ -4,20 +4,36 @@ mod search_index;
 use pdf_native::{parse_pdfpage_uri, NativePdfRenderer, StubNativeRenderer};
 use search_index::{clear_all, delete_doc, index_pages, init_db, search_fts, PageTextInput, SearchHit};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 #[cfg(desktop)]
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 #[cfg(desktop)]
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 #[cfg(desktop)]
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
-struct LaunchFilesState(Mutex<Vec<PathBuf>>);
+const MAX_PDF_FILE_BYTES: u64 = 250 * 1024 * 1024;
+const MAX_PENDING_LAUNCHES: usize = 32;
+const MAX_APPROVED_HANDLES: usize = 64;
+#[cfg(desktop)]
+const MAX_FORWARD_PATHS: usize = 16;
+
+#[derive(Debug, Clone)]
+struct QueuedLaunchPdf {
+    id: String,
+    path: PathBuf,
+    file_name: String,
+}
+
+struct LaunchFilesState(Mutex<Vec<QueuedLaunchPdf>>);
+struct ApprovedLaunchPathsState(Mutex<HashMap<String, PathBuf>>);
 struct CloseFlushState(AtomicBool);
 
 #[cfg(desktop)]
@@ -38,17 +54,108 @@ struct ForwardLaunchMessage {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LaunchPdfRef {
-    path: String,
+    id: String,
     file_name: String,
 }
 
-fn is_pdf_file_path(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("pdf"))
-            .unwrap_or(false)
+fn random_hex_token(byte_len: usize) -> Result<String, String> {
+    let mut buf = vec![0u8; byte_len];
+    getrandom::fill(&mut buf).map_err(|e| format!("CSPRNG error: {}", e))?;
+    let mut hex = String::with_capacity(byte_len * 2);
+    for b in buf {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    Ok(hex)
+}
+
+#[cfg(desktop)]
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_unsafe_unc_or_network_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.starts_with("//") {
+        return true;
+    }
+    if raw.starts_with("\\\\") && !raw.starts_with("\\\\?\\") {
+        return true;
+    }
+    if raw
+        .get(..8)
+        .map(|s| s.eq_ignore_ascii_case("\\\\?\\UNC\\"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    for comp in path.components() {
+        if let Component::Prefix(prefix) = comp {
+            if matches!(
+                prefix.kind(),
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn validate_local_pdf_path_with_cap(path: &Path, max_bytes: u64) -> Option<PathBuf> {
+    if is_unsafe_unc_or_network_path(path) {
+        return None;
+    }
+    let has_pdf_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("pdf"))
+        .unwrap_or(false);
+    if !has_pdf_ext {
+        return None;
+    }
+
+    let canonical = fs::canonicalize(path).ok()?;
+    if is_unsafe_unc_or_network_path(&canonical) {
+        return None;
+    }
+    let meta = fs::metadata(&canonical).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
+        return None;
+    }
+    Some(canonical)
+}
+
+fn validate_local_pdf_path(path: &Path) -> Option<PathBuf> {
+    validate_local_pdf_path_with_cap(path, MAX_PDF_FILE_BYTES)
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn parse_launch_arg_to_pdf(arg: &OsString) -> Option<PathBuf> {
@@ -58,16 +165,21 @@ fn parse_launch_arg_to_pdf(arg: &OsString) -> Option<PathBuf> {
         return None;
     }
     let path = if let Some(rest) = trimmed.strip_prefix("file://") {
-        let normalized = rest.strip_prefix('/').unwrap_or(rest).replace("%20", " ");
+        // Require empty authority (local triple-slash file URI) and reject network host URIs
+        if !rest.starts_with('/') {
+            return None;
+        }
+        let decoded = percent_decode_utf8(rest);
+        let normalized = if cfg!(windows) {
+            decoded.trim_start_matches('/').to_string()
+        } else {
+            decoded
+        };
         PathBuf::from(normalized)
     } else {
         PathBuf::from(trimmed)
     };
-    if is_pdf_file_path(&path) {
-        Some(path)
-    } else {
-        None
-    }
+    validate_local_pdf_path(&path)
 }
 
 fn collect_launch_pdfs_from_args<I>(args: I) -> Vec<PathBuf>
@@ -77,7 +189,70 @@ where
     args.into_iter()
         .skip(1)
         .filter_map(|arg| parse_launch_arg_to_pdf(&arg))
+        .take(MAX_PENDING_LAUNCHES)
         .collect()
+}
+
+fn make_queued_launches(paths: Vec<PathBuf>) -> Vec<QueuedLaunchPdf> {
+    paths
+        .into_iter()
+        .filter_map(|p| {
+            let canonical = validate_local_pdf_path(&p)?;
+            let id = random_hex_token(16).ok()?;
+            let file_name = canonical
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Document.pdf")
+                .to_string();
+            Some(QueuedLaunchPdf {
+                id,
+                path: canonical,
+                file_name,
+            })
+        })
+        .collect()
+}
+
+fn enqueue_launch_paths(state: &LaunchFilesState, paths: Vec<PathBuf>) -> usize {
+    let queued = make_queued_launches(paths);
+    if queued.is_empty() {
+        return 0;
+    }
+    let mut guard = match state.0.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let available = MAX_PENDING_LAUNCHES.saturating_sub(guard.len());
+    let added = queued.len().min(available);
+    guard.extend(queued.into_iter().take(added));
+    added
+}
+
+fn read_bounded_local_pdf(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    if is_unsafe_unc_or_network_path(path) {
+        return Err("Network/UNC PDF paths are not permitted".to_string());
+    }
+    let file = File::open(path).map_err(|e| format!("Failed to open PDF file: {}", e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to inspect PDF file: {}", e))?;
+    if !meta.is_file() {
+        return Err("Target path is not a regular file".to_string());
+    }
+    if meta.len() == 0 {
+        return Err("PDF file is empty".to_string());
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("PDF exceeds maximum allowed size ({} MB)", max_bytes / (1024 * 1024)));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(16 * 1024 * 1024));
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read PDF file: {}", e))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!("PDF exceeds maximum allowed size ({} MB)", max_bytes / (1024 * 1024)));
+    }
+    Ok(buf)
 }
 
 #[cfg(desktop)]
@@ -102,6 +277,7 @@ fn try_forward_to_existing_instance(lock_path: &Path, pdf_paths: &[PathBuf]) -> 
         token: lock.token,
         paths: pdf_paths
             .iter()
+            .take(MAX_FORWARD_PATHS)
             .map(|p| p.to_string_lossy().to_string())
             .collect(),
     };
@@ -123,6 +299,10 @@ fn try_forward_to_existing_instance(lock_path: &Path, pdf_paths: &[PathBuf]) -> 
 
 #[cfg(desktop)]
 fn start_single_instance_server(app: AppHandle, lock_path: PathBuf) {
+    let token = match random_hex_token(32) {
+        Ok(t) => t,
+        Err(_) => return,
+    };
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(l) => l,
         Err(_) => return,
@@ -131,11 +311,6 @@ fn start_single_instance_server(app: AppHandle, lock_path: PathBuf) {
         Ok(addr) => addr.port(),
         Err(_) => return,
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let token = format!("{:x}-{:x}", nanos, std::process::id());
 
     if let Some(parent) = lock_path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -144,7 +319,13 @@ fn start_single_instance_server(app: AppHandle, lock_path: PathBuf) {
         port,
         token: token.clone(),
     }) {
-        let _ = fs::write(&lock_path, lock_json);
+        if fs::write(&lock_path, lock_json).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+            }
+        }
     }
     if let Some(lock_state) = app.try_state::<InstanceLockPathState>() {
         if let Ok(mut guard) = lock_state.0.lock() {
@@ -158,7 +339,7 @@ fn start_single_instance_server(app: AppHandle, lock_path: PathBuf) {
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
             let mut reader = BufReader::new((&mut stream).take(65_536));
             let mut line = String::new();
             if reader.read_line(&mut line).is_err() {
@@ -168,22 +349,21 @@ fn start_single_instance_server(app: AppHandle, lock_path: PathBuf) {
                 Ok(m) => m,
                 Err(_) => continue,
             };
-            if msg.token != token {
+            if !constant_time_eq(msg.token.as_bytes(), token.as_bytes()) {
                 continue;
             }
 
             let valid_paths: Vec<PathBuf> = msg
                 .paths
                 .into_iter()
+                .take(MAX_FORWARD_PATHS)
                 .map(PathBuf::from)
-                .filter(|p| is_pdf_file_path(p))
+                .filter_map(|p| validate_local_pdf_path(&p))
                 .collect();
 
             if !valid_paths.is_empty() {
                 let state = app.state::<LaunchFilesState>();
-                if let Ok(mut guard) = state.0.lock() {
-                    guard.extend(valid_paths);
-                };
+                enqueue_launch_paths(&state, valid_paths);
             }
 
             let _ = stream.write_all(b"OK\n");
@@ -290,6 +470,7 @@ fn index_document_pages(
     title: String,
     pages: Vec<PageTextInput>,
 ) -> Result<(), String> {
+    validate_doc_hash(&doc_hash)?;
     let db = search_db_path(&app)?;
     index_pages(&db, &doc_hash, &title, pages)
 }
@@ -306,6 +487,7 @@ fn search_library_fts(
 
 #[tauri::command]
 fn delete_document_index(app: AppHandle, doc_hash: String) -> Result<(), String> {
+    validate_doc_hash(&doc_hash)?;
     let db = search_db_path(&app)?;
     delete_doc(&db, &doc_hash)
 }
@@ -316,37 +498,68 @@ fn clear_search_index(app: AppHandle) -> Result<(), String> {
     clear_all(&db)
 }
 
-#[tauri::command]
-fn take_launch_pdf_paths(state: tauri::State<'_, LaunchFilesState>) -> Vec<LaunchPdfRef> {
-    let mut guard = match state.0.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let paths: Vec<PathBuf> = guard.drain(..).collect();
-    paths
-        .into_iter()
-        .map(|p| {
-            let file_name = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("Document.pdf")
-                .to_string();
-            LaunchPdfRef {
-                path: p.to_string_lossy().to_string(),
-                file_name,
-            }
-        })
-        .collect()
+fn drain_launches_into_approved(
+    launch_guard: &mut Vec<QueuedLaunchPdf>,
+    approved_guard: &mut HashMap<String, PathBuf>,
+) -> Vec<LaunchPdfRef> {
+    let queued: Vec<QueuedLaunchPdf> = launch_guard.drain(..).collect();
+    if approved_guard.len() + queued.len() > MAX_APPROVED_HANDLES {
+        approved_guard.clear();
+    }
+    let mut refs = Vec::with_capacity(queued.len());
+    for item in queued {
+        approved_guard.insert(item.id.clone(), item.path);
+        refs.push(LaunchPdfRef {
+            id: item.id,
+            file_name: item.file_name,
+        });
+    }
+    refs
+}
+
+fn take_approved_path(
+    id: &str,
+    approved_guard: &mut HashMap<String, PathBuf>,
+) -> Result<PathBuf, String> {
+    if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Invalid launch handle".to_string());
+    }
+    approved_guard
+        .remove(id)
+        .ok_or_else(|| "Unknown or already-consumed launch handle".to_string())
 }
 
 #[tauri::command]
-async fn read_pdf_file_bytes(path: String) -> Result<tauri::ipc::Response, String> {
-    let bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        let p = PathBuf::from(&path);
-        if !is_pdf_file_path(&p) {
-            return Err("Target path is not a readable PDF file".to_string());
-        }
-        fs::read(&p).map_err(|e| format!("Failed to read PDF file: {}", e))
+fn take_launch_pdf_paths(
+    launch_state: tauri::State<'_, LaunchFilesState>,
+    approved_state: tauri::State<'_, ApprovedLaunchPathsState>,
+) -> Vec<LaunchPdfRef> {
+    let mut launch_guard = match launch_state.0.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let mut approved_guard = match approved_state.0.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    drain_launches_into_approved(&mut launch_guard, &mut approved_guard)
+}
+
+#[tauri::command]
+async fn read_launch_pdf_bytes(
+    id: String,
+    approved_state: tauri::State<'_, ApprovedLaunchPathsState>,
+) -> Result<tauri::ipc::Response, String> {
+    let path = {
+        let mut guard = match approved_state.0.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        take_approved_path(&id, &mut guard)?
+    };
+
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        read_bounded_local_pdf(&path, MAX_PDF_FILE_BYTES)
     })
     .await
     .map_err(|e| format!("Failed to join PDF reader task: {}", e))??;
@@ -362,9 +575,11 @@ fn confirm_window_close(window: tauri::WebviewWindow) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let initial_launch_pdfs = collect_launch_pdfs_from_args(std::env::args_os());
+    let queued_initial = make_queued_launches(initial_launch_pdfs.clone());
 
     let builder = tauri::Builder::default()
-        .manage(LaunchFilesState(Mutex::new(initial_launch_pdfs.clone())))
+        .manage(LaunchFilesState(Mutex::new(queued_initial)))
+        .manage(ApprovedLaunchPathsState(Mutex::new(HashMap::new())))
         .manage(CloseFlushState(AtomicBool::new(false)));
 
     #[cfg(desktop)]
@@ -377,18 +592,26 @@ pub fn run() {
         .register_uri_scheme_protocol("pdfpage", |_ctx, request| {
             let path = request.uri().path();
             let renderer = StubNativeRenderer;
-            if let Some(parsed) = parse_pdfpage_uri(path) {
+            let allowed_origin = request
+                .headers()
+                .get("origin")
+                .and_then(|v| v.to_str().ok())
+                .filter(|orig| {
+                    matches!(
+                        *orig,
+                        "http://tauri.localhost" | "https://tauri.localhost" | "tauri://localhost"
+                    )
+                });
+            let mut resp = if let Some(parsed) = parse_pdfpage_uri(path) {
                 match renderer.render_page_rgba(&parsed.doc_hash, parsed.page_num, 1200) {
                     Ok(bytes) => tauri::http::Response::builder()
                         .status(200)
                         .header("Content-Type", "application/octet-stream")
-                        .header("Access-Control-Allow-Origin", "*")
                         .body(bytes)
                         .unwrap(),
                     Err(msg) => tauri::http::Response::builder()
                         .status(404)
                         .header("Content-Type", "text/plain")
-                        .header("Access-Control-Allow-Origin", "*")
                         .body(msg.into_bytes())
                         .unwrap(),
                 }
@@ -396,10 +619,15 @@ pub fn run() {
                 tauri::http::Response::builder()
                     .status(400)
                     .header("Content-Type", "text/plain")
-                    .header("Access-Control-Allow-Origin", "*")
                     .body(b"Invalid pdfpage URI".to_vec())
                     .unwrap()
+            };
+            if let Some(orig) = allowed_origin {
+                if let Ok(val) = tauri::http::HeaderValue::from_str(orig) {
+                    resp.headers_mut().insert("Access-Control-Allow-Origin", val);
+                }
             }
+            resp
         })
         .setup(move |app| {
             #[cfg(desktop)]
@@ -439,36 +667,6 @@ pub fn run() {
             }
             Ok(())
         })
-        .on_page_load(|webview, payload| {
-            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
-                let _ = webview.eval(
-                    r#"
-                    (function () {
-                      try {
-                        if (!('serviceWorker' in navigator)) return;
-                        navigator.serviceWorker.getRegistrations().then(function (regs) {
-                          if (!regs || regs.length === 0) return;
-                          Promise.all(regs.map(function (r) { return r.unregister(); })).then(function () {
-                            if (typeof caches !== 'undefined') {
-                              return caches.keys().then(function (keys) {
-                                return Promise.all(keys.map(function (k) { return caches.delete(k); }));
-                              });
-                            }
-                          }).finally(function () {
-                            try {
-                              if (!sessionStorage.getItem('folio_sw_uninstalled')) {
-                                sessionStorage.setItem('folio_sw_uninstalled', '1');
-                                window.location.reload();
-                              }
-                            } catch (e) {}
-                          });
-                        });
-                      } catch (e) {}
-                    })();
-                    "#,
-                );
-            }
-        })
         .on_window_event(|window, event| {
             #[cfg(desktop)]
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -498,7 +696,7 @@ pub fn run() {
             delete_document_index,
             clear_search_index,
             take_launch_pdf_paths,
-            read_pdf_file_bytes,
+            read_launch_pdf_bytes,
             confirm_window_close
         ])
         .build(tauri::generate_context!())
@@ -517,20 +715,16 @@ pub fn run() {
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let tauri::RunEvent::Opened { urls } = event {
-            let mut new_paths: Vec<PathBuf> = Vec::new();
-            for url in urls {
-                if let Ok(path) = url.to_file_path() {
-                    if is_pdf_file_path(&path) {
-                        new_paths.push(path);
-                    }
-                }
-            }
+            let new_paths: Vec<PathBuf> = urls
+                .into_iter()
+                .filter_map(|url| url.to_file_path().ok())
+                .filter_map(|path| validate_local_pdf_path(&path))
+                .collect();
             if !new_paths.is_empty() {
                 let state = app_handle.state::<LaunchFilesState>();
-                if let Ok(mut guard) = state.0.lock() {
-                    guard.extend(new_paths);
-                };
-                let _ = app_handle.emit("folio://launch-pdfs", ());
+                if enqueue_launch_paths(&state, new_paths) > 0 {
+                    let _ = app_handle.emit("folio://launch-pdfs", ());
+                }
             }
         }
         let _ = (app_handle, event);
@@ -539,7 +733,8 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_doc_hash;
+    use super::*;
+    use std::ffi::OsString;
 
     #[test]
     fn doc_hash_validation_blocks_traversal_and_reserved_names() {
@@ -567,27 +762,103 @@ mod tests {
     }
 
     #[test]
-    fn launch_args_filter_only_existing_pdf_files() {
+    fn unc_and_network_uris_are_rejected() {
+        for bad in [
+            "\\\\attacker-host\\share\\trap.pdf",
+            "//attacker-host/share/trap.pdf",
+            "\\\\?\\UNC\\attacker-host\\share\\trap.pdf",
+            "\\\\.\\PhysicalDrive0\\trap.pdf",
+        ] {
+            assert!(
+                is_unsafe_unc_or_network_path(Path::new(bad)),
+                "Expected UNC/network rejection for {:?}",
+                bad
+            );
+            assert!(validate_local_pdf_path(Path::new(bad)).is_none());
+        }
+
+        assert!(
+            parse_launch_arg_to_pdf(&OsString::from("file://attacker/share/doc.pdf")).is_none()
+        );
+    }
+
+    #[test]
+    fn launch_args_filter_only_existing_non_empty_local_pdfs() {
         let dir = std::env::temp_dir().join(format!("folio_launch_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let pdf_path = dir.join("Sample Lecture.PDF");
+        let empty_pdf = dir.join("Empty.pdf");
         let txt_path = dir.join("notes.txt");
         std::fs::write(&pdf_path, b"%PDF-1.4\n").unwrap();
+        std::fs::write(&empty_pdf, b"").unwrap();
         std::fs::write(&txt_path, b"hello").unwrap();
 
         let args = vec![
-            std::ffi::OsString::from("folio.exe"),
-            std::ffi::OsString::from("--some-flag"),
+            OsString::from("folio.exe"),
+            OsString::from("--some-flag"),
             txt_path.as_os_str().to_os_string(),
+            empty_pdf.as_os_str().to_os_string(),
             dir.join("missing.pdf").as_os_str().to_os_string(),
             pdf_path.as_os_str().to_os_string(),
         ];
-        let found = super::collect_launch_pdfs_from_args(args);
-        assert_eq!(found, vec![pdf_path.clone()]);
+        let found = collect_launch_pdfs_from_args(args);
+        assert_eq!(found, vec![fs::canonicalize(&pdf_path).unwrap()]);
 
         let _ = std::fs::remove_file(&pdf_path);
+        let _ = std::fs::remove_file(&empty_pdf);
         let _ = std::fs::remove_file(&txt_path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn launch_handle_allowlist_reads_once_and_rejects_arbitrary_or_oversized_files() {
+        let dir = std::env::temp_dir().join(format!("folio_handle_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let pdf_path = dir.join("Allowed.pdf");
+        std::fs::write(&pdf_path, b"%PDF-1.7\nhello").unwrap();
+
+        let launch_state = LaunchFilesState(Mutex::new(Vec::new()));
+        let approved_state = ApprovedLaunchPathsState(Mutex::new(HashMap::new()));
+        assert_eq!(enqueue_launch_paths(&launch_state, vec![pdf_path.clone()]), 1);
+
+        let refs = {
+            let mut lg = launch_state.0.lock().unwrap();
+            let mut ag = approved_state.0.lock().unwrap();
+            drain_launches_into_approved(&mut lg, &mut ag)
+        };
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].file_name, "Allowed.pdf");
+
+        let resolved = {
+            let mut ag = approved_state.0.lock().unwrap();
+            take_approved_path(&refs[0].id, &mut ag).expect("first consume succeeds")
+        };
+        let bytes = read_bounded_local_pdf(&resolved, 1024).unwrap();
+        assert!(bytes.starts_with(b"%PDF-1.7"));
+
+        // Replaying consumed handle or passing forged/invalid handle must fail
+        {
+            let mut ag = approved_state.0.lock().unwrap();
+            assert!(take_approved_path(&refs[0].id, &mut ag).is_err());
+            assert!(take_approved_path("../secret.pdf", &mut ag).is_err());
+        }
+
+        // Size cap enforcement
+        assert!(read_bounded_local_pdf(&resolved, 4).is_err());
+
+        let _ = std::fs::remove_file(&pdf_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn random_tokens_are_unique_and_constant_time_eq_checks_bytes() {
+        let t1 = random_hex_token(32).unwrap();
+        let t2 = random_hex_token(32).unwrap();
+        assert_eq!(t1.len(), 64);
+        assert_ne!(t1, t2);
+        assert!(constant_time_eq(t1.as_bytes(), t1.as_bytes()));
+        assert!(!constant_time_eq(t1.as_bytes(), t2.as_bytes()));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
     }
 
     #[cfg(desktop)]
@@ -601,10 +872,10 @@ mod tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let token = "secret-token-123".to_string();
+        let token = random_hex_token(32).unwrap();
         std::fs::write(
             &lock_path,
-            serde_json::to_string(&super::InstanceLockInfo {
+            serde_json::to_string(&InstanceLockInfo {
                 port,
                 token: token.clone(),
             })
@@ -612,21 +883,22 @@ mod tests {
         )
         .unwrap();
 
+        let expected_token = token.clone();
         let server = std::thread::spawn(move || {
             use std::io::{BufRead, BufReader, Write};
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(&mut stream);
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
-            let parsed: super::ForwardLaunchMessage = serde_json::from_str(line.trim()).unwrap();
-            assert_eq!(parsed.token, token);
+            let parsed: ForwardLaunchMessage = serde_json::from_str(line.trim()).unwrap();
+            assert!(constant_time_eq(parsed.token.as_bytes(), expected_token.as_bytes()));
             assert_eq!(parsed.paths.len(), 1);
             stream.write_all(b"OK\n").unwrap();
             stream.flush().unwrap();
             parsed.paths
         });
 
-        let forwarded = super::try_forward_to_existing_instance(&lock_path, &[pdf_path.clone()]);
+        let forwarded = try_forward_to_existing_instance(&lock_path, &[pdf_path.clone()]);
         assert!(forwarded);
         let received = server.join().unwrap();
         assert_eq!(received, vec![pdf_path.to_string_lossy().to_string()]);

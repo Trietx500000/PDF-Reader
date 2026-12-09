@@ -157,13 +157,13 @@ export async function saveExportedPdf(
 }
 
 interface LaunchPdfRef {
-  path: string;
+  id: string;
   fileName: string;
 }
 
 /**
- * Reads any PDF file paths passed by the OS when launching Folio (e.g. Windows
- * File Explorer "Open with" / default PDF association) via raw binary Tauri IPC.
+ * Reads any PDF files queued by the OS when launching Folio (e.g. Windows
+ * File Explorer "Open with" / default PDF association) via handle-scoped binary Tauri IPC.
  */
 export async function openLaunchPdfsFromHost(): Promise<ImportedPdfPayload[]> {
   if (!isTauriRuntime()) return [];
@@ -174,10 +174,11 @@ export async function openLaunchPdfsFromHost(): Promise<ImportedPdfPayload[]> {
 
     const results: ImportedPdfPayload[] = [];
     for (const entry of refs) {
+      if (!entry?.id) continue;
       try {
         const raw = await invoke<ArrayBuffer | number[] | Uint8Array>(
-          'read_pdf_file_bytes',
-          { path: entry.path }
+          'read_launch_pdf_bytes',
+          { id: entry.id }
         );
         const bytes =
           raw instanceof Uint8Array
@@ -187,12 +188,12 @@ export async function openLaunchPdfsFromHost(): Promise<ImportedPdfPayload[]> {
             : new Uint8Array(raw);
         if (bytes.byteLength > 0) {
           results.push({
-            fileName: extractFileNameFromUri(entry.fileName || entry.path),
+            fileName: extractFileNameFromUri(entry.fileName || 'Document.pdf'),
             bytes,
           });
         }
       } catch {
-        // Skip unreadable launch path without blocking startup
+        // Skip unreadable or oversized launch file without blocking startup
       }
     }
     return results;
