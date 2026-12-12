@@ -1,6 +1,6 @@
 [package]
 name = "folio"
-version = "1.6.0"
+version = "1.6.1"
 description = "Folio — Warm Tactile Academic PDF Reader, Study & Homework Editor"
 authors = ["Folio Contributors"]
 edition = "2021"
@@ -31,3 +31,12 @@ tar = "0.4"
 [features]
 default = []
 pdfium = []
+
+# Size-optimized release builds (applies to desktop + Android APK native library)
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false

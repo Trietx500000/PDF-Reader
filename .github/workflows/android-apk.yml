@@ -86,34 +86,53 @@ jobs:
             npx --no-install tauri android init --ci --skip-targets-install
           fi
 
-      - name: Build Android APK (release-signed with apksigner if keystore secrets exist, else debug)
+      - name: Build optimized release APK (R8-minified, LTO native lib) and sign
         shell: bash
         env:
           ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "${ANDROID_KEY_BASE64}" ] && [ -n "${ANDROID_KEY_ALIAS}" ] && [ -n "${ANDROID_KEY_PASSWORD}" ]; then
-            npx --no-install tauri android build --apk --target aarch64
-            UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1)"
-            if [ -z "${UNSIGNED_APK}" ]; then
-              echo "Missing built release APK"
-              exit 1
-            fi
-            BUILD_TOOLS_DIR="$(ls -d "${ANDROID_HOME}/build-tools"/* | sort -V | tail -n 1)"
-            echo "${ANDROID_KEY_BASE64}" | base64 -d > "${RUNNER_TEMP}/folio-release.jks"
-            "${BUILD_TOOLS_DIR}/zipalign" -p -f 4 "${UNSIGNED_APK}" "${RUNNER_TEMP}/aligned.apk"
-            "${BUILD_TOOLS_DIR}/apksigner" sign \
-              --ks "${RUNNER_TEMP}/folio-release.jks" \
-              --ks-key-alias "${ANDROID_KEY_ALIAS}" \
-              --ks-pass "env:ANDROID_KEY_PASSWORD" \
-              --key-pass "env:ANDROID_KEY_PASSWORD" \
-              --out "${UNSIGNED_APK}" \
-              "${RUNNER_TEMP}/aligned.apk"
-            "${BUILD_TOOLS_DIR}/apksigner" verify "${UNSIGNED_APK}"
-          else
-            npx --no-install tauri android build --apk --debug --target aarch64
+          # Always build the optimized release variant (never debug): size-optimized Rust
+          # (opt-level=s, fat LTO, strip) + R8 minification/resource shrinking.
+          GRADLE_BUILD="src-tauri/gen/android/app/build.gradle.kts"
+          if [ -f "${GRADLE_BUILD}" ] && ! grep -q 'isShrinkResources' "${GRADLE_BUILD}"; then
+            sed -i '0,/getByName("release") {/s//getByName("release") {\n            isMinifyEnabled = true\n            isShrinkResources = true/' "${GRADLE_BUILD}" || true
           fi
+
+          npx --no-install tauri android build --apk --target aarch64
+          UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1)"
+          if [ -z "${UNSIGNED_APK}" ]; then
+            echo "Missing built release APK"
+            exit 1
+          fi
+
+          BUILD_TOOLS_DIR="$(ls -d "${ANDROID_HOME}/build-tools"/* | sort -V | tail -n 1)"
+          if [ -n "${ANDROID_KEY_BASE64}" ] && [ -n "${ANDROID_KEY_ALIAS}" ] && [ -n "${ANDROID_KEY_PASSWORD}" ]; then
+            echo "${ANDROID_KEY_BASE64}" | base64 -d > "${RUNNER_TEMP}/folio-release.jks"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS}"
+            KEY_PASS="${ANDROID_KEY_PASSWORD}"
+          else
+            # No release keystore configured: sign the optimized release build with a throwaway
+            # key so it still installs (sideload only; not suitable for Play Store updates).
+            KEY_ALIAS="folio-ci"
+            KEY_PASS="folio-ci-temp"
+            keytool -genkeypair -v -keystore "${RUNNER_TEMP}/folio-release.jks" -alias "${KEY_ALIAS}" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "${KEY_PASS}" -keypass "${KEY_PASS}" -dname "CN=Folio CI" >/dev/null 2>&1
+          fi
+
+          export KEY_PASS
+          "${BUILD_TOOLS_DIR}/zipalign" -p -f 4 "${UNSIGNED_APK}" "${RUNNER_TEMP}/aligned.apk"
+          "${BUILD_TOOLS_DIR}/apksigner" sign \
+            --ks "${RUNNER_TEMP}/folio-release.jks" \
+            --ks-key-alias "${KEY_ALIAS}" \
+            --ks-pass "env:KEY_PASS" \
+            --key-pass "env:KEY_PASS" \
+            --out "${UNSIGNED_APK}" \
+            "${RUNNER_TEMP}/aligned.apk"
+          "${BUILD_TOOLS_DIR}/apksigner" verify "${UNSIGNED_APK}"
+          ls -lh "${UNSIGNED_APK}"
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v6
