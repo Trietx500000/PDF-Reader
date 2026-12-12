@@ -773,9 +773,9 @@ pub fn run() {
             }
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if let tauri::RunEvent::Opened { urls } = event {
+        if let tauri::RunEvent::Opened { ref urls } = event {
             let new_paths: Vec<PathBuf> = urls
-                .into_iter()
+                .iter()
                 .filter_map(|url| url.to_file_path().ok())
                 .filter_map(|path| validate_local_pdf_path(&path))
                 .collect();
