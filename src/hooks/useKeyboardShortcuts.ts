@@ -41,7 +41,7 @@ export function useKeyboardShortcuts(handlers: ShortcutHandlers) {
       if ((e.ctrlKey || e.metaKey) && e.key === ',') {
         e.preventDefault();
         store.setScreen(
-          store.screen === 'settings'
+          store.screen === 'settings' || store.screen === 'ocr-models'
             ? store.activeDocHash
               ? 'reader'
               : 'desk'

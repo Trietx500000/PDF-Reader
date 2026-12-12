@@ -1,5 +1,5 @@
 export type AppMode = 'read' | 'study' | 'edit';
-export type AppScreen = 'desk' | 'reader' | 'settings';
+export type AppScreen = 'desk' | 'reader' | 'settings' | 'ocr-models';
 
 export type ThemeId =
   | 'warm-washi'
@@ -32,6 +32,7 @@ export type EditToolId =
   | 'select'
   | 'text'
   | 'math'
+  | 'ocr-math'
   | 'pen'
   | 'stamp'
   | 'whiteout'
@@ -255,6 +256,12 @@ export interface AppPreferences {
   readingRulerLines: 1 | 2 | 3;
   autoHideTopBarInRead: boolean;
   autoHideBottomToolbar: boolean;
+  activeOcrModelId: string | null;
+  ocrCustomModelPath: string | null;
+  ocrCustomRuntimePath: string | null;
+  ocrMaxTokens: number;
+  ocrLocalEndpointUrl: string;
+  copyImportedPdfs: boolean;
 }
 
 export interface IndexedPageText {

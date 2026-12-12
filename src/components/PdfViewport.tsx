@@ -1,25 +1,42 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Minus, Plus } from 'lucide-react';
 import type { PageEntry } from '@/types/folio';
+import { pdfEngine } from '@/lib/pdfEngine';
+import {
+  buildVirtualStackLayout,
+  captureScrollAnchor,
+  findCenterPageAndOffset,
+  findVisibleWindow,
+  getScrollTopForPage,
+  resolveScrollTopForAnchor,
+  type ScrollAnchor,
+  type VirtualStackLayout,
+} from '@/lib/pdfVirtualLayout';
 import { useFolioStore } from '@/store/useFolioStore';
-import { PdfPageSheet } from '@/components/PdfPageSheet';
+import { PdfPageSheet, type PageOverlaySlice } from '@/components/PdfPageSheet';
 import { ReadingRuler } from '@/components/ReadingRuler';
 import { SelectionPopover } from '@/components/SelectionPopover';
 
 interface PdfViewportProps {
   docHash: string;
   pageEntries: PageEntry[];
+  defaultAspectRatio: number;
+  overlaysByPageId: Map<string, PageOverlaySlice>;
   pinPeekMode: boolean;
   onPinPeekCaptured: () => void;
   scrollContainerRef: React.RefObject<HTMLDivElement | null>;
+  scrollToPageRef?: React.MutableRefObject<((pageNum: number, behavior?: ScrollBehavior) => void) | null>;
 }
 
 export const PdfViewport: React.FC<PdfViewportProps> = ({
   docHash,
   pageEntries,
+  defaultAspectRatio,
+  overlaysByPageId,
   pinPeekMode,
   onPinPeekCaptured,
   scrollContainerRef,
+  scrollToPageRef,
 }) => {
   const mode = useFolioStore((s) => s.mode);
   const preferences = useFolioStore((s) => s.preferences);
@@ -40,8 +57,10 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
   const zoom = sidecar?.zoom ?? 1;
 
   const [containerWidth, setContainerWidth] = useState<number>(860);
-  const [inViewPages, setInViewPages] = useState<Set<number>>(
-    () => new Set([Math.max(1, currentPage - 1), currentPage, currentPage + 1])
+  const [containerHeight, setContainerHeight] = useState<number>(720);
+  const [scrollTop, setScrollTop] = useState<number>(0);
+  const [aspectOverrides, setAspectOverrides] = useState<Map<string, number>>(
+    () => new Map()
   );
   const [selectionInfo, setSelectionInfo] = useState<{
     x: number;
@@ -54,34 +73,44 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
 
   const pagesStackRef = useRef<HTMLDivElement>(null);
   const lastScrollTop = useRef(0);
+  const scrollRafRef = useRef<number>(0);
   const isRestoringScrollRef = useRef(false);
   const restoredKeyRef = useRef<string>('');
+  const committedLayoutRef = useRef<VirtualStackLayout | null>(null);
+  const committedDocHashRef = useRef<string>(docHash);
+  const prevContinuousRef = useRef<boolean>(false);
+  const anchorRef = useRef<ScrollAnchor>({
+    pageIndex: Math.max(0, currentPage - 1),
+    pageFraction: sidecar?.scrollPageOffset ?? 0,
+    viewportOffsetPx: 0,
+  });
+  const suppressScrollSyncRef = useRef(false);
+  const suppressRafRef = useRef<number>(0);
   const twoFingerTouchStart = useRef<{ time: number; count: number; moved: boolean }>({
     time: 0,
     count: 0,
     moved: false,
   });
 
-  // Measure viewport width continuously
+  useEffect(() => {
+    setAspectOverrides(new Map());
+  }, [docHash]);
+
+  // Measure viewport dimensions continuously
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
         setContainerWidth(entry.contentRect.width);
+        setContainerHeight(entry.contentRect.height);
       }
     });
     ro.observe(el);
     setContainerWidth(el.clientWidth);
+    setContainerHeight(el.clientHeight);
     return () => ro.disconnect();
   }, [scrollContainerRef]);
-
-  // Clear pending search highlight flash after 4s
-  useEffect(() => {
-    if (!pendingSearchJump || pendingSearchJump.docHash !== docHash) return;
-    const t = setTimeout(() => setPendingSearchJump(null), 4200);
-    return () => clearTimeout(t);
-  }, [pendingSearchJump, docHash, setPendingSearchJump]);
 
   const isSpread =
     mode === 'read' &&
@@ -89,6 +118,8 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     containerWidth >= 820;
 
   const isSinglePage = mode === 'read' && preferences.readLayout === 'single';
+  const isContinuous = !isSinglePage && !isSpread;
+  const paddingTopPx = containerWidth >= 640 ? 32 : 24;
 
   const horizontalMargin =
     mode === 'read'
@@ -101,6 +132,66 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     }
     return Math.min(820, available) * zoom;
   }, [containerWidth, horizontalMargin, isSpread, zoom]);
+
+  const entryKeys = useMemo(() => pageEntries.map((e) => e.key), [pageEntries]);
+  const insertedAspects = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const entry of pageEntries) {
+      if (entry.kind === 'inserted' && entry.insertedPage?.aspectRatio) {
+        map.set(entry.key, entry.insertedPage.aspectRatio);
+      }
+    }
+    return map;
+  }, [pageEntries]);
+
+  const stackLayout = useMemo(
+    () =>
+      buildVirtualStackLayout({
+        keys: entryKeys,
+        defaultAspectRatio,
+        pageWidthPx: Math.round(basePageWidth),
+        gapPx: 24,
+        aspectOverrides,
+        insertedAspects,
+      }),
+    [entryKeys, defaultAspectRatio, basePageWidth, aspectOverrides, insertedAspects]
+  );
+
+  const stackLayoutRef = useRef(stackLayout);
+  stackLayoutRef.current = stackLayout;
+
+  const isSameDocAsCommitted = committedDocHashRef.current === docHash;
+  const layoutChanged =
+    isContinuous &&
+    isSameDocAsCommitted &&
+    committedLayoutRef.current !== null &&
+    committedLayoutRef.current !== stackLayout;
+
+  const effectiveScrollTop = layoutChanged
+    ? resolveScrollTopForAnchor(
+        stackLayout,
+        anchorRef.current,
+        containerHeight,
+        paddingTopPx,
+        112
+      )
+    : scrollTop;
+
+  const virtualWindow = useMemo(
+    () =>
+      isContinuous
+        ? findVisibleWindow(stackLayout, effectiveScrollTop, containerHeight, paddingTopPx, 2)
+        : null,
+    [isContinuous, stackLayout, effectiveScrollTop, containerHeight, paddingTopPx]
+  );
+
+  const coreRenderWindow = useMemo(
+    () =>
+      isContinuous
+        ? findVisibleWindow(stackLayout, effectiveScrollTop, containerHeight, paddingTopPx, 1)
+        : null,
+    [isContinuous, stackLayout, effectiveScrollTop, containerHeight, paddingTopPx]
+  );
 
   const visibleEntries = useMemo(() => {
     if (isSinglePage) {
@@ -115,11 +206,153 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
       }
       return list;
     }
-    return pageEntries.map((entry, idx) => ({ entry, visualNum: idx + 1 }));
-  }, [pageEntries, currentPage, isSinglePage, isSpread]);
+    if (!virtualWindow || virtualWindow.endIdx < virtualWindow.startIdx) return [];
+    const slice: { entry: PageEntry; visualNum: number }[] = [];
+    for (let i = virtualWindow.startIdx; i <= virtualWindow.endIdx; i++) {
+      const entry = pageEntries[i];
+      if (entry) slice.push({ entry, visualNum: i + 1 });
+    }
+    return slice;
+  }, [pageEntries, currentPage, isSinglePage, isSpread, virtualWindow]);
+
+  useEffect(() => {
+    pdfEngine.setPriorityFocusPage(docHash, currentPage);
+  }, [docHash, currentPage]);
+
+  // Re-anchor DOM scrollTop synchronously before paint whenever zoom, width, or page ratios change
+  useLayoutEffect(() => {
+    const wasContinuous = prevContinuousRef.current;
+    prevContinuousRef.current = isContinuous;
+
+    if (committedDocHashRef.current !== docHash) {
+      committedDocHashRef.current = docHash;
+      committedLayoutRef.current = stackLayout;
+      return;
+    }
+    if (!isContinuous || !wasContinuous) {
+      committedLayoutRef.current = stackLayout;
+      return;
+    }
+    const prev = committedLayoutRef.current;
+    committedLayoutRef.current = stackLayout;
+    if (!prev || prev === stackLayout || isRestoringScrollRef.current) return;
+
+    const root = scrollContainerRef.current;
+    if (!root) return;
+    const vpH = root.clientHeight || containerHeight;
+    const nextTop = resolveScrollTopForAnchor(
+      stackLayout,
+      anchorRef.current,
+      vpH,
+      paddingTopPx,
+      112
+    );
+
+    if (Math.abs(root.scrollTop - nextTop) >= 1) {
+      suppressScrollSyncRef.current = true;
+      if (suppressRafRef.current) cancelAnimationFrame(suppressRafRef.current);
+      root.scrollTop = nextTop;
+      lastScrollTop.current = nextTop;
+      setScrollTop(nextTop);
+      suppressRafRef.current = requestAnimationFrame(() => {
+        suppressScrollSyncRef.current = false;
+      });
+    } else {
+      lastScrollTop.current = nextTop;
+      setScrollTop((cur) => (cur === nextTop ? cur : nextTop));
+    }
+
+    const { pageNum, scrollPageOffset } = findCenterPageAndOffset(
+      stackLayout,
+      nextTop,
+      vpH,
+      paddingTopPx
+    );
+    pdfEngine.setPriorityFocusPage(docHash, pageNum);
+    setCurrentPage(docHash, pageNum, pageEntries.length, scrollPageOffset);
+  }, [
+    stackLayout,
+    isContinuous,
+    docHash,
+    pageEntries.length,
+    containerHeight,
+    paddingTopPx,
+    scrollContainerRef,
+    setCurrentPage,
+  ]);
+
+  // Jump cleanly to search match page (including offscreen pages in virtualized docs) & clear flash
+  useEffect(() => {
+    if (!pendingSearchJump || pendingSearchJump.docHash !== docHash) return;
+    if (isContinuous && scrollContainerRef.current) {
+      const el = scrollContainerRef.current;
+      const top = getScrollTopForPage(
+        stackLayoutRef.current,
+        pendingSearchJump.pageNum,
+        0,
+        el.clientHeight,
+        paddingTopPx
+      );
+      anchorRef.current = captureScrollAnchor(
+        stackLayoutRef.current,
+        top,
+        el.clientHeight,
+        paddingTopPx
+      );
+      lastScrollTop.current = top;
+      setScrollTop(top);
+      el.scrollTo({ top, behavior: 'auto' });
+    }
+    const t = setTimeout(() => setPendingSearchJump(null), 4200);
+    return () => clearTimeout(t);
+  }, [
+    pendingSearchJump,
+    docHash,
+    isContinuous,
+    paddingTopPx,
+    scrollContainerRef,
+    setPendingSearchJump,
+  ]);
+
+  useEffect(() => {
+    if (!scrollToPageRef) return;
+    scrollToPageRef.current = (pageNum: number, behavior: ScrollBehavior = 'auto') => {
+      const el = scrollContainerRef.current;
+      if (!el || isSinglePage || isSpread) return;
+      const top = getScrollTopForPage(
+        stackLayoutRef.current,
+        pageNum,
+        0,
+        el.clientHeight,
+        paddingTopPx
+      );
+      anchorRef.current = captureScrollAnchor(
+        stackLayoutRef.current,
+        top,
+        el.clientHeight,
+        paddingTopPx
+      );
+      lastScrollTop.current = top;
+      setScrollTop(top);
+      el.scrollTo({ top, behavior });
+    };
+    return () => {
+      scrollToPageRef.current = null;
+    };
+  }, [scrollToPageRef, scrollContainerRef, isSinglePage, isSpread, paddingTopPx]);
+
+  const handlePageAspectRatio = useCallback((pageKey: string, ratio: number) => {
+    setAspectOverrides((prev) => {
+      const cur = prev.get(pageKey);
+      if (cur !== undefined && Math.abs(cur - ratio) < 0.002) return prev;
+      const next = new Map(prev);
+      next.set(pageKey, ratio);
+      return next;
+    });
+  }, []);
 
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
-    if (isRestoringScrollRef.current) return;
+    if (isRestoringScrollRef.current || suppressScrollSyncRef.current) return;
     const el = e.currentTarget;
     const st = el.scrollTop;
 
@@ -133,74 +366,38 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     }
     lastScrollTop.current = st;
 
-    // Detect centermost visible page and sub-page offset in continuous scroll
-    if (!isSinglePage && !isSpread) {
-      const children = el.querySelectorAll<HTMLElement>('[data-page-num]');
-      const rootRect = el.getBoundingClientRect();
-      const viewportMid = rootRect.top + el.clientHeight * 0.42;
-      const topAnchor = rootRect.top + 24;
-      let closestPage = currentPage;
-      let closestRect: DOMRect | null = null;
-      let closestDist = Infinity;
-      children.forEach((child) => {
-        const r = child.getBoundingClientRect();
-        const mid = r.top + r.height / 2;
-        const d = Math.abs(mid - viewportMid);
-        if (d < closestDist) {
-          closestDist = d;
-          closestRect = r;
-          const num = Number(child.dataset.pageNum);
-          if (!Number.isNaN(num)) closestPage = num;
-        }
-      });
-      const offsetRatio = closestRect
-        ? Math.max(
-            0,
-            Math.min(
-              1,
-              (topAnchor - (closestRect as DOMRect).top) /
-                Math.max(1, (closestRect as DOMRect).height)
-            )
-          )
-        : 0;
-      setCurrentPage(docHash, closestPage, pageEntries.length, offsetRatio);
+    if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+    scrollRafRef.current = requestAnimationFrame(() => {
+      setScrollTop(st);
+    });
+
+    // O(log N) center page & sub-page offset detection for up to 10,000+ pages
+    if (isContinuous) {
+      anchorRef.current = captureScrollAnchor(
+        stackLayoutRef.current,
+        st,
+        el.clientHeight,
+        paddingTopPx
+      );
+      const { pageNum, scrollPageOffset } = findCenterPageAndOffset(
+        stackLayoutRef.current,
+        st,
+        el.clientHeight,
+        paddingTopPx
+      );
+      pdfEngine.setPriorityFocusPage(docHash, pageNum);
+      setCurrentPage(docHash, pageNum, pageEntries.length, scrollPageOffset);
     }
   };
 
-  // Always keep pages near/inside the viewport rendered at full resolution via IntersectionObserver
   useEffect(() => {
-    const root = scrollContainerRef.current;
-    if (!root) return;
-    const io = new IntersectionObserver(
-      (entries) => {
-        setInViewPages((prev) => {
-          let changed = false;
-          const next = new Set(prev);
-          for (const entry of entries) {
-            const num = Number((entry.target as HTMLElement).dataset.pageNum);
-            if (!Number.isFinite(num) || num < 1) continue;
-            if (entry.isIntersecting) {
-              if (!next.has(num)) {
-                next.add(num);
-                changed = true;
-              }
-            } else if (next.has(num)) {
-              next.delete(num);
-              changed = true;
-            }
-          }
-          return changed ? next : prev;
-        });
-      },
-      { root, rootMargin: '400px 0px', threshold: 0.01 }
-    );
-    const els = root.querySelectorAll<HTMLElement>('[data-page-num]');
-    els.forEach((el) => io.observe(el));
-    return () => io.disconnect();
-  }, [scrollContainerRef, docHash, pageEntries.length, isSinglePage, isSpread]);
+    return () => {
+      if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+      if (suppressRafRef.current) cancelAnimationFrame(suppressRafRef.current);
+    };
+  }, []);
 
-  // Restore last viewed page and sub-page scroll offset whenever a document opens
-  // or layout switches back to continuous scroll, keeping alignment steady while page metas settle.
+  // Restore last viewed page and sub-page scroll offset directly via virtual layout offsets
   useEffect(() => {
     if (isSinglePage || isSpread) {
       restoredKeyRef.current = '';
@@ -220,11 +417,11 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     );
     const targetOffset = Math.max(0, Math.min(1, latestSidecar.scrollPageOffset ?? 0));
 
-    setInViewPages(new Set([Math.max(1, targetPage - 1), targetPage, targetPage + 1]));
-
     if (targetPage <= 1 && targetOffset <= 0.005) {
       root.scrollTop = 0;
       lastScrollTop.current = 0;
+      anchorRef.current = { pageIndex: 0, pageFraction: 0, viewportOffsetPx: 0 };
+      setScrollTop(0);
       restoredKeyRef.current = restoreKey;
       return;
     }
@@ -235,16 +432,22 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
 
     const alignToSaved = () => {
       if (cancelled) return;
-      const targetEl = root.querySelector<HTMLElement>(`[data-page-num="${targetPage}"]`);
-      if (!targetEl) return;
-      const rootRect = root.getBoundingClientRect();
-      const targetRect = targetEl.getBoundingClientRect();
-      const nextTop = Math.max(
-        0,
-        root.scrollTop + (targetRect.top - (rootRect.top + 24)) + targetOffset * targetRect.height
+      const nextTop = getScrollTopForPage(
+        stackLayoutRef.current,
+        targetPage,
+        targetOffset,
+        root.clientHeight,
+        paddingTopPx
       );
       root.scrollTop = nextTop;
       lastScrollTop.current = nextTop;
+      anchorRef.current = captureScrollAnchor(
+        stackLayoutRef.current,
+        nextTop,
+        root.clientHeight,
+        paddingTopPx
+      );
+      setScrollTop(nextTop);
       restoredKeyRef.current = restoreKey;
     };
 
@@ -252,7 +455,6 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
       if (cancelled) return;
       cancelled = true;
       isRestoringScrollRef.current = false;
-      ro?.disconnect();
       if (rafId) cancelAnimationFrame(rafId);
       clearTimeout(settleTimer);
       root.removeEventListener('wheel', stopRestoring);
@@ -260,19 +462,6 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
       root.removeEventListener('touchstart', stopRestoring);
       window.removeEventListener('keydown', stopRestoring);
     };
-
-    const ro =
-      typeof ResizeObserver !== 'undefined' && pagesStackRef.current
-        ? new ResizeObserver(() => {
-            if (!cancelled) {
-              if (rafId) cancelAnimationFrame(rafId);
-              rafId = requestAnimationFrame(alignToSaved);
-            }
-          })
-        : null;
-    if (ro && pagesStackRef.current) {
-      ro.observe(pagesStackRef.current);
-    }
 
     rafId = requestAnimationFrame(() => {
       alignToSaved();
@@ -284,12 +473,11 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     root.addEventListener('touchstart', stopRestoring, { passive: true });
     window.addEventListener('keydown', stopRestoring, { passive: true });
 
-    const settleTimer = setTimeout(stopRestoring, 550);
+    const settleTimer = setTimeout(stopRestoring, 360);
 
     return () => {
       cancelled = true;
       isRestoringScrollRef.current = false;
-      ro?.disconnect();
       if (rafId) cancelAnimationFrame(rafId);
       clearTimeout(settleTimer);
       root.removeEventListener('wheel', stopRestoring);
@@ -303,6 +491,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     isSinglePage,
     isSpread,
     pageEntries.length,
+    paddingTopPx,
     scrollContainerRef,
   ]);
 
@@ -375,12 +564,26 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
               : 'flex flex-col items-center gap-6 min-w-fit mx-auto'
           }
         >
+          {isContinuous && virtualWindow && virtualWindow.startIdx > 0 && (
+            <div
+              aria-hidden
+              style={{
+                height: Math.max(0, virtualWindow.topSpacerPx - stackLayout.gapPx),
+                width: 1,
+                flexShrink: 0,
+              }}
+            />
+          )}
+
           {visibleEntries.map(({ entry, visualNum }) => {
             if (!entry) return null;
+            const idx = visualNum - 1;
             const shouldRenderFull =
               isSinglePage ||
               isSpread ||
-              inViewPages.has(visualNum) ||
+              (coreRenderWindow !== null &&
+                idx >= coreRenderWindow.startIdx &&
+                idx <= coreRenderWindow.endIdx) ||
               Math.abs(visualNum - currentPage) <= 1;
 
             const searchHighlightQuery =
@@ -399,12 +602,29 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
                 pageWidthPx={Math.round(basePageWidth)}
                 shouldRenderFull={shouldRenderFull}
                 pinPeekMode={pinPeekMode}
+                defaultAspectRatio={defaultAspectRatio}
+                overlays={overlaysByPageId.get(entry.key)}
                 searchHighlightQuery={searchHighlightQuery}
+                onPageAspectRatio={handlePageAspectRatio}
                 onPinPeekCaptured={onPinPeekCaptured}
                 onTextSelected={setSelectionInfo}
               />
             );
           })}
+
+          {isContinuous &&
+            virtualWindow &&
+            virtualWindow.endIdx >= virtualWindow.startIdx &&
+            virtualWindow.endIdx < pageEntries.length - 1 && (
+              <div
+                aria-hidden
+                style={{
+                  height: Math.max(0, virtualWindow.bottomSpacerPx - stackLayout.gapPx),
+                  width: 1,
+                  flexShrink: 0,
+                }}
+              />
+            )}
         </div>
       </div>
 

@@ -1,8 +1,27 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Bookmark, FileText, X } from 'lucide-react';
 import type { PageEntry } from '@/types/folio';
 import { pdfEngine, type PdfOutlineEntry } from '@/lib/pdfEngine';
+import { computeFixedGridWindow } from '@/lib/pdfVirtualLayout';
 import { useFolioStore } from '@/store/useFolioStore';
+
+const SIDEBAR_ROW_HEIGHT_PX = 136;
+const MAX_SIDEBAR_THUMBS = 80;
+
+function putBoundedThumb(
+  prev: Record<number, string>,
+  pageNum: number,
+  url: string
+): Record<number, string> {
+  const keys = Object.keys(prev);
+  if (keys.length < MAX_SIDEBAR_THUMBS || prev[pageNum]) {
+    return { ...prev, [pageNum]: url };
+  }
+  const next = { ...prev };
+  delete next[Number(keys[0])];
+  next[pageNum] = url;
+  return next;
+}
 
 interface TocSidebarProps {
   docHash: string;
@@ -30,6 +49,24 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
     docHash: string;
     entries: PdfOutlineEntry[];
   }>({ docHash, entries: [] });
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(600);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!tocOpen || !listRef.current) return;
+    const el = listRef.current;
+    const ro = new ResizeObserver((entries) => {
+      for (const e of entries) setViewportHeight(e.contentRect.height);
+    });
+    ro.observe(el);
+    setViewportHeight(el.clientHeight || 600);
+    // Keep active page visible when opening sidebar on massive books
+    const targetTop = Math.max(0, (currentPage - 2) * SIDEBAR_ROW_HEIGHT_PX);
+    el.scrollTop = targetTop;
+    setScrollTop(targetTop);
+    return () => ro.disconnect();
+  }, [tocOpen, docHash]);
 
   useEffect(() => {
     if (!tocOpen) return;
@@ -42,41 +79,66 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
       .catch(() => {
         if (!cancelled) setOutlineState({ docHash, entries: [] });
       });
-
-    // Progressive thumbnail generation scoped to active docHash so doc switching never shows stale thumbs
-    const loadThumbs = async () => {
-      const urls: Record<number, string> =
-        thumbState.docHash === docHash ? { ...thumbState.urls } : {};
-      if (thumbState.docHash !== docHash) {
-        setThumbState({ docHash, urls: {} });
-      }
-      for (const entry of pageEntries) {
-        if (cancelled) break;
-        if (entry.kind === 'pdf' && entry.pdfPageIndex !== undefined) {
-          const pNum = entry.pdfPageIndex + 1;
-          if (!urls[pNum]) {
-            try {
-              const url = await pdfEngine.renderThumbnail(docHash, pNum, 130);
-              if (!cancelled && url) {
-                urls[pNum] = url;
-                setThumbState((prev) =>
-                  prev.docHash === docHash
-                    ? { docHash, urls: { ...prev.urls, [pNum]: url } }
-                    : { docHash, urls: { [pNum]: url } }
-                );
-              }
-            } catch {
-              break;
-            }
-          }
-        }
-      }
-    };
-    void loadThumbs();
     return () => {
       cancelled = true;
     };
-  }, [tocOpen, docHash, pageEntries.length]);
+  }, [tocOpen, docHash]);
+
+  const thumbWindow = useMemo(
+    () =>
+      computeFixedGridWindow({
+        itemCount: pageEntries.length,
+        columns: 1,
+        rowHeightPx: SIDEBAR_ROW_HEIGHT_PX,
+        scrollTop,
+        viewportHeight,
+        overscanRows: 3,
+      }),
+    [pageEntries.length, scrollTop, viewportHeight]
+  );
+
+  // Fetch thumbnails only for currently visible virtualized sidebar items
+  useEffect(() => {
+    if (!tocOpen || tab !== 'thumbs') return;
+    if (thumbState.docHash !== docHash) {
+      setThumbState({ docHash, urls: {} });
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void (async () => {
+        for (let idx = thumbWindow.startIdx; idx <= thumbWindow.endIdx; idx++) {
+          if (cancelled) break;
+          const entry = pageEntries[idx];
+          if (!entry || entry.kind !== 'pdf' || entry.pdfPageIndex === undefined) continue;
+          const pNum = entry.pdfPageIndex + 1;
+          try {
+            const url = await pdfEngine.renderThumbnail(docHash, pNum, 130);
+            if (!cancelled && url) {
+              setThumbState((prev) =>
+                prev.docHash === docHash
+                  ? { docHash, urls: putBoundedThumb(prev.urls, pNum, url) }
+                  : { docHash, urls: { [pNum]: url } }
+              );
+            }
+          } catch {
+            // Skip failed page thumbnail without breaking remaining visible entries
+          }
+        }
+      })();
+    }, 60);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    tocOpen,
+    tab,
+    docHash,
+    pageEntries,
+    thumbWindow.startIdx,
+    thumbWindow.endIdx,
+  ]);
 
   if (!tocOpen) return null;
 
@@ -130,64 +192,81 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
-        {tab === 'thumbs' &&
-          pageEntries.map((entry, idx) => {
-            const visualNum = idx + 1;
-            const active = visualNum === currentPage;
-            const pNum = (entry.pdfPageIndex ?? 0) + 1;
-            const thumb = entry.kind === 'pdf' ? thumbs[pNum] : undefined;
+      <div
+        ref={listRef}
+        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        className="flex-1 overflow-y-auto p-3"
+      >
+        {tab === 'thumbs' && (
+          <div>
+            {thumbWindow.topSpacerPx > 0 && (
+              <div aria-hidden style={{ height: thumbWindow.topSpacerPx }} />
+            )}
+            {pageEntries
+              .slice(thumbWindow.startIdx, thumbWindow.endIdx + 1)
+              .map((entry, offset) => {
+                const idx = thumbWindow.startIdx + offset;
+                const visualNum = idx + 1;
+                const active = visualNum === currentPage;
+                const pNum = (entry.pdfPageIndex ?? 0) + 1;
+                const thumb = entry.kind === 'pdf' ? thumbs[pNum] : undefined;
 
-            return (
-              <button
-                key={entry.key}
-                type="button"
-                onClick={() => onJumpToPage(visualNum)}
-                className="w-full flex flex-col items-center gap-1.5 p-2 border transition-colors folio-radius-ui cursor-pointer"
-                style={{
-                  backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
-                  borderColor: active ? 'var(--accent)' : 'transparent',
-                }}
-              >
-                {entry.kind === 'pdf' ? (
-                  <div
-                    className="w-28 aspect-[4/3] flex items-center justify-center overflow-hidden border folio-radius-paper"
+                return (
+                  <button
+                    key={entry.key}
+                    type="button"
+                    onClick={() => onJumpToPage(visualNum)}
+                    className="w-full flex flex-col items-center gap-1.5 p-2 mb-2.5 border transition-colors folio-radius-ui cursor-pointer"
                     style={{
-                      backgroundColor: 'var(--bg-paper)',
-                      borderColor: 'var(--border-subtle)',
+                      height: SIDEBAR_ROW_HEIGHT_PX - 10,
+                      backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
+                      borderColor: active ? 'var(--accent)' : 'transparent',
                     }}
                   >
-                    {thumb ? (
-                      <img
-                        src={thumb}
-                        alt={`Page ${visualNum}`}
-                        className="max-w-full max-h-full object-contain"
-                      />
+                    {entry.kind === 'pdf' ? (
+                      <div
+                        className="w-28 aspect-[4/3] flex items-center justify-center overflow-hidden border folio-radius-paper"
+                        style={{
+                          backgroundColor: 'var(--bg-paper)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        {thumb ? (
+                          <img
+                            src={thumb}
+                            alt={`Page ${visualNum}`}
+                            className="max-w-full max-h-full object-contain"
+                          />
+                        ) : (
+                          <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                            Page {pNum}
+                          </span>
+                        )}
+                      </div>
                     ) : (
-                      <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                        Page {pNum}
-                      </span>
+                      <div
+                        className={`w-28 aspect-[4/3] border flex items-center justify-center folio-radius-paper paper-template-${entry.insertedPage?.template ?? 'dot'}`}
+                        style={{ borderColor: 'var(--border-subtle)' }}
+                      >
+                        <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                          Solution Sheet
+                        </span>
+                      </div>
                     )}
-                  </div>
-                ) : (
-                  <div
-                    className={`w-28 aspect-[4/3] border flex items-center justify-center folio-radius-paper paper-template-${entry.insertedPage?.template ?? 'dot'}`}
-                    style={{ borderColor: 'var(--border-subtle)' }}
-                  >
-                    <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                      Solution Sheet
+                    <span
+                      className="text-[11px] tabular-nums"
+                      style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }}
+                    >
+                      {visualNum}
                     </span>
-                  </div>
-                )}
-                <span
-                  className="text-[11px] tabular-nums"
-                  style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }}
-                >
-                  {visualNum}
-                </span>
-              </button>
-            );
-          })}
+                  </button>
+                );
+              })}
+            {thumbWindow.bottomSpacerPx > 0 && (
+              <div aria-hidden style={{ height: thumbWindow.bottomSpacerPx }} />
+            )}
+          </div>
+        )}
 
         {tab === 'outline' &&
           (outline.length === 0 ? (

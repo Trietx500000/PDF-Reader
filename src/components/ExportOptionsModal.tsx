@@ -451,6 +451,21 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
                       })}
                     </div>
 
+                    {selectedPages.length > 500 && (
+                      <p
+                        className="text-[11px] px-2.5 py-2 rounded border"
+                        style={{
+                          backgroundColor: 'var(--bg-paper)',
+                          borderColor: 'rgba(245, 158, 11, 0.5)',
+                          color: '#d97706',
+                        }}
+                      >
+                        Exporting {selectedPages.length.toLocaleString()} pages in-memory can consume
+                        heavy RAM. Consider selecting a Custom Range (for example 1–200) or Annotated
+                        Pages Only.
+                      </p>
+                    )}
+
                     {options.pageScope === 'custom' && (
                       <div className="pt-1 space-y-1">
                         <input

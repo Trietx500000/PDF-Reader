@@ -11,6 +11,7 @@ import {
   RectangleHorizontal,
   Redo2,
   Sigma,
+  Sparkles,
   Square,
   Stamp,
   Type,
@@ -50,6 +51,7 @@ export const EditToolbar: React.FC<EditToolbarProps> = ({ onInsertImageFile }) =
   const updateTextBox = useFolioStore((s) => s.updateTextBox);
   const getActiveInkColor = useFolioStore((s) => s.getActiveInkColor);
   const setPageOrganizerOpen = useFolioStore((s) => s.setPageOrganizerOpen);
+  const setScreen = useFolioStore((s) => s.setScreen);
   const undo = useFolioStore((s) => s.undo);
   const redo = useFolioStore((s) => s.redo);
   const canUndo = useFolioStore((s) => s.canUndo());
@@ -112,6 +114,15 @@ export const EditToolbar: React.FC<EditToolbarProps> = ({ onInsertImageFile }) =
       onClick: () => {
         setStampPickerOpen(false);
         setEditTool('math');
+      },
+    },
+    {
+      id: 'ocr-math',
+      label: 'Scan Math',
+      icon: <Sparkles size={14} />,
+      onClick: () => {
+        setStampPickerOpen(false);
+        setEditTool('ocr-math');
       },
     },
     {
@@ -202,6 +213,29 @@ export const EditToolbar: React.FC<EditToolbarProps> = ({ onInsertImageFile }) =
             onChange={handleTextStyleChange}
             ariaLabelPrefix="Edit toolbar"
           />
+        </div>
+      )}
+
+      {/* Floating Scan Math Hint */}
+      {editTool === 'ocr-math' && (
+        <div
+          className="mb-2 mx-auto w-fit flex items-center gap-2.5 px-3 py-1.5 border folio-tray-shadow folio-radius-ui text-[11px]"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-ink)',
+          }}
+        >
+          <Sparkles size={12} style={{ color: 'var(--accent)' }} />
+          <span>Drag a box around any formula on a PDF page to extract LaTeX</span>
+          <button
+            type="button"
+            onClick={() => setScreen('ocr-models')}
+            className="font-medium underline cursor-pointer hover:opacity-80"
+            style={{ color: 'var(--accent)' }}
+          >
+            OCR Manager
+          </button>
         </div>
       )}
 

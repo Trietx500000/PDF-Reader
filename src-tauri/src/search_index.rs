@@ -53,6 +53,7 @@ pub fn index_pages(
     doc_hash: &str,
     title: &str,
     pages: Vec<PageTextInput>,
+    replace_existing: bool,
 ) -> Result<(), String> {
     init_db(db_path)?;
     let _guard = WRITE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
@@ -60,8 +61,10 @@ pub fn index_pages(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM pages_fts WHERE doc_hash = ?1", params![doc_hash])
-        .map_err(|e| e.to_string())?;
+    if replace_existing {
+        tx.execute("DELETE FROM pages_fts WHERE doc_hash = ?1", params![doc_hash])
+            .map_err(|e| e.to_string())?;
+    }
     {
         let mut stmt = tx
             .prepare("INSERT INTO pages_fts (doc_hash, page_num, title, body) VALUES (?1, ?2, ?3, ?4)")
@@ -193,6 +196,7 @@ mod tests {
                 page_num: 1,
                 body: "Bellman optimality eigen-decomposition Giải tích 線形代数 rocket 🚀".to_string(),
             }],
+            true,
         )
         .expect("index should succeed");
 
@@ -253,6 +257,7 @@ mod tests {
                             page_num: 1,
                             body: format!("Concurrent thread {} eigenvalue iteration {}", tid, iter),
                         }],
+                        true,
                     )
                     .expect("concurrent index failed");
 
@@ -269,6 +274,41 @@ mod tests {
 
         clear_all(&db).expect("clear_all");
         assert!(search_fts(&db, "eigenvalue", 20).unwrap().is_empty());
+
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(format!("{}-wal", db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db.display()));
+    }
+
+    #[test]
+    fn chunked_append_preserves_prior_batches() {
+        let db = temp_db("chunked");
+        index_pages(
+            &db,
+            "doc_big",
+            "Massive Textbook",
+            vec![PageTextInput {
+                page_num: 1,
+                body: "First batch Fourier transform".to_string(),
+            }],
+            true,
+        )
+        .unwrap();
+
+        index_pages(
+            &db,
+            "doc_big",
+            "Massive Textbook",
+            vec![PageTextInput {
+                page_num: 5000,
+                body: "Second batch Laplace operator".to_string(),
+            }],
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(search_fts(&db, "Fourier", 10).unwrap().len(), 1);
+        assert_eq!(search_fts(&db, "Laplace", 10).unwrap().len(), 1);
 
         let _ = std::fs::remove_file(&db);
         let _ = std::fs::remove_file(format!("{}-wal", db.display()));

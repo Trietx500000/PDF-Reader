@@ -4,11 +4,15 @@ import {
   GripHorizontal,
   GripVertical,
   Sigma,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
+  HighlightItem,
+  InkStroke,
   MathNodeItem,
+  NoteBoxItem,
   PageEntry,
   PastedImageItem,
   SelectedElement,
@@ -18,6 +22,7 @@ import type {
 } from '@/types/folio';
 import { pdfEngine, type TextLayerSpan } from '@/lib/pdfEngine';
 import { computePageFilterStyle } from '@/lib/themes';
+import { prepareMixTexImagePayload, recognizeFormulaLatex } from '@/lib/ocrModels';
 import { renderLatexOnly } from '@/lib/mathRender';
 import { resolveTextFontFamily } from '@/lib/textFonts';
 import { useFolioStore } from '@/store/useFolioStore';
@@ -29,6 +34,17 @@ import {
   type ContextMenuState,
 } from '@/components/CanvasContextMenu';
 
+export interface PageOverlaySlice {
+  highlights: HighlightItem[];
+  strokes: InkStroke[];
+  textBoxes: TextBoxItem[];
+  mathNodes: MathNodeItem[];
+  noteBoxes: NoteBoxItem[];
+  stamps: StampItem[];
+  whiteouts: WhiteoutItem[];
+  images: PastedImageItem[];
+}
+
 interface PdfPageSheetProps {
   docHash: string;
   entry: PageEntry;
@@ -36,7 +52,10 @@ interface PdfPageSheetProps {
   pageWidthPx: number;
   shouldRenderFull: boolean;
   pinPeekMode: boolean;
+  defaultAspectRatio?: number;
+  overlays?: PageOverlaySlice;
   searchHighlightQuery?: string;
+  onPageAspectRatio?: (pageKey: string, aspectRatio: number) => void;
   onPinPeekCaptured?: () => void;
   onTextSelected?: (info: {
     x: number;
@@ -135,14 +154,26 @@ function findSnappedBaselineY(
   return { y: normY, snapped: false };
 }
 
-export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
+const EMPTY_HIGHLIGHTS: HighlightItem[] = [];
+const EMPTY_STROKES: InkStroke[] = [];
+const EMPTY_TEXT_BOXES: TextBoxItem[] = [];
+const EMPTY_MATH_NODES: MathNodeItem[] = [];
+const EMPTY_NOTE_BOXES: NoteBoxItem[] = [];
+const EMPTY_STAMPS: StampItem[] = [];
+const EMPTY_WHITEOUTS: WhiteoutItem[] = [];
+const EMPTY_IMAGES: PastedImageItem[] = [];
+
+const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
   docHash,
   entry,
   visualPageNum,
   pageWidthPx,
   shouldRenderFull,
   pinPeekMode,
+  defaultAspectRatio,
+  overlays,
   searchHighlightQuery,
+  onPageAspectRatio,
   onPinPeekCaptured,
   onTextSelected,
 }) => {
@@ -151,7 +182,6 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
   const editTool = useFolioStore((s) => s.editTool);
   const activeStamp = useFolioStore((s) => s.activeStamp);
   const preferences = useFolioStore((s) => s.preferences);
-  const sidecar = useFolioStore((s) => s.sidecars[docHash]);
   const selectedTextBoxId = useFolioStore((s) => s.selectedTextBoxId);
   const selectedElement = useFolioStore((s) => s.selectedElement);
   const setSelectedElement = useFolioStore((s) => s.setSelectedElement);
@@ -183,16 +213,21 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
   const sheetRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [aspectRatio, setAspectRatio] = useState<number>(
-    entry.insertedPage?.aspectRatio ?? 1.29
+    entry.insertedPage?.aspectRatio ?? defaultAspectRatio ?? 0.77
   );
-  const [thumbUrl, setThumbUrl] = useState<string>('');
   const [textSpans, setTextSpans] = useState<TextLayerSpan[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [editingMathId, setEditingMathId] = useState<string | null>(null);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [ocrScanningBox, setOcrScanningBox] = useState<{
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  } | null>(null);
   const [dragBox, setDragBox] = useState<{
-    kind: 'whiteout' | 'peek';
+    kind: 'whiteout' | 'peek' | 'ocr-math';
     startX: number;
     startY: number;
     curX: number;
@@ -242,20 +277,19 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
       .then((meta) => {
         if (cancelled) return;
         const rotated = entryRotation === 90 || entryRotation === 270;
-        setAspectRatio(rotated ? 1 / meta.aspectRatio : meta.aspectRatio);
+        const resolvedRatio = rotated ? 1 / meta.aspectRatio : meta.aspectRatio;
+        setAspectRatio(resolvedRatio);
+        onPageAspectRatio?.(entry.key, resolvedRatio);
       })
       .catch(handlePdfError);
 
     if (!shouldRenderFull) {
-      void pdfEngine
-        .renderThumbnail(docHash, pdfPageNum, 360)
-        .then((url) => {
-          if (!cancelled && url) setThumbUrl(url);
-        })
-        .catch(handlePdfError);
-      return;
+      return () => {
+        cancelled = true;
+      };
     }
 
+    let textTimer: ReturnType<typeof setTimeout> | null = null;
     if (canvasRef.current) {
       void pdfEngine
         .renderPageToCanvas(
@@ -265,39 +299,47 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
           pageWidthPx,
           entryRotation
         )
+        .then(() => {
+          if (cancelled) return;
+          textTimer = setTimeout(() => {
+            if (cancelled) return;
+            void pdfEngine
+              .getTextItems(docHash, pdfPageNum)
+              .then((spans) => {
+                if (!cancelled) setTextSpans(spans);
+              })
+              .catch(() => {
+                if (!cancelled) setTextSpans([]);
+              });
+          }, 40);
+        })
         .catch(handlePdfError);
     }
 
-    void pdfEngine
-      .getTextItems(docHash, pdfPageNum)
-      .then((spans) => {
-        if (!cancelled) setTextSpans(spans);
-      })
-      .catch(() => {
-        if (!cancelled) setTextSpans([]);
-      });
-
     return () => {
       cancelled = true;
+      if (textTimer) clearTimeout(textTimer);
     };
   }, [
     docHash,
+    entry.key,
     entryKind,
     entryPdfPageIndex,
     entryRotation,
     entryInsertedAspect,
     pageWidthPx,
     shouldRenderFull,
+    onPageAspectRatio,
   ]);
 
-  const highlights = (sidecar?.highlights ?? []).filter((h) => h.pageId === pageId);
-  const strokes = (sidecar?.strokes ?? []).filter((s) => s.pageId === pageId);
-  const textBoxes = (sidecar?.textBoxes ?? []).filter((t) => t.pageId === pageId);
-  const mathNodes = (sidecar?.mathNodes ?? []).filter((m) => m.pageId === pageId);
-  const noteBoxes = (sidecar?.noteBoxes ?? []).filter((n) => n.pageId === pageId);
-  const stamps = (sidecar?.stamps ?? []).filter((st) => st.pageId === pageId);
-  const whiteouts = (sidecar?.whiteouts ?? []).filter((w) => w.pageId === pageId);
-  const images = (sidecar?.images ?? []).filter((im) => im.pageId === pageId);
+  const highlights = overlays?.highlights ?? EMPTY_HIGHLIGHTS;
+  const strokes = overlays?.strokes ?? EMPTY_STROKES;
+  const textBoxes = overlays?.textBoxes ?? EMPTY_TEXT_BOXES;
+  const mathNodes = overlays?.mathNodes ?? EMPTY_MATH_NODES;
+  const noteBoxes = overlays?.noteBoxes ?? EMPTY_NOTE_BOXES;
+  const stamps = overlays?.stamps ?? EMPTY_STAMPS;
+  const whiteouts = overlays?.whiteouts ?? EMPTY_WHITEOUTS;
+  const images = overlays?.images ?? EMPTY_IMAGES;
 
   const activeInkTool = useMemo(() => {
     if (pinPeekMode) return 'none' as const;
@@ -429,6 +471,14 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
       e.stopPropagation();
       e.currentTarget.setPointerCapture(e.pointerId);
       setDragBox({ kind: 'whiteout', startX: nx, startY: ny, curX: nx, curY: ny });
+      return;
+    }
+
+    if (editTool === 'ocr-math') {
+      e.preventDefault();
+      e.stopPropagation();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setDragBox({ kind: 'ocr-math', startX: nx, startY: ny, curX: nx, curY: ny });
       return;
     }
 
@@ -569,6 +619,67 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
         }
       }
       onPinPeekCaptured?.();
+    } else if (dragBox.kind === 'ocr-math') {
+      if (w <= 0.02 || h <= 0.015) {
+        showToast('Drag a larger box around the formula');
+      } else if (!canvasRef.current || canvasRef.current.width <= 0 || canvasRef.current.height <= 0) {
+        showToast('Switch to a rendered PDF page to scan a formula');
+      } else {
+        const c = canvasRef.current;
+        const sx = Math.max(0, Math.round(x * c.width));
+        const sy = Math.max(0, Math.round(y * c.height));
+        const sw = Math.max(20, Math.min(c.width - sx, Math.round(w * c.width)));
+        const sh = Math.max(20, Math.min(c.height - sy, Math.round(h * c.height)));
+        const crop = document.createElement('canvas');
+        crop.width = sw;
+        crop.height = sh;
+        const cctx = crop.getContext('2d');
+        if (cctx) {
+          cctx.drawImage(c, sx, sy, sw, sh, 0, 0, sw, sh);
+          try {
+            const prepared = prepareMixTexImagePayload(crop);
+            setOcrScanningBox({ x, y, width: w, height: h });
+            const currentColors = useFolioStore.getState();
+            const inkColor = currentColors.getActiveInkColor('pen');
+            void recognizeFormulaLatex({
+              prepared,
+              modelId: preferences.activeOcrModelId ?? 'mixtex-onnx',
+              customModelDir: preferences.ocrCustomModelPath,
+              customRuntimePath: preferences.ocrCustomRuntimePath,
+              endpointUrl: preferences.ocrLocalEndpointUrl,
+              maxTokens: preferences.ocrMaxTokens,
+            })
+              .then((res) => {
+                const id = `math-${Date.now()}`;
+                addMathNode(docHash, {
+                  id,
+                  pageId,
+                  x: Math.min(0.8, x),
+                  y: Math.min(0.88, y),
+                  latex: res.latex,
+                  fontSizePt: 16,
+                  color: inkColor,
+                  createdAt: Date.now(),
+                });
+                setSelectedElement({ kind: 'math', id, pageId });
+                setEditingMathId(id);
+                if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                  void navigator.clipboard.writeText(res.latex).catch(() => {});
+                }
+                showToast(`Formula scanned (${res.elapsedMs}ms) — LaTeX copied`);
+              })
+              .catch((err) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                showToast(msg || 'Formula OCR failed');
+              })
+              .finally(() => {
+                setOcrScanningBox(null);
+              });
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Unable to prepare formula crop');
+          }
+        }
+      }
     }
     setDragBox(null);
   };
@@ -628,7 +739,7 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
               ? 'crosshair'
               : mode === 'edit' && (editTool === 'text' || editTool === 'math' || editTool === 'stamp')
               ? 'text'
-              : mode === 'edit' && editTool === 'whiteout'
+              : mode === 'edit' && (editTool === 'whiteout' || editTool === 'ocr-math')
               ? 'crosshair'
               : 'default',
         }}
@@ -660,12 +771,6 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
                 ref={canvasRef}
                 className="w-full h-full block"
                 style={{ imageRendering: 'auto' }}
-              />
-            ) : thumbUrl ? (
-              <img
-                src={thumbUrl}
-                alt={`Page ${visualPageNum}`}
-                className="w-full h-full object-contain"
               />
             ) : (
               <div
@@ -967,7 +1072,7 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
           />
         ))}
 
-        {/* Drag Preview Box for Whiteout or Formula Peek */}
+        {/* Drag Preview Box for Whiteout, Formula Peek, or Scan Math */}
         {dragBox && (
           <div
             className="pointer-events-none absolute z-30 border-2 border-dashed"
@@ -976,13 +1081,43 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
               top: `${Math.min(dragBox.startY, dragBox.curY) * 100}%`,
               width: `${Math.abs(dragBox.curX - dragBox.startX) * 100}%`,
               height: `${Math.abs(dragBox.curY - dragBox.startY) * 100}%`,
-              borderColor: dragBox.kind === 'peek' ? 'var(--accent)' : 'var(--text-muted)',
+              borderColor:
+                dragBox.kind === 'peek' || dragBox.kind === 'ocr-math'
+                  ? 'var(--accent)'
+                  : 'var(--text-muted)',
               backgroundColor:
-                dragBox.kind === 'peek'
+                dragBox.kind === 'peek' || dragBox.kind === 'ocr-math'
                   ? 'color-mix(in srgb, var(--accent) 14%, transparent)'
                   : 'rgba(255,255,255,0.65)',
             }}
           />
+        )}
+
+        {/* Active OCR Scanning Overlay */}
+        {ocrScanningBox && (
+          <div
+            className="pointer-events-none absolute z-30 border-2 border-dashed flex items-center justify-center"
+            style={{
+              left: `${ocrScanningBox.x * 100}%`,
+              top: `${ocrScanningBox.y * 100}%`,
+              width: `${ocrScanningBox.width * 100}%`,
+              height: `${ocrScanningBox.height * 100}%`,
+              borderColor: 'var(--accent)',
+              backgroundColor: 'color-mix(in srgb, var(--accent) 12%, transparent)',
+            }}
+          >
+            <span
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium shadow-sm"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                color: 'var(--text-ink)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              <Sparkles size={11} style={{ color: 'var(--accent)' }} />
+              Scanning LaTeX…
+            </span>
+          </div>
         )}
       </div>
 
@@ -1007,6 +1142,8 @@ export const PdfPageSheet: React.FC<PdfPageSheetProps> = ({
     </>
   );
 };
+
+export const PdfPageSheet = React.memo(PdfPageSheetInner);
 
 interface EditableTextBoxProps {
   textBox: TextBoxItem;

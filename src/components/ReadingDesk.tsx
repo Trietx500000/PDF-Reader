@@ -15,9 +15,18 @@ import {
   X,
 } from 'lucide-react';
 import { computePageFilterStyle } from '@/lib/themes';
-import { pickPdfFiles } from '@/lib/fileBridge';
+import {
+  MAX_DISK_PDF_BYTES,
+  pickPdfFiles,
+  STREAM_INGEST_THRESHOLD_BYTES,
+  streamBlobToDiskStore,
+  type ImportedPdfPayload,
+} from '@/lib/fileBridge';
 import { usePlatform } from '@/lib/platform';
-import { importPdfBytes, MAX_IMPORT_PDF_BYTES } from '@/lib/samplePdfs';
+import { isTauriRuntime } from '@/lib/storage';
+import { computeStreamFingerprint } from '@/lib/fingerprint';
+import { hasOpfsSupport, writeBlobToOpfs } from '@/lib/opfsStore';
+import { importPdfPayload, MAX_IMPORT_PDF_BYTES } from '@/lib/samplePdfs';
 import { useFolioStore } from '@/store/useFolioStore';
 import { WindowControls } from '@/components/WindowControls';
 
@@ -87,7 +96,7 @@ export const ReadingDesk: React.FC = () => {
     return library.filter((d) => d.collection === activeCollection);
   }, [library, activeCollection]);
 
-  const importPayloads = async (items: { fileName: string; bytes: Uint8Array }[]) => {
+  const importPayloads = async (items: ImportedPdfPayload[]) => {
     if (items.length === 0) return;
     setImporting(true);
     try {
@@ -95,8 +104,7 @@ export const ReadingDesk: React.FC = () => {
       for (const item of items) {
         try {
           let migratedFromLegacy = false;
-          const meta = await importPdfBytes(item.bytes, {
-            fileName: item.fileName,
+          const meta = await importPdfPayload(item, {
             collection: activeCollection !== 'All' ? activeCollection : '',
             deferIndexing: true,
             onMetaUpdated: (updated) => upsertLibraryDoc(updated),
@@ -129,7 +137,8 @@ export const ReadingDesk: React.FC = () => {
   const handleFiles = async (files: FileList | null) => {
     setDragActive(false);
     if (!files || files.length === 0) return;
-    const payloads: { fileName: string; bytes: Uint8Array }[] = [];
+    const payloads: ImportedPdfPayload[] = [];
+    const maxAllowed = isTauriRuntime() ? MAX_DISK_PDF_BYTES : MAX_IMPORT_PDF_BYTES;
     let skipped = 0;
     let oversizedName: string | null = null;
     for (const file of Array.from(files)) {
@@ -140,16 +149,45 @@ export const ReadingDesk: React.FC = () => {
         skipped++;
         continue;
       }
-      if (file.size > MAX_IMPORT_PDF_BYTES) {
+      if (file.size > maxAllowed) {
         oversizedName = file.name;
         continue;
       }
+      if (file.size > STREAM_INGEST_THRESHOLD_BYTES && (isTauriRuntime() || hasOpfsSupport())) {
+        try {
+          if (isTauriRuntime()) {
+            const ingested = await streamBlobToDiskStore(file, file.size);
+            payloads.push({
+              kind: 'disk',
+              fileName: file.name,
+              docHash: ingested.docHash,
+              byteLength: ingested.byteLength,
+            });
+          } else {
+            const docHash = await computeStreamFingerprint(file);
+            await writeBlobToOpfs(docHash, file);
+            payloads.push({
+              kind: 'disk',
+              fileName: file.name,
+              docHash,
+              byteLength: file.size,
+            });
+          }
+        } catch (err) {
+          payloads.push({
+            kind: 'error',
+            fileName: file.name,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+        continue;
+      }
       const buf = await file.arrayBuffer();
-      payloads.push({ fileName: file.name, bytes: new Uint8Array(buf) });
+      payloads.push({ kind: 'memory', fileName: file.name, bytes: new Uint8Array(buf) });
     }
     if (oversizedName) {
       showToast(
-        `"${oversizedName}" exceeds the ${Math.round(MAX_IMPORT_PDF_BYTES / (1024 * 1024))} MB safety limit`
+        `"${oversizedName}" exceeds the ${Math.round(maxAllowed / (1024 * 1024))} MB safety limit`
       );
     }
     if (payloads.length === 0 && skipped > 0 && !oversizedName) {
@@ -160,7 +198,9 @@ export const ReadingDesk: React.FC = () => {
   };
 
   const handleOpenPdfClick = async () => {
-    const picked = await pickPdfFiles(fileInputRef.current);
+    const picked = await pickPdfFiles(fileInputRef.current, {
+      copyToStore: preferences.copyImportedPdfs,
+    });
     if (picked && picked.length > 0) {
       await importPayloads(picked);
     }

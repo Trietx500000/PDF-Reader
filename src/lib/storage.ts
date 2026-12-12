@@ -2,9 +2,18 @@ import type {
   AppPreferences,
   DocumentSidecar,
   FolioDocumentMeta,
+  HighlightItem,
   IndexedPageText,
+  InkStroke,
+  MathNodeItem,
+  NoteBoxItem,
+  PastedImageItem,
+  StampItem,
+  TextBoxItem,
+  WhiteoutItem,
 } from '@/types/folio';
 import { DEFAULT_PREFERENCES } from '@/lib/themes';
+import { deleteOpfsPdf, loadOpfsPdfBytes } from '@/lib/opfsStore';
 
 const DB_NAME = 'folio_workspace_db';
 const DB_VERSION = 1;
@@ -14,6 +23,66 @@ const STORE_LIBRARY = 'library';
 const STORE_SIDECARS = 'sidecars';
 const STORE_SEARCH = 'search_pages';
 const STORE_PREFS = 'preferences';
+
+export const ASSET_URI_PREFIX = 'folio-asset://';
+
+export interface StorageBreakdown {
+  dataDir: string;
+  managedPdfsBytes: number;
+  managedPdfsCount: number;
+  linkedPdfsCount: number;
+  notesAndAssetsBytes: number;
+  searchDbBytes: number;
+  ocrModelsBytes: number;
+}
+
+export interface PruneResult {
+  freedBytes: number;
+  removedFiles: number;
+}
+
+interface WorkspaceBootstrap {
+  preferencesJson: string | null;
+  collectionsJson: string | null;
+  libraryDocsJson: string[];
+  migrationDone: boolean;
+}
+
+interface SqlPageAnnotation {
+  pageId: string;
+  pageJson: string;
+}
+
+interface SqlSidecarPayload {
+  headerJson: string;
+  pages: SqlPageAnnotation[];
+  updatedAt: number;
+}
+
+interface SidecarViewHeader {
+  version: 1;
+  docHash: string;
+  currentPage: number;
+  scrollPageOffset: number;
+  zoom: number;
+  bookmarks: number[];
+  pageOrder: DocumentSidecar['pageOrder'];
+  insertedPages: DocumentSidecar['insertedPages'];
+  formulaPeeks: DocumentSidecar['formulaPeeks'];
+  scratchpadTemplate: DocumentSidecar['scratchpadTemplate'];
+  updatedAt: number;
+}
+
+interface PageOverlayBucket {
+  highlights?: HighlightItem[];
+  strokes?: InkStroke[];
+  textBoxes?: TextBoxItem[];
+  mathNodes?: MathNodeItem[];
+  noteBoxes?: NoteBoxItem[];
+  stamps?: StampItem[];
+  whiteouts?: WhiteoutItem[];
+  images?: PastedImageItem[];
+}
 
 export function isTauriRuntime(): boolean {
   return (
@@ -133,6 +202,425 @@ export function createEmptySidecar(docHash: string): DocumentSidecar {
   };
 }
 
+// ---------- Binary Asset Store & Hydration (Tauri) ----------
+
+const assetIdToBlobUrl = new Map<string, string>();
+const blobUrlToAssetId = new Map<string, string>();
+const pendingAssetHydrations = new Map<string, Promise<string>>();
+
+function parseDataUrlBinary(dataUrl: string): { bytes: Uint8Array; ext: string } | null {
+  const match = /^data:image\/(png|jpeg|jpg|webp);base64,(.+)$/i.exec(dataUrl);
+  if (!match) return null;
+  const subtype = match[1].toLowerCase();
+  const ext = subtype === 'jpeg' ? 'jpg' : subtype;
+  try {
+    const bin = atob(match[2]);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return { bytes, ext };
+  } catch {
+    return null;
+  }
+}
+
+function assetMimeFromId(assetId: string): string {
+  if (assetId.endsWith('.jpg')) return 'image/jpeg';
+  if (assetId.endsWith('.webp')) return 'image/webp';
+  return 'image/png';
+}
+
+export function dehydrateAssetRefSync(url: string): string {
+  if (!url) return url;
+  const assetId = blobUrlToAssetId.get(url);
+  return assetId ? `${ASSET_URI_PREFIX}${assetId}` : url;
+}
+
+export async function externalizeDataUrlToAsset(url: string): Promise<string> {
+  if (!url) return url;
+  if (url.startsWith(ASSET_URI_PREFIX)) return url;
+  const existingAsset = blobUrlToAssetId.get(url);
+  if (existingAsset) return `${ASSET_URI_PREFIX}${existingAsset}`;
+  if (!isTauriRuntime() || !url.startsWith('data:image/') || url.length < 1024) {
+    return url;
+  }
+  const parsed = parseDataUrlBinary(url);
+  if (!parsed) return url;
+
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const assetId = await invoke<string>('store_binary_asset', parsed.bytes, {
+      headers: { 'x-asset-ext': parsed.ext },
+    });
+    if (!assetId) return url;
+    if (!assetIdToBlobUrl.has(assetId) && typeof URL !== 'undefined') {
+      const copy = new Uint8Array(parsed.bytes.byteLength);
+      copy.set(parsed.bytes);
+      const blobUrl = URL.createObjectURL(
+        new Blob([copy.buffer], { type: assetMimeFromId(assetId) })
+      );
+      assetIdToBlobUrl.set(assetId, blobUrl);
+      blobUrlToAssetId.set(blobUrl, assetId);
+    }
+    return `${ASSET_URI_PREFIX}${assetId}`;
+  } catch {
+    return url;
+  }
+}
+
+export async function hydrateAssetRef(url: string): Promise<string> {
+  if (!url || !url.startsWith(ASSET_URI_PREFIX)) return url;
+  if (!isTauriRuntime() || typeof URL === 'undefined') return url;
+
+  const assetId = url.slice(ASSET_URI_PREFIX.length);
+  const cached = assetIdToBlobUrl.get(assetId);
+  if (cached) return cached;
+
+  const inflight = pendingAssetHydrations.get(assetId);
+  if (inflight) return inflight;
+
+  const promise = (async () => {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const raw = await invoke<ArrayBuffer | number[] | Uint8Array>('read_binary_asset', {
+        assetId,
+      });
+      const bytes =
+        raw instanceof Uint8Array
+          ? raw
+          : raw instanceof ArrayBuffer
+            ? new Uint8Array(raw)
+            : new Uint8Array(raw);
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const blobUrl = URL.createObjectURL(
+        new Blob([copy.buffer], { type: assetMimeFromId(assetId) })
+      );
+      assetIdToBlobUrl.set(assetId, blobUrl);
+      blobUrlToAssetId.set(blobUrl, assetId);
+      return blobUrl;
+    } catch {
+      return url;
+    } finally {
+      pendingAssetHydrations.delete(assetId);
+    }
+  })();
+
+  pendingAssetHydrations.set(assetId, promise);
+  return promise;
+}
+
+async function dehydrateMetaForDisk(meta: FolioDocumentMeta): Promise<FolioDocumentMeta> {
+  if (!meta.thumbnailDataUrl) return meta;
+  const ref = await externalizeDataUrlToAsset(meta.thumbnailDataUrl);
+  return ref === meta.thumbnailDataUrl ? meta : { ...meta, thumbnailDataUrl: ref };
+}
+
+async function hydrateMetaFromDisk(meta: FolioDocumentMeta): Promise<FolioDocumentMeta> {
+  if (!meta.thumbnailDataUrl || !meta.thumbnailDataUrl.startsWith(ASSET_URI_PREFIX)) {
+    return meta;
+  }
+  const blobUrl = await hydrateAssetRef(meta.thumbnailDataUrl);
+  return { ...meta, thumbnailDataUrl: blobUrl };
+}
+
+async function externalizeSidecarAssets(sidecar: DocumentSidecar): Promise<DocumentSidecar> {
+  let imagesChanged = false;
+  const images = await Promise.all(
+    sidecar.images.map(async (im) => {
+      const ref = await externalizeDataUrlToAsset(im.dataUrl);
+      if (ref !== im.dataUrl) {
+        imagesChanged = true;
+        return { ...im, dataUrl: ref };
+      }
+      return im;
+    })
+  );
+
+  let peeksChanged = false;
+  const formulaPeeks = await Promise.all(
+    sidecar.formulaPeeks.map(async (fp) => {
+      const ref = await externalizeDataUrlToAsset(fp.dataUrl);
+      if (ref !== fp.dataUrl) {
+        peeksChanged = true;
+        return { ...fp, dataUrl: ref };
+      }
+      return fp;
+    })
+  );
+
+  if (!imagesChanged && !peeksChanged) return sidecar;
+  return { ...sidecar, images, formulaPeeks };
+}
+
+async function hydrateSidecarAssets(sidecar: DocumentSidecar): Promise<DocumentSidecar> {
+  const needsImg = sidecar.images.some((im) => im.dataUrl.startsWith(ASSET_URI_PREFIX));
+  const needsPeek = sidecar.formulaPeeks.some((fp) => fp.dataUrl.startsWith(ASSET_URI_PREFIX));
+  if (!needsImg && !needsPeek) return sidecar;
+
+  const images = needsImg
+    ? await Promise.all(
+        sidecar.images.map(async (im) =>
+          im.dataUrl.startsWith(ASSET_URI_PREFIX)
+            ? { ...im, dataUrl: await hydrateAssetRef(im.dataUrl) }
+            : im
+        )
+      )
+    : sidecar.images;
+
+  const formulaPeeks = needsPeek
+    ? await Promise.all(
+        sidecar.formulaPeeks.map(async (fp) =>
+          fp.dataUrl.startsWith(ASSET_URI_PREFIX)
+            ? { ...fp, dataUrl: await hydrateAssetRef(fp.dataUrl) }
+            : fp
+        )
+      )
+    : sidecar.formulaPeeks;
+
+  return { ...sidecar, images, formulaPeeks };
+}
+
+// ---------- Per-Page Sidecar Delta Partitioning ----------
+
+export function partitionSidecarByPage(
+  sidecar: DocumentSidecar,
+  dehydrateRef: (url: string) => string = dehydrateAssetRefSync
+): {
+  headerJson: string;
+  pages: Map<string, string>;
+} {
+  const header: SidecarViewHeader = {
+    version: 1,
+    docHash: sidecar.docHash,
+    currentPage: sidecar.currentPage,
+    scrollPageOffset: sidecar.scrollPageOffset ?? 0,
+    zoom: sidecar.zoom,
+    bookmarks: sidecar.bookmarks,
+    pageOrder: sidecar.pageOrder,
+    insertedPages: sidecar.insertedPages,
+    formulaPeeks: sidecar.formulaPeeks.map((fp) => ({
+      ...fp,
+      dataUrl: dehydrateRef(fp.dataUrl),
+    })),
+    scratchpadTemplate: sidecar.scratchpadTemplate,
+    updatedAt: sidecar.updatedAt,
+  };
+
+  const buckets = new Map<string, PageOverlayBucket>();
+  const ensure = (pageId: string): PageOverlayBucket => {
+    let b = buckets.get(pageId);
+    if (!b) {
+      b = {};
+      buckets.set(pageId, b);
+    }
+    return b;
+  };
+
+  for (const item of sidecar.highlights) {
+    const b = ensure(item.pageId);
+    (b.highlights ??= []).push(item);
+  }
+  for (const item of sidecar.strokes) {
+    const b = ensure(item.pageId);
+    (b.strokes ??= []).push(item);
+  }
+  for (const item of sidecar.textBoxes) {
+    const b = ensure(item.pageId);
+    (b.textBoxes ??= []).push(item);
+  }
+  for (const item of sidecar.mathNodes) {
+    const b = ensure(item.pageId);
+    (b.mathNodes ??= []).push(item);
+  }
+  for (const item of sidecar.noteBoxes) {
+    const b = ensure(item.pageId);
+    (b.noteBoxes ??= []).push(item);
+  }
+  for (const item of sidecar.stamps) {
+    const b = ensure(item.pageId);
+    (b.stamps ??= []).push(item);
+  }
+  for (const item of sidecar.whiteouts) {
+    const b = ensure(item.pageId);
+    (b.whiteouts ??= []).push(item);
+  }
+  for (const item of sidecar.images) {
+    const b = ensure(item.pageId);
+    (b.images ??= []).push({ ...item, dataUrl: dehydrateRef(item.dataUrl) });
+  }
+
+  const pages = new Map<string, string>();
+  for (const [pageId, bucket] of buckets.entries()) {
+    pages.set(pageId, JSON.stringify(bucket));
+  }
+
+  return { headerJson: JSON.stringify(header), pages };
+}
+
+export function computeSidecarDelta(
+  prevSnapshots: ReadonlyMap<string, string> | undefined,
+  nextPages: ReadonlyMap<string, string>
+): {
+  upsertedPages: SqlPageAnnotation[];
+  deletedPageIds: string[];
+} {
+  const upsertedPages: SqlPageAnnotation[] = [];
+  const deletedPageIds: string[] = [];
+
+  for (const [pageId, pageJson] of nextPages.entries()) {
+    if (!prevSnapshots || prevSnapshots.get(pageId) !== pageJson) {
+      upsertedPages.push({ pageId, pageJson });
+    }
+  }
+
+  if (prevSnapshots) {
+    for (const oldPageId of prevSnapshots.keys()) {
+      if (!nextPages.has(oldPageId)) {
+        deletedPageIds.push(oldPageId);
+      }
+    }
+  }
+
+  return { upsertedPages, deletedPageIds };
+}
+
+export function assembleSidecarFromSql(
+  docHash: string,
+  payload: SqlSidecarPayload
+): DocumentSidecar {
+  let parsedHeader: Partial<SidecarViewHeader> = {};
+  try {
+    parsedHeader = JSON.parse(payload.headerJson) as Partial<SidecarViewHeader>;
+  } catch {
+    parsedHeader = {};
+  }
+
+  const highlights: HighlightItem[] = [];
+  const strokes: InkStroke[] = [];
+  const textBoxes: TextBoxItem[] = [];
+  const mathNodes: MathNodeItem[] = [];
+  const noteBoxes: NoteBoxItem[] = [];
+  const stamps: StampItem[] = [];
+  const whiteouts: WhiteoutItem[] = [];
+  const images: PastedImageItem[] = [];
+
+  for (const row of payload.pages) {
+    try {
+      const bucket = JSON.parse(row.pageJson) as PageOverlayBucket;
+      if (Array.isArray(bucket.highlights)) highlights.push(...bucket.highlights);
+      if (Array.isArray(bucket.strokes)) strokes.push(...bucket.strokes);
+      if (Array.isArray(bucket.textBoxes)) textBoxes.push(...bucket.textBoxes);
+      if (Array.isArray(bucket.mathNodes)) mathNodes.push(...bucket.mathNodes);
+      if (Array.isArray(bucket.noteBoxes)) noteBoxes.push(...bucket.noteBoxes);
+      if (Array.isArray(bucket.stamps)) stamps.push(...bucket.stamps);
+      if (Array.isArray(bucket.whiteouts)) whiteouts.push(...bucket.whiteouts);
+      if (Array.isArray(bucket.images)) images.push(...bucket.images);
+    } catch {
+      // Skip malformed row gracefully
+    }
+  }
+
+  return normalizeSidecar(docHash, {
+    ...parsedHeader,
+    highlights,
+    strokes,
+    textBoxes,
+    mathNodes,
+    noteBoxes,
+    stamps,
+    whiteouts,
+    images,
+    updatedAt: payload.updatedAt || parsedHeader.updatedAt,
+  });
+}
+
+// ---------- Native SQLite Bootstrap & One-Time Migration ----------
+
+const lastSavedPageSnapshots = new Map<string, Map<string, string>>();
+let nativeBootstrapCache: WorkspaceBootstrap | null = null;
+let nativeBootstrapPromise: Promise<WorkspaceBootstrap | null> | null = null;
+
+async function ensureNativeStorageMigrated(): Promise<WorkspaceBootstrap | null> {
+  if (!isTauriRuntime()) return null;
+  if (nativeBootstrapCache) return nativeBootstrapCache;
+  if (nativeBootstrapPromise) return nativeBootstrapPromise;
+
+  nativeBootstrapPromise = (async () => {
+    const boot = await invokeTauri<WorkspaceBootstrap>('load_workspace_bootstrap', {});
+    if (!boot) return null;
+
+    if (!boot.migrationDone && typeof indexedDB !== 'undefined') {
+      try {
+        const [legacyPrefs, legacyCols, legacyDocs, legacySidecars] = await Promise.all([
+          idbGet<Partial<AppPreferences>>(STORE_PREFS, 'user_prefs').catch(() => undefined),
+          idbGet<string[]>(STORE_PREFS, 'user_collections').catch(() => undefined),
+          idbGetAll<FolioDocumentMeta>(STORE_LIBRARY).catch(() => [] as FolioDocumentMeta[]),
+          idbGetAll<DocumentSidecar>(STORE_SIDECARS).catch(() => [] as DocumentSidecar[]),
+        ]);
+
+        if (!boot.preferencesJson && legacyPrefs) {
+          const json = JSON.stringify({ ...DEFAULT_PREFERENCES, ...legacyPrefs });
+          await invokeTauri('save_kv_setting', { key: 'user_prefs', valueJson: json });
+          boot.preferencesJson = json;
+        }
+        if (!boot.collectionsJson && Array.isArray(legacyCols)) {
+          const json = JSON.stringify(legacyCols);
+          await invokeTauri('save_kv_setting', { key: 'user_collections', valueJson: json });
+          boot.collectionsJson = json;
+        }
+
+        if (boot.libraryDocsJson.length === 0 && legacyDocs.length > 0) {
+          for (const doc of legacyDocs) {
+            const diskDoc = await dehydrateMetaForDisk(doc);
+            const metaJson = JSON.stringify(diskDoc);
+            await invokeTauri('upsert_library_doc_sql', {
+              docHash: doc.docHash,
+              metaJson,
+              lastOpenedAt: doc.lastOpenedAt || 0,
+              sortOrder: typeof doc.sortOrder === 'number' ? doc.sortOrder : null,
+            });
+            boot.libraryDocsJson.push(metaJson);
+          }
+        }
+
+        for (const sc of legacySidecars) {
+          if (!sc?.docHash) continue;
+          const existingSql = await invokeTauri<SqlSidecarPayload | null>('load_sidecar_sql', {
+            docHash: sc.docHash,
+          });
+          if (!existingSql || (sc.updatedAt ?? 0) > existingSql.updatedAt) {
+            const cleaned = await externalizeSidecarAssets(normalizeSidecar(sc.docHash, sc));
+            const { headerJson, pages } = partitionSidecarByPage(cleaned);
+            const upsertedPages: SqlPageAnnotation[] = Array.from(pages.entries()).map(
+              ([pageId, pageJson]) => ({ pageId, pageJson })
+            );
+            await invokeTauri('save_sidecar_delta_sql', {
+              docHash: sc.docHash,
+              headerJson,
+              upsertedPages,
+              deletedPageIds: [],
+              updatedAt: cleaned.updatedAt,
+            });
+          }
+        }
+      } catch {
+        // Non-fatal migration fallback; legacy reads still heal cleanly
+      }
+      await invokeTauri('save_kv_setting', { key: 'migration_v2_done', valueJson: 'true' });
+      boot.migrationDone = true;
+    }
+
+    nativeBootstrapCache = boot;
+    return boot;
+  })();
+
+  return nativeBootstrapPromise;
+}
+
+// ---------- Write Tracking & Document Binary IO ----------
+
 const pendingBinaryWrites = new Map<string, Promise<void>>();
 const activeStorageWrites = new Set<Promise<void>>();
 
@@ -164,22 +652,87 @@ export async function saveDocumentBinary(docHash: string, bytes: Uint8Array): Pr
   await writePromise;
 }
 
+export async function getDiskPdfLength(docHash: string): Promise<number | null> {
+  const len = await invokeTauri<number | null>('get_pdf_disk_info', { docHash });
+  return typeof len === 'number' && Number.isFinite(len) && len > 0 ? len : null;
+}
+
+export async function readDiskPdfRange(
+  docHash: string,
+  begin: number,
+  end: number
+): Promise<Uint8Array> {
+  if (!isTauriRuntime()) {
+    throw new Error('Disk range reads require Tauri runtime.');
+  }
+  const { invoke } = await import('@tauri-apps/api/core');
+  const raw = await invoke<ArrayBuffer | number[] | Uint8Array>('read_pdf_range', {
+    docHash,
+    begin,
+    end,
+  });
+  return raw instanceof Uint8Array
+    ? raw
+    : raw instanceof ArrayBuffer
+      ? new Uint8Array(raw)
+      : new Uint8Array(raw);
+}
+
 export async function loadDocumentBinary(docHash: string): Promise<Uint8Array | null> {
   const pending = pendingBinaryWrites.get(docHash);
   if (pending) {
     await pending.catch(() => {});
   }
+
+  // Prefer managed/linked disk file on Tauri when available
+  if (isTauriRuntime()) {
+    const diskLen = await getDiskPdfLength(docHash);
+    if (diskLen && diskLen > 0) {
+      const out = new Uint8Array(diskLen);
+      const chunkSize = 2 * 1024 * 1024;
+      for (let off = 0; off < diskLen; off += chunkSize) {
+        const chunk = await readDiskPdfRange(docHash, off, Math.min(diskLen, off + chunkSize));
+        out.set(chunk, off);
+      }
+      return out;
+    }
+  } else {
+    const opfsBytes = await loadOpfsPdfBytes(docHash);
+    if (opfsBytes) return opfsBytes;
+  }
+
   const res = await idbGet<Uint8Array>(STORE_DOCS, docHash);
   return res ?? null;
 }
 
+// ---------- Library Metadata ----------
+
 export async function saveDocumentMeta(meta: FolioDocumentMeta): Promise<void> {
+  nativeBootstrapCache = null;
+  if (isTauriRuntime()) {
+    await trackStorageWrite(
+      (async () => {
+        const diskMeta = await dehydrateMetaForDisk(meta);
+        await invokeTauri('upsert_library_doc_sql', {
+          docHash: diskMeta.docHash,
+          metaJson: JSON.stringify(diskMeta),
+          lastOpenedAt: diskMeta.lastOpenedAt || 0,
+          sortOrder: typeof diskMeta.sortOrder === 'number' ? diskMeta.sortOrder : null,
+        });
+      })()
+    );
+    return;
+  }
   await trackStorageWrite(idbSet(STORE_LIBRARY, meta.docHash, meta));
 }
 
 export async function loadDocumentMeta(
   docHash: string
 ): Promise<FolioDocumentMeta | null> {
+  if (isTauriRuntime()) {
+    const metas = await loadAllDocumentMetas();
+    return metas.find((d) => d.docHash === docHash) ?? null;
+  }
   const res = await idbGet<FolioDocumentMeta>(STORE_LIBRARY, docHash);
   return res ?? null;
 }
@@ -199,9 +752,26 @@ export function sortLibraryDocs(metas: FolioDocumentMeta[]): FolioDocumentMeta[]
 }
 
 export async function loadAllDocumentMetas(): Promise<FolioDocumentMeta[]> {
+  if (isTauriRuntime()) {
+    const boot = await ensureNativeStorageMigrated();
+    if (boot) {
+      const parsed: FolioDocumentMeta[] = [];
+      for (const raw of boot.libraryDocsJson) {
+        try {
+          const item = JSON.parse(raw) as FolioDocumentMeta;
+          parsed.push(await hydrateMetaFromDisk(item));
+        } catch {
+          // ignore corrupt entry
+        }
+      }
+      return sortLibraryDocs(parsed);
+    }
+  }
   const metas = await idbGetAll<FolioDocumentMeta>(STORE_LIBRARY);
   return sortLibraryDocs(metas);
 }
+
+// ---------- Sidecar Normalization & Delta Sync ----------
 
 export function normalizeSidecar(docHash: string, raw: unknown): DocumentSidecar {
   const base = createEmptySidecar(docHash);
@@ -245,17 +815,26 @@ export function normalizeSidecar(docHash: string, raw: unknown): DocumentSidecar
 }
 
 export async function deleteDocumentCompletely(docHash: string): Promise<void> {
+  nativeBootstrapCache = null;
+  lastSavedPageSnapshots.delete(docHash);
   await Promise.all([
     idbDelete(STORE_DOCS, docHash),
     idbDelete(STORE_LIBRARY, docHash),
     idbDelete(STORE_SIDECARS, docHash),
     idbDelete(STORE_SEARCH, docHash),
+    deleteOpfsPdf(docHash),
+    invokeTauri('delete_library_doc_sql', { docHash }),
     invokeTauri('delete_sidecar', { docHash }),
     invokeTauri('delete_document_index', { docHash }),
+    invokeTauri('delete_pdf_file', { docHash }),
   ]);
 }
 
 export async function hasSidecar(docHash: string): Promise<boolean> {
+  if (isTauriRuntime()) {
+    const sql = await invokeTauri<SqlSidecarPayload | null>('load_sidecar_sql', { docHash });
+    if (sql) return true;
+  }
   const tauriJson = await invokeTauri<string | null>('read_sidecar', { docHash });
   if (tauriJson) return true;
   const local = await idbGet<DocumentSidecar>(STORE_SIDECARS, docHash);
@@ -263,80 +842,94 @@ export async function hasSidecar(docHash: string): Promise<boolean> {
 }
 
 export async function loadSidecar(docHash: string): Promise<DocumentSidecar> {
-  const [tauriJson, rawLocal] = await Promise.all([
-    invokeTauri<string | null>('read_sidecar', { docHash }),
-    idbGet<DocumentSidecar>(STORE_SIDECARS, docHash),
-  ]);
+  if (isTauriRuntime()) {
+    await ensureNativeStorageMigrated();
+    const [sqlPayload, legacyDiskJson] = await Promise.all([
+      invokeTauri<SqlSidecarPayload | null>('load_sidecar_sql', { docHash }),
+      invokeTauri<string | null>('read_sidecar', { docHash }),
+    ]);
 
-  let diskSidecar: DocumentSidecar | null = null;
-  let diskTimestamp = -1;
-  if (tauriJson) {
-    try {
-      const parsedRaw = JSON.parse(tauriJson) as Partial<DocumentSidecar> | null;
-      if (parsedRaw && typeof parsedRaw === 'object') {
-        diskTimestamp =
-          typeof parsedRaw.updatedAt === 'number' && Number.isFinite(parsedRaw.updatedAt)
-            ? parsedRaw.updatedAt
-            : 0;
-        diskSidecar = normalizeSidecar(docHash, parsedRaw);
+    let legacySidecar: DocumentSidecar | null = null;
+    if (legacyDiskJson) {
+      try {
+        legacySidecar = normalizeSidecar(docHash, JSON.parse(legacyDiskJson));
+      } catch {
+        legacySidecar = null;
       }
-    } catch {
-      diskSidecar = null;
     }
+
+    const sqlSidecar = sqlPayload ? assembleSidecarFromSql(docHash, sqlPayload) : null;
+    let chosen: DocumentSidecar | null = null;
+    if (sqlSidecar && legacySidecar) {
+      chosen = legacySidecar.updatedAt > sqlSidecar.updatedAt ? legacySidecar : sqlSidecar;
+    } else {
+      chosen = sqlSidecar ?? legacySidecar;
+    }
+
+    if (chosen) {
+      const { pages } = partitionSidecarByPage(chosen);
+      lastSavedPageSnapshots.set(docHash, pages);
+      if (!sqlSidecar || (legacySidecar && legacySidecar.updatedAt > sqlSidecar.updatedAt)) {
+        void saveSidecar(chosen);
+      }
+      return await hydrateSidecarAssets(chosen);
+    }
+
+    return createEmptySidecar(docHash);
   }
 
-  const localSidecar = rawLocal ? normalizeSidecar(docHash, rawLocal) : null;
-  const localTimestamp =
-    rawLocal && typeof rawLocal.updatedAt === 'number' && Number.isFinite(rawLocal.updatedAt)
-      ? rawLocal.updatedAt
-      : 0;
-
-  if (diskSidecar && localSidecar) {
-    if (localTimestamp > diskTimestamp) {
-      // Heal stale disk sidecar asynchronously when IndexedDB holds newer edits/page position
-      void invokeTauri('write_sidecar', {
-        docHash,
-        payload: JSON.stringify(localSidecar),
-      });
-      return localSidecar;
-    }
-    if (diskTimestamp > localTimestamp) {
-      void idbSet(STORE_SIDECARS, docHash, diskSidecar);
-    }
-    return diskSidecar;
-  }
-
-  if (diskSidecar) {
-    await idbSet(STORE_SIDECARS, docHash, diskSidecar);
-    return diskSidecar;
-  }
-
-  return localSidecar ?? createEmptySidecar(docHash);
+  const rawLocal = await idbGet<DocumentSidecar>(STORE_SIDECARS, docHash);
+  return rawLocal ? normalizeSidecar(docHash, rawLocal) : createEmptySidecar(docHash);
 }
 
 export async function saveSidecar(sidecar: DocumentSidecar): Promise<void> {
   const payload: DocumentSidecar = { ...sidecar, updatedAt: Date.now() };
-  await trackStorageWrite(
-    Promise.all([
-      idbSet(STORE_SIDECARS, sidecar.docHash, payload),
-      invokeTauri('write_sidecar', {
-        docHash: sidecar.docHash,
-        payload: JSON.stringify(payload),
-      }),
-    ]).then(() => undefined)
-  );
+  if (isTauriRuntime()) {
+    await trackStorageWrite(
+      (async () => {
+        const cleaned = await externalizeSidecarAssets(payload);
+        const { headerJson, pages } = partitionSidecarByPage(cleaned);
+        const prevMap = lastSavedPageSnapshots.get(cleaned.docHash);
+        const { upsertedPages, deletedPageIds } = computeSidecarDelta(prevMap, pages);
+        await invokeTauri('save_sidecar_delta_sql', {
+          docHash: cleaned.docHash,
+          headerJson,
+          upsertedPages,
+          deletedPageIds,
+          updatedAt: cleaned.updatedAt,
+        });
+        lastSavedPageSnapshots.set(cleaned.docHash, pages);
+      })()
+    );
+    return;
+  }
+
+  await trackStorageWrite(idbSet(STORE_SIDECARS, sidecar.docHash, payload));
 }
+
+// ---------- Search Index, Preferences, Collections & Diagnostics ----------
 
 export async function saveSearchPages(
   docHash: string,
   title: string,
-  pages: IndexedPageText[]
+  pages: IndexedPageText[],
+  opts?: { replaceExisting?: boolean }
 ): Promise<void> {
-  await idbSet(STORE_SEARCH, docHash, pages);
+  const replaceExisting = opts?.replaceExisting ?? true;
+  if (!isTauriRuntime()) {
+    if (replaceExisting) {
+      await idbSet(STORE_SEARCH, docHash, pages);
+    } else {
+      const existing = (await idbGet<IndexedPageText[]>(STORE_SEARCH, docHash)) ?? [];
+      await idbSet(STORE_SEARCH, docHash, [...existing, ...pages]);
+    }
+    return;
+  }
   await invokeTauri('index_document_pages', {
     docHash,
     title,
     pages: pages.map((p) => ({ page_num: p.pageNum, body: p.body })),
+    replaceExisting,
   });
 }
 
@@ -346,20 +939,60 @@ export async function loadAllSearchPages(): Promise<IndexedPageText[]> {
 }
 
 export async function loadPreferences(): Promise<AppPreferences> {
+  if (isTauriRuntime()) {
+    const boot = await ensureNativeStorageMigrated();
+    if (boot?.preferencesJson) {
+      try {
+        return {
+          ...DEFAULT_PREFERENCES,
+          ...(JSON.parse(boot.preferencesJson) as Partial<AppPreferences>),
+        };
+      } catch {
+        // fall through
+      }
+    }
+  }
   const stored = await idbGet<Partial<AppPreferences>>(STORE_PREFS, 'user_prefs');
   return { ...DEFAULT_PREFERENCES, ...(stored ?? {}) };
 }
 
 export async function savePreferences(prefs: AppPreferences): Promise<void> {
+  nativeBootstrapCache = null;
+  if (isTauriRuntime()) {
+    await invokeTauri('save_kv_setting', {
+      key: 'user_prefs',
+      valueJson: JSON.stringify(prefs),
+    });
+    return;
+  }
   await idbSet(STORE_PREFS, 'user_prefs', prefs);
 }
 
 export async function loadCollections(): Promise<string[] | null> {
+  if (isTauriRuntime()) {
+    const boot = await ensureNativeStorageMigrated();
+    if (boot?.collectionsJson) {
+      try {
+        const parsed = JSON.parse(boot.collectionsJson);
+        return Array.isArray(parsed) ? parsed : null;
+      } catch {
+        return null;
+      }
+    }
+  }
   const stored = await idbGet<string[]>(STORE_PREFS, 'user_collections');
   return Array.isArray(stored) ? stored : null;
 }
 
 export async function saveCollections(collections: string[]): Promise<void> {
+  nativeBootstrapCache = null;
+  if (isTauriRuntime()) {
+    await invokeTauri('save_kv_setting', {
+      key: 'user_collections',
+      valueJson: JSON.stringify(collections),
+    });
+    return;
+  }
   await idbSet(STORE_PREFS, 'user_collections', collections);
 }
 
@@ -374,4 +1007,24 @@ export async function clearSearchStorage(): Promise<void> {
     });
   }
   await invokeTauri('clear_search_index', {});
+}
+
+export async function fetchStorageStats(): Promise<StorageBreakdown | null> {
+  return await invokeTauri<StorageBreakdown>('get_storage_stats', {});
+}
+
+export async function pruneRedundantPdfCopies(): Promise<PruneResult | null> {
+  return await invokeTauri<PruneResult>('prune_redundant_pdf_copies', {});
+}
+
+export async function dehydrateSidecarSnapshot(sidecar: DocumentSidecar): Promise<DocumentSidecar> {
+  const cleaned = await externalizeSidecarAssets(normalizeSidecar(sidecar.docHash, sidecar));
+  return {
+    ...cleaned,
+    images: cleaned.images.map((im) => ({ ...im, dataUrl: dehydrateAssetRefSync(im.dataUrl) })),
+    formulaPeeks: cleaned.formulaPeeks.map((fp) => ({
+      ...fp,
+      dataUrl: dehydrateAssetRefSync(fp.dataUrl),
+    })),
+  };
 }

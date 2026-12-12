@@ -49,6 +49,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         label: 'Open Settings (Ctrl+,)',
         run: () => setScreen('settings'),
       },
+      {
+        id: 'ocr-models',
+        group: 'Navigation',
+        label: 'Manage OCR & Formula Models (MixTeX)',
+        run: () => setScreen('ocr-models'),
+      },
     ];
 
     if (activeDocHash) {

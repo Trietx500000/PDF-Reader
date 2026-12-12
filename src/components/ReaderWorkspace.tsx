@@ -1,9 +1,10 @@
-import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PageEntry } from '@/types/folio';
 import { useFolioStore } from '@/store/useFolioStore';
 import { TopBar } from '@/components/TopBar';
 import { TocSidebar } from '@/components/TocSidebar';
 import { PdfViewport } from '@/components/PdfViewport';
+import type { PageOverlaySlice } from '@/components/PdfPageSheet';
 import { ScratchpadDrawer } from '@/components/ScratchpadDrawer';
 import { StudyToolbar } from '@/components/StudyToolbar';
 import { EditToolbar } from '@/components/EditToolbar';
@@ -27,6 +28,12 @@ export const buildPageEntries = (
 
   const entries: PageEntry[] = [];
   const inserted = sidecar?.insertedPages ?? [];
+  const insertedByAfter = new Map<number, typeof inserted>();
+  for (const ins of inserted) {
+    const bucket = insertedByAfter.get(ins.afterPdfPageIndex);
+    if (bucket) bucket.push(ins);
+    else insertedByAfter.set(ins.afterPdfPageIndex, [ins]);
+  }
   for (let i = 0; i < pageCount; i++) {
     entries.push({
       key: `pdf:${i}`,
@@ -34,14 +41,16 @@ export const buildPageEntries = (
       pdfPageIndex: i,
       rotation: 0,
     });
-    const afterHere = inserted.filter((ins) => ins.afterPdfPageIndex === i);
-    for (const ins of afterHere) {
-      entries.push({
-        key: `inserted:${ins.id}`,
-        kind: 'inserted',
-        insertedPage: ins,
-        rotation: 0,
-      });
+    const afterHere = insertedByAfter.get(i);
+    if (afterHere) {
+      for (const ins of afterHere) {
+        entries.push({
+          key: `inserted:${ins.id}`,
+          kind: 'inserted',
+          insertedPage: ins,
+          rotation: 0,
+        });
+      }
     }
   }
   return entries;
@@ -73,6 +82,9 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
   const showToast = useFolioStore((s) => s.showToast);
 
   const [pinPeekMode, setPinPeekMode] = useState(false);
+  const viewportScrollToPageRef = useRef<
+    ((pageNum: number, behavior?: ScrollBehavior) => void) | null
+  >(null);
 
   const meta = library.find((d) => d.docHash === activeDocHash);
   const sidecar = activeDocHash ? sidecars[activeDocHash] : undefined;
@@ -82,11 +94,46 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
     [meta?.pageCount, sidecar]
   );
 
+  const overlaysByPageId = useMemo(() => {
+    const map = new Map<string, PageOverlaySlice>();
+    if (!sidecar) return map;
+    const ensure = (pageId: string): PageOverlaySlice => {
+      let bucket = map.get(pageId);
+      if (!bucket) {
+        bucket = {
+          highlights: [],
+          strokes: [],
+          textBoxes: [],
+          mathNodes: [],
+          noteBoxes: [],
+          stamps: [],
+          whiteouts: [],
+          images: [],
+        };
+        map.set(pageId, bucket);
+      }
+      return bucket;
+    };
+    for (const item of sidecar.highlights) ensure(item.pageId).highlights.push(item);
+    for (const item of sidecar.strokes) ensure(item.pageId).strokes.push(item);
+    for (const item of sidecar.textBoxes) ensure(item.pageId).textBoxes.push(item);
+    for (const item of sidecar.mathNodes) ensure(item.pageId).mathNodes.push(item);
+    for (const item of sidecar.noteBoxes) ensure(item.pageId).noteBoxes.push(item);
+    for (const item of sidecar.stamps) ensure(item.pageId).stamps.push(item);
+    for (const item of sidecar.whiteouts) ensure(item.pageId).whiteouts.push(item);
+    for (const item of sidecar.images) ensure(item.pageId).images.push(item);
+    return map;
+  }, [sidecar]);
+
   const jumpToPage = useCallback(
     (pageNum: number) => {
       if (!activeDocHash) return;
       const clamped = Math.max(1, Math.min(pageEntries.length, pageNum));
       setCurrentPage(activeDocHash, clamped, pageEntries.length);
+      if (viewportScrollToPageRef.current) {
+        viewportScrollToPageRef.current(clamped, 'auto');
+        return;
+      }
 
       const container = scrollContainerRef.current;
       if (container) {
@@ -206,9 +253,12 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
         <PdfViewport
           docHash={activeDocHash}
           pageEntries={pageEntries}
+          defaultAspectRatio={meta.aspectRatio || 0.77}
+          overlaysByPageId={overlaysByPageId}
           pinPeekMode={pinPeekMode}
           onPinPeekCaptured={() => setPinPeekMode(false)}
           scrollContainerRef={scrollContainerRef}
+          scrollToPageRef={viewportScrollToPageRef}
         />
 
         <ScratchpadDrawer docHash={activeDocHash} />

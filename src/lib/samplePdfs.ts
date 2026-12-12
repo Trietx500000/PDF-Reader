@@ -4,11 +4,14 @@ import {
   computeDocumentFingerprint,
   computeLegacyDocumentFingerprint,
 } from '@/lib/fingerprint';
-import { pdfEngine } from '@/lib/pdfEngine';
+import { pdfEngine, PDF_MAX_WEB_INDEX_PAGES } from '@/lib/pdfEngine';
+import type { ImportedPdfPayload } from '@/lib/fileBridge';
+import { hasOpfsSupport, writeBlobToOpfs } from '@/lib/opfsStore';
 import {
   createEmptySidecar,
   deleteDocumentCompletely,
   hasSidecar,
+  isTauriRuntime,
   loadAllDocumentMetas,
   loadDocumentBinary,
   loadDocumentMeta,
@@ -434,15 +437,29 @@ async function buildBookSamplePdf(): Promise<Uint8Array> {
   return await pdfDoc.save();
 }
 
+function formatSearchableTitle(meta: FolioDocumentMeta): string {
+  return meta.fileName && meta.fileName.toLowerCase() !== `${meta.title.toLowerCase()}.pdf`
+    ? `${meta.title} (${meta.fileName})`
+    : `${meta.title} ${meta.fileName}`;
+}
+
+function cleanPdfTitle(fileName: string, overrideTitle?: string): string {
+  return (
+    (overrideTitle ??
+      fileName
+        .replace(/\.pdf$/i, '')
+        .replace(/[_-]+/g, ' ')
+        .trim()) ||
+    'Untitled Document'
+  );
+}
+
 async function indexDocumentSearchPages(
   docHash: string,
   meta: FolioDocumentMeta
 ): Promise<void> {
   const extracted = await pdfEngine.extractAllPagesText(docHash);
-  const searchableTitle =
-    meta.fileName && meta.fileName.toLowerCase() !== `${meta.title.toLowerCase()}.pdf`
-      ? `${meta.title} (${meta.fileName})`
-      : `${meta.title} ${meta.fileName}`;
+  const searchableTitle = formatSearchableTitle(meta);
   const indexed: IndexedPageText[] = extracted.map((p) => ({
     docHash,
     title: meta.title,
@@ -450,7 +467,49 @@ async function indexDocumentSearchPages(
     pageNum: p.pageNum,
     body: p.body,
   }));
-  await saveSearchPages(docHash, searchableTitle, indexed);
+  await saveSearchPages(docHash, searchableTitle, indexed, { replaceExisting: true });
+}
+
+async function indexDocumentSearchPagesCooperative(
+  docHash: string,
+  meta: FolioDocumentMeta,
+  totalPages: number
+): Promise<void> {
+  const searchableTitle = formatSearchableTitle(meta);
+  const maxPages = isTauriRuntime()
+    ? totalPages
+    : Math.min(totalPages, PDF_MAX_WEB_INDEX_PAGES);
+  const phase1End = Math.min(250, maxPages);
+
+  const runBatch = async (start: number, end: number, delayMs: number): Promise<boolean> => {
+    if (!pdfEngine.hasLoadedDocument(docHash)) return false;
+    const extracted = await pdfEngine.extractPagesTextRange(docHash, start, end);
+    if (!pdfEngine.hasLoadedDocument(docHash)) return false;
+    if (extracted.length > 0) {
+      const indexed: IndexedPageText[] = extracted.map((p) => ({
+        docHash,
+        title: meta.title,
+        collection: meta.collection,
+        pageNum: p.pageNum,
+        body: p.body,
+      }));
+      await saveSearchPages(docHash, searchableTitle, indexed, {
+        replaceExisting: start === 1,
+      });
+    }
+    if (end < maxPages) {
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+    return true;
+  };
+
+  for (let p = 1; p <= phase1End; p += 15) {
+    if (!(await runBatch(p, Math.min(phase1End, p + 14), 40))) return;
+  }
+
+  for (let p = phase1End + 1; p <= maxPages; p += 20) {
+    if (!(await runBatch(p, Math.min(maxPages, p + 19), 120))) return;
+  }
 }
 
 export async function importPdfBytes(
@@ -530,22 +589,26 @@ export async function importPdfBytes(
     throw new Error('PDF contains zero readable pages.');
   }
 
+  const persistBinary = () => {
+    if (!isTauriRuntime() && hasOpfsSupport() && bytes.byteLength > 16 * 1024 * 1024) {
+      const copy = bytes.buffer.slice(
+        bytes.byteOffset,
+        bytes.byteOffset + bytes.byteLength
+      ) as ArrayBuffer;
+      return writeBlobToOpfs(docHash, new Blob([copy])).then(() => undefined);
+    }
+    return saveDocumentBinary(docHash, bytes);
+  };
+
   if (opts.deferIndexing) {
-    // Persist the PDF binary in the background (tracked by pendingBinaryWrites)
-    // so page 1 paints immediately from pdfEngine's in-memory cache.
-    void saveDocumentBinary(docHash, bytes).catch(() => {});
+    // Persist in background while page 1 paints immediately from pdfEngine's in-memory cache.
+    void persistBinary().catch(() => {});
   } else {
-    await saveDocumentBinary(docHash, bytes);
+    await persistBinary();
   }
   const firstPage = await pdfEngine.getPageMeta(docHash, 1);
 
-  const cleanTitle =
-    (opts.title ??
-      opts.fileName
-        .replace(/\.pdf$/i, '')
-        .replace(/[_-]+/g, ' ')
-        .trim()) ||
-    'Untitled Document';
+  const cleanTitle = cleanPdfTitle(opts.fileName, opts.title);
 
   const meta: FolioDocumentMeta = {
     docHash,
@@ -576,10 +639,8 @@ export async function importPdfBytes(
     await saveSidecar(emptySidecar);
   }
 
-  const runSearchIndexing = () => indexDocumentSearchPages(docHash, meta);
-
   if (opts.deferIndexing) {
-    // Generate thumbnail & full-text FTS index in background so page 1 renders immediately
+    // Generate thumbnail & cooperative chunked FTS index in background
     void (async () => {
       try {
         const thumb = await pdfEngine.renderThumbnail(docHash, 1, 180);
@@ -592,16 +653,121 @@ export async function importPdfBytes(
         // Non-fatal background thumbnail error
       }
       try {
-        await runSearchIndexing();
+        await indexDocumentSearchPagesCooperative(docHash, meta, doc.numPages);
       } catch {
         // Non-fatal background search indexing error
       }
     })();
   } else {
-    await runSearchIndexing();
+    await indexDocumentSearchPages(docHash, meta);
   }
 
   return meta;
+}
+
+export async function importDiskPdfRecord(opts: {
+  docHash: string;
+  byteLength: number;
+  fileName: string;
+  title?: string;
+  collection?: string;
+  deferIndexing?: boolean;
+  onMetaUpdated?: (meta: FolioDocumentMeta) => void;
+}): Promise<FolioDocumentMeta> {
+  const existingMeta = await loadDocumentMeta(opts.docHash);
+  if (existingMeta) {
+    const touched: FolioDocumentMeta = {
+      ...existingMeta,
+      lastOpenedAt: Date.now(),
+    };
+    void saveDocumentMeta(touched);
+    return touched;
+  }
+
+  const doc = await pdfEngine.loadDocument(opts.docHash, undefined, opts.byteLength);
+  if (!doc || doc.numPages < 1) {
+    pdfEngine.evictDocument(opts.docHash);
+    throw new Error('PDF contains zero readable pages.');
+  }
+
+  const firstPage = await pdfEngine.getPageMeta(opts.docHash, 1);
+  const cleanTitle = cleanPdfTitle(opts.fileName, opts.title);
+  const meta: FolioDocumentMeta = {
+    docHash: opts.docHash,
+    title: cleanTitle,
+    fileName: opts.fileName || 'Untitled.pdf',
+    collection: opts.collection ?? (firstPage.aspectRatio > 1.15 ? 'Lectures' : 'Books'),
+    pageCount: doc.numPages,
+    aspectRatio: firstPage.aspectRatio,
+    fileSize: opts.byteLength,
+    lastOpenedAt: Date.now(),
+    addedAt: Date.now(),
+    currentPage: 1,
+    progress: Number((1 / Math.max(1, doc.numPages)).toFixed(2)),
+    thumbnailDataUrl: undefined,
+  };
+
+  await saveDocumentMeta(meta);
+  if (!(await hasSidecar(opts.docHash))) {
+    await saveSidecar(createEmptySidecar(opts.docHash));
+  }
+
+  if (opts.deferIndexing ?? true) {
+    void (async () => {
+      try {
+        const thumb = await pdfEngine.renderThumbnail(opts.docHash, 1, 180);
+        if (thumb) {
+          const updated: FolioDocumentMeta = { ...meta, thumbnailDataUrl: thumb };
+          await saveDocumentMeta(updated);
+          opts.onMetaUpdated?.(updated);
+        }
+      } catch {
+        // Non-fatal background thumbnail error
+      }
+      try {
+        await indexDocumentSearchPagesCooperative(opts.docHash, meta, doc.numPages);
+      } catch {
+        // Non-fatal background search indexing error
+      }
+    })();
+  } else {
+    meta.thumbnailDataUrl = await pdfEngine.renderThumbnail(opts.docHash, 1, 180);
+    await saveDocumentMeta(meta);
+    await indexDocumentSearchPagesCooperative(opts.docHash, meta, doc.numPages);
+  }
+
+  return meta;
+}
+
+export async function importPdfPayload(
+  payload: ImportedPdfPayload,
+  opts?: {
+    collection?: string;
+    deferIndexing?: boolean;
+    onMetaUpdated?: (meta: FolioDocumentMeta) => void;
+    onMigrated?: (oldDocHash: string, migratedMeta: FolioDocumentMeta) => void;
+  }
+): Promise<FolioDocumentMeta> {
+  if (payload.kind === 'error') {
+    throw new Error(payload.message);
+  }
+  if (payload.kind === 'disk') {
+    return await importDiskPdfRecord({
+      docHash: payload.docHash,
+      byteLength: payload.byteLength,
+      fileName: payload.fileName,
+      collection: opts?.collection,
+      deferIndexing: opts?.deferIndexing ?? true,
+      onMetaUpdated: opts?.onMetaUpdated,
+    });
+  }
+  return await importPdfBytes(payload.bytes, {
+    fileName: payload.fileName,
+    collection: opts?.collection,
+    deferIndexing: opts?.deferIndexing ?? true,
+    onMetaUpdated: opts?.onMetaUpdated,
+    onMigrated: opts?.onMigrated,
+  });
 }
 
 export async function ensureSampleLibrary(): Promise<FolioDocumentMeta[]> {

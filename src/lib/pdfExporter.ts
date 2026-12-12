@@ -758,15 +758,26 @@ async function embedImageFromDataUrl(
   if (!dataUrl || typeof dataUrl !== 'string') return null;
 
   if (!compactMode) {
-    if (dataUrl.startsWith('data:image/png')) {
+    if (
+      dataUrl.startsWith('data:image/png') ||
+      dataUrl.startsWith('data:image/jpeg') ||
+      dataUrl.startsWith('data:image/jpg') ||
+      dataUrl.startsWith('blob:')
+    ) {
       const res = await fetch(dataUrl);
+      const mime = (res.headers.get('content-type') || '').toLowerCase();
       const bytes = new Uint8Array(await res.arrayBuffer());
-      return await outDoc.embedPng(bytes);
-    }
-    if (dataUrl.startsWith('data:image/jpeg') || dataUrl.startsWith('data:image/jpg')) {
-      const res = await fetch(dataUrl);
-      const bytes = new Uint8Array(await res.arrayBuffer());
-      return await outDoc.embedJpg(bytes);
+      if (dataUrl.startsWith('data:image/png') || mime.includes('png')) {
+        return await outDoc.embedPng(bytes);
+      }
+      if (
+        dataUrl.startsWith('data:image/jpeg') ||
+        dataUrl.startsWith('data:image/jpg') ||
+        mime.includes('jpeg') ||
+        mime.includes('jpg')
+      ) {
+        return await outDoc.embedJpg(bytes);
+      }
     }
   }
 

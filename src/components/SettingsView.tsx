@@ -1,5 +1,15 @@
-import React, { useMemo, useState } from 'react';
-import { ArrowLeft, RotateCcw, Search, ShieldCheck } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Download,
+  HardDrive,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  ShieldCheck,
+  Trash2,
+  Upload,
+} from 'lucide-react';
 import type {
   AppPreferences,
   CornerGeometryId,
@@ -19,7 +29,15 @@ import {
   PEN_SETS,
   TYPOGRAPHY_PAIRINGS,
 } from '@/lib/themes';
-import { clearSearchStorage } from '@/lib/storage';
+import {
+  clearSearchStorage,
+  fetchStorageStats,
+  isTauriRuntime,
+  pruneRedundantPdfCopies,
+  type StorageBreakdown,
+} from '@/lib/storage';
+import { formatModelBytes } from '@/lib/ocrModels';
+import { exportWorkspaceBackupZip, restoreWorkspaceBackupBytes } from '@/lib/workspaceBackup';
 import { ensureSampleLibrary } from '@/lib/samplePdfs';
 import { usePlatform } from '@/lib/platform';
 import { useFolioStore } from '@/store/useFolioStore';
@@ -49,7 +67,65 @@ export const SettingsView: React.FC = () => {
   const showToast = useFolioStore((s) => s.showToast);
 
   const [filter, setFilter] = useState('');
+  const [storageStats, setStorageStats] = useState<StorageBreakdown | null>(null);
+  const [loadingStats, setLoadingStats] = useState(false);
+  const [pruning, setPruning] = useState(false);
+  const [backupBusy, setBackupBusy] = useState<'export' | 'restore' | null>(null);
+  const restoreInputRef = useRef<HTMLInputElement>(null);
   const { isDesktopTauri } = usePlatform();
+  const isNative = isTauriRuntime();
+  const loadInitialPreferences = useFolioStore((s) => s.loadInitialPreferences);
+
+  const refreshStorageStats = useCallback(async () => {
+    if (!isNative) return;
+    setLoadingStats(true);
+    try {
+      const stats = await fetchStorageStats();
+      setStorageStats(stats);
+    } finally {
+      setLoadingStats(false);
+    }
+  }, [isNative]);
+
+  useEffect(() => {
+    void refreshStorageStats();
+  }, [refreshStorageStats]);
+
+  const handleRestoreFileBytes = async (zipBytes: Uint8Array) => {
+    setBackupBusy('restore');
+    try {
+      const res = await restoreWorkspaceBackupBytes(zipBytes);
+      await loadInitialPreferences();
+      await refreshStorageStats();
+      showToast(
+        `Restored ${res.importedDocs} doc records and ${res.importedSidecars} annotation sets`
+      );
+    } catch (err) {
+      showToast(`Backup restore failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBackupBusy(null);
+    }
+  };
+
+  const handlePickRestoreZip = async () => {
+    if (!isNative) {
+      restoreInputRef.current?.click();
+      return;
+    }
+    try {
+      const { open } = await import('@tauri-apps/plugin-dialog');
+      const { readFile } = await import('@tauri-apps/plugin-fs');
+      const picked = await open({
+        multiple: false,
+        filters: [{ name: 'Folio Workspace Backup', extensions: ['zip'] }],
+      });
+      if (!picked || typeof picked !== 'string') return;
+      const bytes = await readFile(picked);
+      await handleRestoreFileBytes(bytes);
+    } catch (err) {
+      showToast(`Could not open backup: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
   const dragProps = isDesktopTauri ? { 'data-tauri-drag-region': true } : {};
   const q = filter.trim().toLowerCase();
 
@@ -546,9 +622,44 @@ export const SettingsView: React.FC = () => {
             </SettingsSection>
           )}
 
-          {/* 5. Library, Search & Sync */}
-          {matches('library', 'search', 'sync', 'original', 'sample', 'index') && (
-            <SettingsSection title="5. Library, Search & Sync">
+          {/* 5. Math OCR & Formula Models */}
+          {matches('ocr', 'math', 'latex', 'mixtex', 'model', 'formula', 'onnx') && (
+            <SettingsSection title="5. Math OCR & Formula Models">
+              <SettingRow
+                label="OCR Model Manager"
+                description={
+                  preferences.ocrCustomModelPath
+                    ? `Custom local folder: ${preferences.ocrCustomModelPath}`
+                    : `Default model: ${preferences.activeOcrModelId ?? 'mixtex-onnx'} (MixTeX ONNX ~408 MiB)`
+                }
+                modified={
+                  preferences.ocrCustomModelPath !== null ||
+                  preferences.activeOcrModelId !== 'mixtex-onnx'
+                }
+                onReset={() => {
+                  updatePreference('ocrCustomModelPath', null);
+                  updatePreference('activeOcrModelId', 'mixtex-onnx');
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setScreen('ocr-models')}
+                  className="px-3.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-opacity hover:opacity-85"
+                  style={{
+                    backgroundColor: 'var(--bg-paper)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-ink)',
+                  }}
+                >
+                  Open Model Manager
+                </button>
+              </SettingRow>
+            </SettingsSection>
+          )}
+
+          {/* 6. Library, Storage & Backup */}
+          {matches('library', 'search', 'sync', 'original', 'sample', 'index', 'storage', 'backup', 'zip', 'link', 'copy', 'prune') && (
+            <SettingsSection title="6. Library, Storage & Backup">
               <div
                 className="py-3.5 pl-3 flex items-center justify-between gap-3 border-b"
                 style={{ borderColor: 'var(--hairline-settings)' }}
@@ -558,14 +669,192 @@ export const SettingsView: React.FC = () => {
                   <div>
                     <p className="text-xs font-medium">Keep original PDF untouched</p>
                     <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                      Always enabled — annotations live in lightweight companion notes until
-                      Export PDF.
+                      Always enabled — annotations live in lightweight per-page notes until Export
+                      PDF.
                     </p>
                   </div>
                 </div>
                 <span className="text-[11px] font-medium" style={{ color: 'var(--accent)' }}>
                   Active
                 </span>
+              </div>
+
+              <SettingRow
+                label="Copy imported PDFs into Folio storage"
+                description={
+                  preferences.copyImportedPdfs
+                    ? 'Enabled — imported PDFs are copied inside Folio storage (duplicates disk usage on Desktop).'
+                    : 'Zero-copy linking on Desktop — local PDFs stream from their original folder without duplicate copies.'
+                }
+                modified={preferences.copyImportedPdfs !== DEFAULT_PREFERENCES.copyImportedPdfs}
+                onReset={() => resetPreference('copyImportedPdfs')}
+              >
+                <Switch
+                  checked={preferences.copyImportedPdfs}
+                  onChange={(v) => updatePreference('copyImportedPdfs', v)}
+                />
+              </SettingRow>
+
+              {isNative && (
+                <div
+                  className="py-3.5 pl-3 space-y-3 border-b"
+                  style={{ borderColor: 'var(--hairline-settings)' }}
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <HardDrive size={15} style={{ color: 'var(--text-muted)' }} />
+                      <div>
+                        <p className="text-xs font-medium">Local Disk Breakdown</p>
+                        <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          {storageStats
+                            ? `${storageStats.linkedPdfsCount} linked · ${storageStats.managedPdfsCount} managed PDFs`
+                            : 'Inspecting workspace usage…'}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={loadingStats}
+                        onClick={() => void refreshStorageStats()}
+                        className="h-7 px-2.5 inline-flex items-center gap-1 text-[11px] border folio-radius-ui cursor-pointer disabled:opacity-50"
+                        style={{
+                          backgroundColor: 'var(--bg-paper)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-ink)',
+                        }}
+                      >
+                        <RefreshCw size={11} className={loadingStats ? 'animate-spin' : ''} />
+                        <span>Refresh</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={pruning}
+                        onClick={async () => {
+                          setPruning(true);
+                          try {
+                            const res = await pruneRedundantPdfCopies();
+                            await refreshStorageStats();
+                            if (res && res.removedFiles > 0) {
+                              showToast(
+                                `Removed ${res.removedFiles} cached PDF(s), freed ${formatModelBytes(res.freedBytes)}`
+                              );
+                            } else {
+                              showToast('No redundant cached PDFs to prune');
+                            }
+                          } finally {
+                            setPruning(false);
+                          }
+                        }}
+                        className="h-7 px-2.5 inline-flex items-center gap-1 text-[11px] border folio-radius-ui cursor-pointer disabled:opacity-50"
+                        style={{
+                          backgroundColor: 'var(--bg-paper)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-ink)',
+                        }}
+                      >
+                        <Trash2 size={11} />
+                        <span>{pruning ? 'Pruning…' : 'Prune Duplicates'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {storageStats && (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {[
+                        { label: 'Managed PDFs', bytes: storageStats.managedPdfsBytes },
+                        { label: 'Notes & Assets', bytes: storageStats.notesAndAssetsBytes },
+                        { label: 'Search Index', bytes: storageStats.searchDbBytes },
+                        { label: 'OCR Models', bytes: storageStats.ocrModelsBytes },
+                      ].map((item) => (
+                        <div
+                          key={item.label}
+                          className="px-2.5 py-2 rounded-lg border"
+                          style={{
+                            backgroundColor: 'var(--bg-paper)',
+                            borderColor: 'var(--border-subtle)',
+                          }}
+                        >
+                          <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                            {item.label}
+                          </div>
+                          <div className="text-xs font-semibold tabular-nums mt-0.5">
+                            {formatModelBytes(item.bytes)}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div
+                className="py-3.5 pl-3 flex flex-wrap items-center justify-between gap-3 border-b"
+                style={{ borderColor: 'var(--hairline-settings)' }}
+              >
+                <div>
+                  <p className="text-xs font-medium">Workspace Backup (.zip)</p>
+                  <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    Export or restore all notes, ink strokes, highlights, pasted images, and settings.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={backupBusy !== null}
+                    onClick={async () => {
+                      setBackupBusy('export');
+                      try {
+                        const res = await exportWorkspaceBackupZip();
+                        showToast(
+                          `Exported backup (${res.docCount} docs, ${res.assetCount} assets)`
+                        );
+                      } catch (err) {
+                        showToast(
+                          `Backup export failed: ${err instanceof Error ? err.message : String(err)}`
+                        );
+                      } finally {
+                        setBackupBusy(null);
+                      }
+                    }}
+                    className="h-8 px-3 inline-flex items-center gap-1.5 text-xs border folio-radius-ui cursor-pointer disabled:opacity-50"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-ink)',
+                    }}
+                  >
+                    <Download size={12} />
+                    <span>{backupBusy === 'export' ? 'Exporting…' : 'Export Backup'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={backupBusy !== null}
+                    onClick={() => void handlePickRestoreZip()}
+                    className="h-8 px-3 inline-flex items-center gap-1.5 text-xs border folio-radius-ui cursor-pointer disabled:opacity-50"
+                    style={{
+                      backgroundColor: 'var(--bg-paper)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-ink)',
+                    }}
+                  >
+                    <Upload size={12} />
+                    <span>{backupBusy === 'restore' ? 'Restoring…' : 'Restore…'}</span>
+                  </button>
+                  <input
+                    ref={restoreInputRef}
+                    type="file"
+                    accept=".zip,application/zip"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      const buf = new Uint8Array(await file.arrayBuffer());
+                      await handleRestoreFileBytes(buf);
+                    }}
+                  />
+                </div>
               </div>
 
               <div
@@ -582,6 +871,7 @@ export const SettingsView: React.FC = () => {
                   type="button"
                   onClick={async () => {
                     await clearSearchStorage();
+                    await refreshStorageStats();
                     showToast('Search index cleared');
                   }}
                   className="h-8 px-3 text-xs border folio-radius-ui cursor-pointer"
@@ -606,6 +896,7 @@ export const SettingsView: React.FC = () => {
                   onClick={async () => {
                     const docs = await ensureSampleLibrary();
                     setLibrary(docs);
+                    await refreshStorageStats();
                     showToast('Sample library verified');
                   }}
                   className="h-8 px-3 text-xs border folio-radius-ui cursor-pointer"
@@ -622,7 +913,7 @@ export const SettingsView: React.FC = () => {
 
           {/* 6. Keyboard Shortcuts */}
           {matches('keyboard', 'shortcut', 'hotkey', 'command') && (
-            <SettingsSection title="6. Keyboard Shortcuts">
+            <SettingsSection title="7. Keyboard Shortcuts">
               {SHORTCUTS.map((sc) => (
                 <div
                   key={sc.keys}

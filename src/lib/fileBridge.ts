@@ -1,9 +1,86 @@
 import { getPlatformInfoSync, resolveRuntimeOs } from '@/lib/platform';
 import { isTauriRuntime } from '@/lib/storage';
 
-export interface ImportedPdfPayload {
+export const MAX_DISK_PDF_BYTES = 2000 * 1024 * 1024;
+export const STREAM_INGEST_THRESHOLD_BYTES = 16 * 1024 * 1024;
+const STREAM_CHUNK_BYTES = 1024 * 1024;
+
+export type ImportedPdfPayload =
+  | {
+      kind?: 'memory';
+      fileName: string;
+      bytes: Uint8Array;
+    }
+  | {
+      kind: 'disk';
+      fileName: string;
+      docHash: string;
+      byteLength: number;
+    }
+  | {
+      kind: 'error';
+      fileName: string;
+      message: string;
+    };
+
+interface IngestedPdfInfo {
+  docHash: string;
+  byteLength: number;
+}
+
+interface LaunchIngestedPdf {
+  docHash: string;
   fileName: string;
-  bytes: Uint8Array;
+  byteLength: number;
+}
+
+export async function streamBlobToDiskStore(
+  file: Blob,
+  totalBytes: number
+): Promise<IngestedPdfInfo> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  const sessionId = await invoke<string>('begin_pdf_ingest', { totalBytes });
+  try {
+    for (let off = 0; off < totalBytes; off += STREAM_CHUNK_BYTES) {
+      const slice = file.slice(off, Math.min(totalBytes, off + STREAM_CHUNK_BYTES));
+      const chunk = new Uint8Array(await slice.arrayBuffer());
+      await invoke('append_pdf_ingest_chunk', chunk, {
+        headers: { 'x-ingest-session': sessionId },
+      });
+    }
+    return await invoke<IngestedPdfInfo>('finish_pdf_ingest', { sessionId });
+  } catch (err) {
+    void invoke('abort_pdf_ingest', { sessionId }).catch(() => {});
+    throw err;
+  }
+}
+
+async function streamFsHandleToDiskStore(
+  filePath: string,
+  totalBytes: number
+): Promise<IngestedPdfInfo> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  const { open } = await import('@tauri-apps/plugin-fs');
+  const handle = await open(filePath, { read: true });
+  const sessionId = await invoke<string>('begin_pdf_ingest', { totalBytes });
+  const buf = new Uint8Array(STREAM_CHUNK_BYTES);
+  try {
+    while (true) {
+      const bytesRead = await handle.read(buf);
+      if (bytesRead === null) break;
+      if (bytesRead === 0) continue;
+      const chunk = bytesRead === buf.byteLength ? buf : buf.subarray(0, bytesRead);
+      await invoke('append_pdf_ingest_chunk', chunk, {
+        headers: { 'x-ingest-session': sessionId },
+      });
+    }
+    return await invoke<IngestedPdfInfo>('finish_pdf_ingest', { sessionId });
+  } catch (err) {
+    void invoke('abort_pdf_ingest', { sessionId }).catch(() => {});
+    throw err;
+  } finally {
+    await handle.close().catch(() => {});
+  }
 }
 
 function extractFileNameFromUri(uriOrPath: string): string {
@@ -23,16 +100,47 @@ function extractFileNameFromUri(uriOrPath: string): string {
  * with graceful fallback to standard HTML `<input type="file" accept="application/pdf">` in Web preview.
  */
 export async function pickPdfFiles(
-  fallbackInput?: HTMLInputElement | null
+  fallbackInput?: HTMLInputElement | null,
+  opts?: { copyToStore?: boolean }
 ): Promise<ImportedPdfPayload[] | null> {
   if (!isTauriRuntime()) {
     fallbackInput?.click();
     return null;
   }
 
+  // On Desktop Tauri, let Rust dialog pick & stream-hash/link zero-copy without copying to IPC
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const desktopResults = await invoke<
+      { ok?: LaunchIngestedPdf | null; error?: string | null }[]
+    >('pick_and_ingest_desktop_pdfs', {
+      copyToStore: Boolean(opts?.copyToStore),
+    });
+    if (Array.isArray(desktopResults)) {
+      return desktopResults.flatMap((entry): ImportedPdfPayload[] => {
+        if (entry?.ok) {
+          return [
+            {
+              kind: 'disk',
+              fileName: extractFileNameFromUri(entry.ok.fileName || 'Document.pdf'),
+              docHash: entry.ok.docHash,
+              byteLength: entry.ok.byteLength,
+            },
+          ];
+        }
+        if (entry?.error) {
+          return [{ kind: 'error', fileName: 'Document.pdf', message: entry.error }];
+        }
+        return [];
+      });
+    }
+  } catch {
+    // Expected on mobile/Android content:// picker; continue to plugin-fs fallback below
+  }
+
   try {
     const { open } = await import('@tauri-apps/plugin-dialog');
-    const { readFile } = await import('@tauri-apps/plugin-fs');
+    const { readFile, stat } = await import('@tauri-apps/plugin-fs');
 
     const selection = await open({
       multiple: true,
@@ -46,11 +154,58 @@ export async function pickPdfFiles(
     const paths = Array.isArray(selection) ? selection : [selection];
     const results: ImportedPdfPayload[] = [];
     for (const p of paths) {
+      const fileName = extractFileNameFromUri(p);
+      try {
+        const info = await stat(p);
+        if (info.size === 0) {
+          results.push({
+            kind: 'error',
+            fileName,
+            message: 'Cannot import an empty PDF file (0 bytes).',
+          });
+          continue;
+        }
+        if (info.size > MAX_DISK_PDF_BYTES) {
+          results.push({
+            kind: 'error',
+            fileName,
+            message: `PDF exceeds the maximum supported size (${Math.round(MAX_DISK_PDF_BYTES / (1024 * 1024))} MB).`,
+          });
+          continue;
+        }
+        if (info.size > STREAM_INGEST_THRESHOLD_BYTES) {
+          const ingested = await streamFsHandleToDiskStore(p, info.size);
+          results.push({
+            kind: 'disk',
+            fileName,
+            docHash: ingested.docHash,
+            byteLength: ingested.byteLength,
+          });
+          continue;
+        }
+      } catch {
+        // Fallback to direct readFile if stat is unavailable on a URI provider
+      }
+
       const bytes = await readFile(p);
-      results.push({
-        fileName: extractFileNameFromUri(p),
-        bytes,
-      });
+      if (bytes.byteLength > STREAM_INGEST_THRESHOLD_BYTES) {
+        const ingested = await streamBlobToDiskStore(
+          new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer]),
+          bytes.byteLength
+        );
+        results.push({
+          kind: 'disk',
+          fileName,
+          docHash: ingested.docHash,
+          byteLength: ingested.byteLength,
+        });
+      } else {
+        results.push({
+          kind: 'memory',
+          fileName,
+          bytes,
+        });
+      }
     }
     return results;
   } catch {
@@ -165,7 +320,9 @@ interface LaunchPdfRef {
  * Reads any PDF files queued by the OS when launching Folio (e.g. Windows
  * File Explorer "Open with" / default PDF association) via handle-scoped binary Tauri IPC.
  */
-export async function openLaunchPdfsFromHost(): Promise<ImportedPdfPayload[]> {
+export async function openLaunchPdfsFromHost(
+  copyToStore = false
+): Promise<ImportedPdfPayload[]> {
   if (!isTauriRuntime()) return [];
   try {
     const { invoke } = await import('@tauri-apps/api/core');
@@ -175,25 +332,26 @@ export async function openLaunchPdfsFromHost(): Promise<ImportedPdfPayload[]> {
     const results: ImportedPdfPayload[] = [];
     for (const entry of refs) {
       if (!entry?.id) continue;
+      const fileName = extractFileNameFromUri(entry.fileName || 'Document.pdf');
       try {
-        const raw = await invoke<ArrayBuffer | number[] | Uint8Array>(
-          'read_launch_pdf_bytes',
-          { id: entry.id }
-        );
-        const bytes =
-          raw instanceof Uint8Array
-            ? raw
-            : raw instanceof ArrayBuffer
-            ? new Uint8Array(raw)
-            : new Uint8Array(raw);
-        if (bytes.byteLength > 0) {
+        const ingested = await invoke<LaunchIngestedPdf>('ingest_launch_pdf_by_id', {
+          id: entry.id,
+          copyToStore,
+        });
+        if (ingested?.docHash && ingested.byteLength > 0) {
           results.push({
-            fileName: extractFileNameFromUri(entry.fileName || 'Document.pdf'),
-            bytes,
+            kind: 'disk',
+            fileName: extractFileNameFromUri(ingested.fileName || fileName),
+            docHash: ingested.docHash,
+            byteLength: ingested.byteLength,
           });
         }
-      } catch {
-        // Skip unreadable or oversized launch file without blocking startup
+      } catch (err) {
+        results.push({
+          kind: 'error',
+          fileName,
+          message: err instanceof Error ? err.message : String(err),
+        });
       }
     }
     return results;
@@ -208,9 +366,9 @@ let initialLaunchPromise: Promise<ImportedPdfPayload[]> | null = null;
  * Fetches initial CLI/host launch PDFs once per page session so React StrictMode
  * double-mounts cannot accidentally drain and lose launch files.
  */
-export function openLaunchPdfsOnce(): Promise<ImportedPdfPayload[]> {
+export function openLaunchPdfsOnce(copyToStore = false): Promise<ImportedPdfPayload[]> {
   if (!initialLaunchPromise) {
-    initialLaunchPromise = openLaunchPdfsFromHost();
+    initialLaunchPromise = openLaunchPdfsFromHost(copyToStore);
   }
   return initialLaunchPromise;
 }
@@ -219,13 +377,14 @@ export function openLaunchPdfsOnce(): Promise<ImportedPdfPayload[]> {
  * Listens for OS file-open events emitted while the app is already running.
  */
 export async function listenForHostOpenedPdfs(
-  onPdfs: (payloads: ImportedPdfPayload[]) => void
+  onPdfs: (payloads: ImportedPdfPayload[]) => void,
+  getCopyToStore?: () => boolean
 ): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   try {
     const { listen } = await import('@tauri-apps/api/event');
     const unlisten = await listen('folio://launch-pdfs', async () => {
-      const payloads = await openLaunchPdfsFromHost();
+      const payloads = await openLaunchPdfsFromHost(Boolean(getCopyToStore?.()));
       if (payloads.length > 0) {
         onPdfs(payloads);
       }

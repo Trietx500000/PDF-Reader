@@ -9,7 +9,7 @@ import {
   openLaunchPdfsOnce,
   type ImportedPdfPayload,
 } from '@/lib/fileBridge';
-import { ensureSampleLibrary, importPdfBytes } from '@/lib/samplePdfs';
+import { ensureSampleLibrary, importPdfPayload } from '@/lib/samplePdfs';
 import { flushPendingSaves, useFolioStore } from '@/store/useFolioStore';
 import { ComfortPopover } from '@/components/ComfortPopover';
 import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts';
@@ -22,6 +22,9 @@ const ReaderWorkspace = lazy(() =>
 );
 const SettingsView = lazy(() =>
   import('@/components/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const OcrModelManagerView = lazy(() =>
+  import('@/components/OcrModelManagerView').then((m) => ({ default: m.OcrModelManagerView }))
 );
 const AppearanceStudioModal = lazy(() =>
   import('@/components/AppearanceStudioModal').then((m) => ({
@@ -59,8 +62,7 @@ export function App() {
       for (const item of payloads) {
         try {
           let migratedFromLegacy = false;
-          const meta = await importPdfBytes(item.bytes, {
-            fileName: item.fileName,
+          const meta = await importPdfPayload(item, {
             deferIndexing: true,
             onMetaUpdated: (updated) => {
               if (!cancelled) useFolioStore.getState().upsertLibraryDoc(updated);
@@ -93,11 +95,13 @@ export function App() {
 
     const bootstrap = async () => {
       try {
-        const [, existingMetas, storedCols, launchPdfs] = await Promise.all([
-          loadInitialPreferences(),
+        await loadInitialPreferences();
+        if (cancelled) return;
+        const copyToStore = useFolioStore.getState().preferences.copyImportedPdfs;
+        const [existingMetas, storedCols, launchPdfs] = await Promise.all([
           loadAllDocumentMetas(),
           loadCollections(),
-          openLaunchPdfsOnce(),
+          openLaunchPdfsOnce(copyToStore),
         ]);
         if (cancelled) return;
 
@@ -149,11 +153,14 @@ export function App() {
     };
 
     void bootstrap();
-    void listenForHostOpenedPdfs((payloads) => {
-      if (!cancelled) {
-        void openIncomingPdfs(payloads);
-      }
-    }).then((fn) => {
+    void listenForHostOpenedPdfs(
+      (payloads) => {
+        if (!cancelled) {
+          void openIncomingPdfs(payloads);
+        }
+      },
+      () => useFolioStore.getState().preferences.copyImportedPdfs
+    ).then((fn) => {
       if (cancelled) fn();
       else unlistenHostOpen = fn;
     });
@@ -259,6 +266,7 @@ export function App() {
           />
         )}
         {screen === 'settings' && <SettingsView />}
+        {screen === 'ocr-models' && <OcrModelManagerView />}
       </Suspense>
 
       {/* Global Overlays */}

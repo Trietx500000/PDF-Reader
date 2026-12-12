@@ -1,6 +1,6 @@
 # Folio — Warm Tactile Academic PDF Reader, Study & Homework Studio
 
-Folio (**v1.5.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
+Folio (**v1.6.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
 
 ---
 
@@ -21,6 +21,9 @@ Folio (**v1.5.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and 
 - **Open Straight From File Explorer & Security Hardening:** Register Folio as your default PDF app (or use *Open with*) and double-clicking a `.pdf` opens it directly in the reader instead of the library. A second double-click while Folio is already running forwards the file via a CSPRNG-authenticated localhost channel and focuses the window. The Tauri WebView enforces a strict Content Security Policy (no `'unsafe-eval'` or inline scripts), disables PDF.js `eval`/XFA evaluation, rejects Windows UNC/network paths, uses one-time opaque launch handles instead of arbitrary file path reads, and bounds image/file memory budgets (`250 MB` / `36 MP`).
 - **Consistent Auto-Hiding Bottom Toolbars:** Both the Study and Edit floating toolbars share one unified desktop baseline (`16px` from bottom) alongside the zoom pill and auto-hide cleanly until hovering near the bottom edge (toggleable in Settings).
 - **Readable In Every Theme:** The Font and Size pickers are theme-matched custom menus, and native dropdowns now follow each theme's light/dark `color-scheme`, so text keeps strong contrast across all 10 palettes.
+- **10,000+ Page Virtualized Reading:** Continuous scroll mounts only the ~5–9 pages near the viewport (`O(log N)` prefix-sum layout), serves large PDFs to PDF.js through byte-range reads from Rust instead of loading whole files into the WebView, and keeps your exact page when zooming or resizing.
+- **SQLite Workspace Storage & Backups:** Desktop data lives in a WAL `workspace.db` (library, settings, per-page annotation deltas, content-addressed assets) with atomic sidecar writes, zero-copy linking of local PDFs (or optional copy-into-Folio), OPFS chunked storage on web, and full-workspace `.zip` backup / restore plus duplicate pruning in **Settings → Library, Storage & Backup**.
+- **Formula → LaTeX OCR (MixTeX):** Manage the local MixTeX ONNX model in the **OCR Model Manager** (resumable SHA-256-verified download, custom folder, optional self-hosted HTTP endpoint). Use the **Scan Math** tool in Edit mode, or the **LaTeX** button on a Formula Peek card, to turn a formula image into an editable KaTeX math note. Inference runs offline on CPU through a dynamically loaded ONNX Runtime that Folio can download for you.
 - **Installable PWA & Zero-Android-Studio Mobile Support:** Built-in `vite-plugin-pwa` Warm Washi manifest (`#F5F2EA`, `display: "standalone"`, Workbox offline precaching + Google Fonts runtime caching), mobile safe-area inset layout (`env(safe-area-inset-top/bottom)`), mobile window-control hiding, and automated GitHub Actions `.apk` builds.
 
 ---
@@ -114,14 +117,27 @@ bun run tauri android build -- --apk
 - **CI (`.github/workflows/ci.yml`):** Runs `audit:paths`, `bun test`, `bun run build` (`tsc --noEmit && vite build`), and `cargo test` across Ubuntu (`ubuntu-22.04`), Windows (`windows-latest`), and macOS (`macos-latest`) on every push and PR to `main`.
 - **Desktop Release Installers (`.github/workflows/release.yml`):** Builds Windows (`.msi`, `-setup.exe`), macOS Universal Apple Silicon + Intel (`.dmg`, `.app.tar.gz`), and Linux (`.deb`, `.rpm`, `.AppImage`), and publishes them to GitHub Releases on `v*` tags (supporting optional Apple/Tauri signing secrets when present):
   ```bash
-  git tag -a v1.5.0 -m "Folio v1.5.0"
-  git push origin v1.5.0
+  git tag -a v1.6.0 -m "Folio v1.6.0"
+  git push origin v1.6.0
   ```
   Or run **Release Desktop Installers -> Run workflow** manually to build and upload installer workflow artifacts.
 
 ---
 
 ## Release Notes
+
+### v1.6.0
+
+**Added**
+- **MixTeX Formula-to-LaTeX OCR:** `ocr_engine.rs` runs the MixTeX encoder/decoder ONNX models (500×400 input, greedy decoding up to 296 tokens, byte-level BPE tokenizer) through `ort` with `load-dynamic`, so no native ONNX Runtime is linked at build time. Falls back to an optional local HTTP endpoint proxied through Rust. Explicit setup errors point to the OCR Model Manager rather than failing silently.
+- **OCR Model Manager:** Download/verify/delete model files, pick a local model folder, install ONNX Runtime v1.20.1 (or locate your own `.dll`/`.so`/`.dylib`), test the endpoint, and set the token limit.
+- **Scan Math tool & Formula Peek extraction:** Drag a box over a formula in Edit mode to insert an editable math note (LaTeX is also copied); Formula Peek cards gain **LaTeX**, **Copy**, and **Insert Note** actions.
+- **Large-document scaling:** Virtualized continuous scroll, sidebar and Page Organizer for 1,000–10,000+ page PDFs; streaming ingest and byte-range reads up to `2,000 MiB`; incremental FTS5 indexing.
+- **Storage architecture v2:** SQLite `workspace.db`, atomic sidecar writes, per-page annotation deltas, content-addressed assets, zero-copy PDF linking, OPFS on web, workspace `.zip` backup/restore, storage stats and duplicate pruning.
+
+**Fixed**
+- **Zoom page jump:** Zooming or resizing no longer lands on a random page; the page and reading-line position are preserved as an anchor across layout changes.
+- **Instant crash on very large PDFs:** Off-screen pages are no longer all mounted and rendered at once.
 
 ### v1.5.0
 
@@ -196,7 +212,8 @@ bun run tauri android build -- --apk
 │   ├── styles/           # Tailwind v4, KaTeX, tactile stationery CSS tokens & paper templates
 │   └── types/            # TypeScript schema for sidecars, fonts & preferences
 ├── src-tauri/
-│   ├── src/              # Tauri v2 backend (lib.rs, pdf_native.rs, search_index.rs)
+│   ├── src/              # Tauri v2 backend (lib.rs, pdf_native.rs, pdf_store.rs, search_index.rs,
+│   │                     # workspace_db.rs, ocr_models.rs, ocr_engine.rs)
 │   ├── Cargo.toml        # Rust crate config (rusqlite bundled, tauri plugins)
 │   └── tauri.conf.json   # Tauri v2 cross-platform app & bundle config
 ├── tests/                # Unit test suites (bun test: security, encryption, exporter, toolbar, store, search, storage, fonts, math XSS)

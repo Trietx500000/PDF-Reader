@@ -1,5 +1,29 @@
+mod ocr_engine;
+mod ocr_models;
 mod pdf_native;
+mod pdf_store;
 mod search_index;
+mod workspace_db;
+
+use ocr_engine::{
+    download_onnx_runtime, get_ocr_runtime_status, recognize_formula_latex, test_ocr_endpoint,
+    OcrEngineState,
+};
+use ocr_models::{
+    cancel_ocr_model_download, delete_ocr_model, download_ocr_model, get_ocr_model_catalog,
+    inspect_ocr_model, OcrDownloadState,
+};
+use pdf_store::{
+    abort_pdf_ingest, append_pdf_ingest_chunk, begin_pdf_ingest, delete_pdf_file,
+    finish_pdf_ingest, get_pdf_disk_info, ingest_launch_pdf_by_id, pick_and_ingest_desktop_pdfs,
+    read_pdf_range, PdfIngestState, MAX_DISK_PDF_BYTES,
+};
+use workspace_db::{
+    delete_library_doc_sql, get_storage_stats, init_workspace_db, load_sidecar_sql,
+    load_workspace_bootstrap, prune_redundant_pdf_copies, read_binary_asset, save_kv_setting,
+    save_sidecar_delta_sql, store_binary_asset, upsert_library_doc_sql, workspace_db_path,
+    write_bytes_atomic,
+};
 
 use pdf_native::{parse_pdfpage_uri, NativePdfRenderer, StubNativeRenderer};
 use search_index::{clear_all, delete_doc, index_pages, init_db, search_fts, PageTextInput, SearchHit};
@@ -58,7 +82,7 @@ struct LaunchPdfRef {
     file_name: String,
 }
 
-fn random_hex_token(byte_len: usize) -> Result<String, String> {
+pub(crate) fn random_hex_token(byte_len: usize) -> Result<String, String> {
     let mut buf = vec![0u8; byte_len];
     getrandom::fill(&mut buf).map_err(|e| format!("CSPRNG error: {}", e))?;
     let mut hex = String::with_capacity(byte_len * 2);
@@ -81,7 +105,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn is_unsafe_unc_or_network_path(path: &Path) -> bool {
+pub(crate) fn is_unsafe_unc_or_network_path(path: &Path) -> bool {
     let raw = path.to_string_lossy();
     if raw.starts_with("//") {
         return true;
@@ -134,7 +158,7 @@ fn validate_local_pdf_path_with_cap(path: &Path, max_bytes: u64) -> Option<PathB
 }
 
 fn validate_local_pdf_path(path: &Path) -> Option<PathBuf> {
-    validate_local_pdf_path_with_cap(path, MAX_PDF_FILE_BYTES)
+    validate_local_pdf_path_with_cap(path, MAX_DISK_PDF_BYTES)
 }
 
 fn percent_decode_utf8(input: &str) -> String {
@@ -451,7 +475,7 @@ fn read_sidecar(app: AppHandle, doc_hash: String) -> Result<Option<String>, Stri
 #[tauri::command]
 fn write_sidecar(app: AppHandle, doc_hash: String, payload: String) -> Result<(), String> {
     let path = sidecar_path(&app, &doc_hash)?;
-    fs::write(path, payload).map_err(|e| e.to_string())
+    write_bytes_atomic(&path, payload.as_bytes())
 }
 
 #[tauri::command]
@@ -469,10 +493,11 @@ fn index_document_pages(
     doc_hash: String,
     title: String,
     pages: Vec<PageTextInput>,
+    replace_existing: Option<bool>,
 ) -> Result<(), String> {
     validate_doc_hash(&doc_hash)?;
     let db = search_db_path(&app)?;
-    index_pages(&db, &doc_hash, &title, pages)
+    index_pages(&db, &doc_hash, &title, pages, replace_existing.unwrap_or(true))
 }
 
 #[tauri::command]
@@ -517,7 +542,7 @@ fn drain_launches_into_approved(
     refs
 }
 
-fn take_approved_path(
+pub(crate) fn take_approved_path(
     id: &str,
     approved_guard: &mut HashMap<String, PathBuf>,
 ) -> Result<PathBuf, String> {
@@ -580,7 +605,10 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .manage(LaunchFilesState(Mutex::new(queued_initial)))
         .manage(ApprovedLaunchPathsState(Mutex::new(HashMap::new())))
-        .manage(CloseFlushState(AtomicBool::new(false)));
+        .manage(CloseFlushState(AtomicBool::new(false)))
+        .manage(OcrDownloadState::default())
+        .manage(OcrEngineState::default())
+        .manage(PdfIngestState::default());
 
     #[cfg(desktop)]
     let builder = builder.manage(InstanceLockPathState(Mutex::new(None)));
@@ -665,6 +693,9 @@ pub fn run() {
             if let Ok(db) = search_db_path(app.handle()) {
                 let _ = init_db(&db);
             }
+            if let Ok(wdb) = workspace_db_path(app.handle()) {
+                let _ = init_workspace_db(&wdb);
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -697,7 +728,35 @@ pub fn run() {
             clear_search_index,
             take_launch_pdf_paths,
             read_launch_pdf_bytes,
-            confirm_window_close
+            confirm_window_close,
+            get_ocr_model_catalog,
+            inspect_ocr_model,
+            delete_ocr_model,
+            cancel_ocr_model_download,
+            download_ocr_model,
+            get_ocr_runtime_status,
+            download_onnx_runtime,
+            test_ocr_endpoint,
+            recognize_formula_latex,
+            begin_pdf_ingest,
+            append_pdf_ingest_chunk,
+            finish_pdf_ingest,
+            abort_pdf_ingest,
+            ingest_launch_pdf_by_id,
+            pick_and_ingest_desktop_pdfs,
+            get_pdf_disk_info,
+            read_pdf_range,
+            delete_pdf_file,
+            load_workspace_bootstrap,
+            save_kv_setting,
+            upsert_library_doc_sql,
+            delete_library_doc_sql,
+            load_sidecar_sql,
+            save_sidecar_delta_sql,
+            store_binary_asset,
+            read_binary_asset,
+            get_storage_stats,
+            prune_redundant_pdf_copies
         ])
         .build(tauri::generate_context!())
         .expect("error while building Folio");

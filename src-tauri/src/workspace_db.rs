@@ -1,0 +1,812 @@
+use crate::{is_unsafe_unc_or_network_path, random_hex_token, validate_doc_hash};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Manager};
+
+static DB_GUARD: Mutex<()> = Mutex::new(());
+const MAX_ASSET_BYTES: usize = 24 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlPageAnnotation {
+    pub page_id: String,
+    pub page_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlSidecarPayload {
+    pub header_json: String,
+    pub pages: Vec<SqlPageAnnotation>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceBootstrap {
+    pub preferences_json: Option<String>,
+    pub collections_json: Option<String>,
+    pub library_docs_json: Vec<String>,
+    pub migration_done: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageBreakdown {
+    pub data_dir: String,
+    pub managed_pdfs_bytes: u64,
+    pub managed_pdfs_count: usize,
+    pub linked_pdfs_count: usize,
+    pub notes_and_assets_bytes: u64,
+    pub search_db_bytes: u64,
+    pub ocr_models_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PruneResult {
+    pub freed_bytes: u64,
+    pub removed_files: usize,
+}
+
+pub(crate) fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let ext = format!("tmp-{}", random_hex_token(8)?);
+    let tmp = target.with_extension(ext);
+    {
+        let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        f.sync_data().map_err(|e| e.to_string())?;
+    }
+    if let Err(err) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn workspace_db_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("workspace.db"))
+}
+
+fn assets_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("assets");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn open_conn(db_path: &Path) -> Result<Connection, String> {
+    if let Some(parent) = db_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+    conn.busy_timeout(Duration::from_millis(10_000))
+        .map_err(|e| e.to_string())?;
+    Ok(conn)
+}
+
+pub fn init_workspace_db(db_path: &Path) -> Result<(), String> {
+    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = open_conn(db_path)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         CREATE TABLE IF NOT EXISTS kv_settings (
+            key TEXT PRIMARY KEY,
+            value_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS library_docs (
+            doc_hash TEXT PRIMARY KEY,
+            meta_json TEXT NOT NULL,
+            last_opened_at INTEGER NOT NULL,
+            sort_order REAL
+         );
+         CREATE TABLE IF NOT EXISTS pdf_links (
+            doc_hash TEXT PRIMARY KEY,
+            source_path TEXT NOT NULL,
+            file_size INTEGER NOT NULL,
+            mtime_ms INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS doc_view_state (
+            doc_hash TEXT PRIMARY KEY,
+            header_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS doc_page_annotations (
+            doc_hash TEXT NOT NULL,
+            page_id TEXT NOT NULL,
+            page_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (doc_hash, page_id)
+         );",
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn validate_kv_key(key: &str) -> Result<(), String> {
+    if key.is_empty()
+        || key.len() > 64
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+    {
+        return Err("Invalid workspace setting key".to_string());
+    }
+    Ok(())
+}
+
+fn validate_asset_id(asset_id: &str) -> Result<(), String> {
+    let Some((hash, ext)) = asset_id.split_once('.') else {
+        return Err("Invalid asset identifier".to_string());
+    };
+    if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Invalid asset digest".to_string());
+    }
+    if !matches!(ext, "png" | "jpg" | "webp" | "bin") {
+        return Err("Unsupported asset extension".to_string());
+    }
+    Ok(())
+}
+
+pub fn load_bootstrap_in(db_path: &Path) -> Result<WorkspaceBootstrap, String> {
+    init_workspace_db(db_path)?;
+    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = open_conn(db_path)?;
+
+    let preferences_json: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM kv_settings WHERE key = 'user_prefs'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    let collections_json: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM kv_settings WHERE key = 'user_collections'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    let migration_done: bool = conn
+        .query_row(
+            "SELECT 1 FROM kv_settings WHERE key = 'migration_v2_done'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(false);
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT meta_json FROM library_docs
+             ORDER BY CASE WHEN sort_order IS NOT NULL THEN 0 ELSE 1 END,
+                      sort_order ASC,
+                      last_opened_at DESC",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let mut docs = Vec::new();
+    for item in rows {
+        if let Ok(json) = item {
+            docs.push(json);
+        }
+    }
+
+    Ok(WorkspaceBootstrap {
+        preferences_json,
+        collections_json,
+        library_docs_json: docs,
+        migration_done,
+    })
+}
+
+pub fn save_kv_in(db_path: &Path, key: &str, value_json: &str) -> Result<(), String> {
+    validate_kv_key(key)?;
+    init_workspace_db(db_path)?;
+    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = open_conn(db_path)?;
+    conn.execute(
+        "INSERT INTO kv_settings (key, value_json, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        params![key, value_json, now_ms()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn upsert_library_doc_in(
+    db_path: &Path,
+    doc_hash: &str,
+    meta_json: &str,
+    last_opened_at: i64,
+    sort_order: Option<f64>,
+) -> Result<(), String> {
+    validate_doc_hash(doc_hash)?;
+    init_workspace_db(db_path)?;
+    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = open_conn(db_path)?;
+    conn.execute(
+        "INSERT INTO library_docs (doc_hash, meta_json, last_opened_at, sort_order)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(doc_hash) DO UPDATE SET
+            meta_json = excluded.meta_json,
+            last_opened_at = excluded.last_opened_at,
+            sort_order = excluded.sort_order",
+        params![doc_hash, meta_json, last_opened_at, sort_order],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn delete_library_doc_in(db_path: &Path, doc_hash: &str) -> Result<(), String> {
+    validate_doc_hash(doc_hash)?;
+    init_workspace_db(db_path)?;
+    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut conn = open_conn(db_path)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM library_docs WHERE doc_hash = ?1", params![doc_hash])
+        .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM pdf_links WHERE doc_hash = ?1", params![doc_hash])
+        .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM doc_view_state WHERE doc_hash = ?1", params![doc_hash])
+        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM doc_page_annotations WHERE doc_hash = ?1",
+        params![doc_hash],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn load_sidecar_in(db_path: &Path, doc_hash: &str) -> Result<Option<SqlSidecarPayload>, String> {
+    validate_doc_hash(doc_hash)?;
+    init_workspace_db(db_path)?;
+    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = open_conn(db_path)?;
+
+    let view: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT header_json, updated_at FROM doc_view_state WHERE doc_hash = ?1",
+            params![doc_hash],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    let Some((header_json, updated_at)) = view else {
+        return Ok(None);
+    };
+
+    let mut stmt = conn
+        .prepare("SELECT page_id, page_json FROM doc_page_annotations WHERE doc_hash = ?1")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![doc_hash], |r| {
+            Ok(SqlPageAnnotation {
+                page_id: r.get(0)?,
+                page_json: r.get(1)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut pages = Vec::new();
+    for row in rows {
+        if let Ok(p) = row {
+            pages.push(p);
+        }
+    }
+
+    Ok(Some(SqlSidecarPayload {
+        header_json,
+        pages,
+        updated_at,
+    }))
+}
+
+pub fn save_sidecar_delta_in(
+    db_path: &Path,
+    doc_hash: &str,
+    header_json: &str,
+    upserted_pages: &[SqlPageAnnotation],
+    deleted_page_ids: &[String],
+    updated_at: i64,
+) -> Result<(), String> {
+    validate_doc_hash(doc_hash)?;
+    init_workspace_db(db_path)?;
+    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut conn = open_conn(db_path)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+
+    tx.execute(
+        "INSERT INTO doc_view_state (doc_hash, header_json, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(doc_hash) DO UPDATE SET
+            header_json = excluded.header_json,
+            updated_at = excluded.updated_at",
+        params![doc_hash, header_json, updated_at],
+    )
+    .map_err(|e| e.to_string())?;
+
+    if !deleted_page_ids.is_empty() {
+        let mut del = tx
+            .prepare("DELETE FROM doc_page_annotations WHERE doc_hash = ?1 AND page_id = ?2")
+            .map_err(|e| e.to_string())?;
+        for pid in deleted_page_ids {
+            del.execute(params![doc_hash, pid])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    if !upserted_pages.is_empty() {
+        let mut ins = tx
+            .prepare(
+                "INSERT INTO doc_page_annotations (doc_hash, page_id, page_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(doc_hash, page_id) DO UPDATE SET
+                    page_json = excluded.page_json,
+                    updated_at = excluded.updated_at",
+            )
+            .map_err(|e| e.to_string())?;
+        for page in upserted_pages {
+            ins.execute(params![doc_hash, page.page_id, page.page_json, updated_at])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn register_pdf_link_in(
+    db_path: &Path,
+    doc_hash: &str,
+    source_path: &Path,
+    file_size: u64,
+    mtime_ms: i64,
+) -> Result<(), String> {
+    validate_doc_hash(doc_hash)?;
+    if is_unsafe_unc_or_network_path(source_path) {
+        return Err("Network/UNC paths cannot be linked".to_string());
+    }
+    init_workspace_db(db_path)?;
+    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = open_conn(db_path)?;
+    conn.execute(
+        "INSERT INTO pdf_links (doc_hash, source_path, file_size, mtime_ms)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(doc_hash) DO UPDATE SET
+            source_path = excluded.source_path,
+            file_size = excluded.file_size,
+            mtime_ms = excluded.mtime_ms",
+        params![
+            doc_hash,
+            source_path.to_string_lossy().as_ref(),
+            file_size as i64,
+            mtime_ms
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn resolve_linked_pdf_in(db_path: &Path, doc_hash: &str) -> Result<Option<(PathBuf, u64)>, String> {
+    validate_doc_hash(doc_hash)?;
+    init_workspace_db(db_path)?;
+    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = open_conn(db_path)?;
+
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT source_path, file_size FROM pdf_links WHERE doc_hash = ?1",
+            params![doc_hash],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    let Some((raw_path, expected_size)) = row else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(&raw_path);
+    if is_unsafe_unc_or_network_path(&path) {
+        return Ok(None);
+    }
+    let Ok(meta) = fs::metadata(&path) else {
+        return Ok(None);
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() != expected_size.max(0) as u64 {
+        return Ok(None);
+    }
+    Ok(Some((path, meta.len())))
+}
+
+pub fn store_binary_asset_in(dir: &Path, bytes: &[u8], ext: &str) -> Result<String, String> {
+    if bytes.is_empty() || bytes.len() > MAX_ASSET_BYTES {
+        return Err("Asset size out of bounds".to_string());
+    }
+    let safe_ext = match ext {
+        "png" | "jpg" | "webp" => ext,
+        _ => "bin",
+    };
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    let asset_id = format!("{}.{}", hex, safe_ext);
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let target = dir.join(&asset_id);
+    if !target.exists() {
+        write_bytes_atomic(&target, bytes)?;
+    }
+    Ok(asset_id)
+}
+
+fn dir_size_and_count(root: &Path) -> (u64, usize) {
+    let mut total_bytes = 0u64;
+    let mut count = 0usize;
+    let Ok(entries) = fs::read_dir(root) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_dir() {
+                let (sub_b, sub_c) = dir_size_and_count(&path);
+                total_bytes = total_bytes.saturating_add(sub_b);
+                count = count.saturating_add(sub_c);
+            } else if meta.is_file() {
+                total_bytes = total_bytes.saturating_add(meta.len());
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    (total_bytes, count)
+}
+
+pub fn compute_storage_stats_in(app_dir: &Path) -> Result<StorageBreakdown, String> {
+    let db_path = app_dir.join("workspace.db");
+    init_workspace_db(&db_path)?;
+
+    let (managed_pdfs_bytes, managed_pdfs_count) = dir_size_and_count(&app_dir.join("pdfs"));
+    let (assets_bytes, _) = dir_size_and_count(&app_dir.join("assets"));
+    let (sidecars_bytes, _) = dir_size_and_count(&app_dir.join("sidecars"));
+    let (ocr_models_bytes, _) = dir_size_and_count(&app_dir.join("models"));
+
+    let file_len = |p: PathBuf| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let workspace_db_bytes = file_len(app_dir.join("workspace.db"))
+        .saturating_add(file_len(app_dir.join("workspace.db-wal")));
+    let search_db_bytes = file_len(app_dir.join("search.db"))
+        .saturating_add(file_len(app_dir.join("search.db-wal")));
+
+    let linked_pdfs_count = {
+        let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = open_conn(&db_path)?;
+        conn.query_row("SELECT COUNT(*) FROM pdf_links", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as usize
+    };
+
+    Ok(StorageBreakdown {
+        data_dir: app_dir.to_string_lossy().into_owned(),
+        managed_pdfs_bytes,
+        managed_pdfs_count,
+        linked_pdfs_count,
+        notes_and_assets_bytes: workspace_db_bytes
+            .saturating_add(assets_bytes)
+            .saturating_add(sidecars_bytes),
+        search_db_bytes,
+        ocr_models_bytes,
+    })
+}
+
+pub fn prune_redundant_pdfs_in(app_dir: &Path) -> Result<PruneResult, String> {
+    let db_path = app_dir.join("workspace.db");
+    init_workspace_db(&db_path)?;
+    let pdfs_dir = app_dir.join("pdfs");
+    let Ok(entries) = fs::read_dir(&pdfs_dir) else {
+        return Ok(PruneResult {
+            freed_bytes: 0,
+            removed_files: 0,
+        });
+    };
+
+    let mut freed = 0u64;
+    let mut removed = 0usize;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".ingest-") && name.ends_with(".tmp") {
+            let len = meta.len();
+            if fs::remove_file(&path).is_ok() {
+                freed = freed.saturating_add(len);
+                removed += 1;
+            }
+            continue;
+        }
+        let Some(doc_hash) = name.strip_suffix(".pdf") else {
+            continue;
+        };
+        if validate_doc_hash(doc_hash).is_err() {
+            continue;
+        }
+
+        let in_library = {
+            let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = open_conn(&db_path)?;
+            conn.query_row(
+                "SELECT 1 FROM library_docs WHERE doc_hash = ?1",
+                params![doc_hash],
+                |_| Ok(true),
+            )
+            .optional()
+            .unwrap_or(None)
+            .unwrap_or(false)
+        };
+        let has_valid_link = resolve_linked_pdf_in(&db_path, doc_hash)?.is_some();
+
+        if !in_library || has_valid_link {
+            let len = meta.len();
+            if fs::remove_file(&path).is_ok() {
+                freed = freed.saturating_add(len);
+                removed += 1;
+            }
+        }
+    }
+
+    Ok(PruneResult {
+        freed_bytes: freed,
+        removed_files: removed,
+    })
+}
+
+#[tauri::command]
+pub fn load_workspace_bootstrap(app: AppHandle) -> Result<WorkspaceBootstrap, String> {
+    let db = workspace_db_path(&app)?;
+    load_bootstrap_in(&db)
+}
+
+#[tauri::command]
+pub fn save_kv_setting(app: AppHandle, key: String, value_json: String) -> Result<(), String> {
+    let db = workspace_db_path(&app)?;
+    save_kv_in(&db, &key, &value_json)
+}
+
+#[tauri::command]
+pub fn upsert_library_doc_sql(
+    app: AppHandle,
+    doc_hash: String,
+    meta_json: String,
+    last_opened_at: i64,
+    sort_order: Option<f64>,
+) -> Result<(), String> {
+    let db = workspace_db_path(&app)?;
+    upsert_library_doc_in(&db, &doc_hash, &meta_json, last_opened_at, sort_order)
+}
+
+#[tauri::command]
+pub fn delete_library_doc_sql(app: AppHandle, doc_hash: String) -> Result<(), String> {
+    let db = workspace_db_path(&app)?;
+    delete_library_doc_in(&db, &doc_hash)
+}
+
+#[tauri::command]
+pub fn load_sidecar_sql(app: AppHandle, doc_hash: String) -> Result<Option<SqlSidecarPayload>, String> {
+    let db = workspace_db_path(&app)?;
+    load_sidecar_in(&db, &doc_hash)
+}
+
+#[tauri::command]
+pub fn save_sidecar_delta_sql(
+    app: AppHandle,
+    doc_hash: String,
+    header_json: String,
+    upserted_pages: Vec<SqlPageAnnotation>,
+    deleted_page_ids: Vec<String>,
+    updated_at: i64,
+) -> Result<(), String> {
+    let db = workspace_db_path(&app)?;
+    save_sidecar_delta_in(
+        &db,
+        &doc_hash,
+        &header_json,
+        &upserted_pages,
+        &deleted_page_ids,
+        updated_at,
+    )
+}
+
+#[tauri::command]
+pub fn store_binary_asset(
+    app: AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    let ext = request
+        .headers()
+        .get("x-asset-ext")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("png");
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Expected raw binary asset payload".to_string());
+    };
+    let dir = assets_dir(&app)?;
+    store_binary_asset_in(&dir, bytes, ext)
+}
+
+#[tauri::command]
+pub fn read_binary_asset(app: AppHandle, asset_id: String) -> Result<tauri::ipc::Response, String> {
+    validate_asset_id(&asset_id)?;
+    let dir = assets_dir(&app)?;
+    let path = dir.join(&asset_id);
+    let bytes = fs::read(path).map_err(|e| format!("Failed reading asset: {}", e))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub fn get_storage_stats(app: AppHandle) -> Result<StorageBreakdown, String> {
+    let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    compute_storage_stats_in(&app_dir)
+}
+
+#[tauri::command]
+pub fn prune_redundant_pdf_copies(app: AppHandle) -> Result<PruneResult, String> {
+    let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    prune_redundant_pdfs_in(&app_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "folio_wsdb_{}_{}_{}",
+            name,
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sqlite_bootstrap_library_and_delta_sidecars_round_trip() {
+        let root = temp_dir("delta");
+        let db = root.join("workspace.db");
+
+        save_kv_in(&db, "user_prefs", r#"{"themeId":"warm-daylight"}"#).unwrap();
+        save_kv_in(&db, "user_collections", r#"["Books","Lectures"]"#).unwrap();
+        upsert_library_doc_in(&db, "doc_abc_1", r#"{"title":"Book A"}"#, 100, Some(1.0)).unwrap();
+
+        save_sidecar_delta_in(
+            &db,
+            "doc_abc_1",
+            r#"{"currentPage":12,"zoom":1.2}"#,
+            &[
+                SqlPageAnnotation {
+                    page_id: "pdf:0".to_string(),
+                    page_json: r#"{"strokes":[1]}"#.to_string(),
+                },
+                SqlPageAnnotation {
+                    page_id: "pdf:11".to_string(),
+                    page_json: r#"{"strokes":[2]}"#.to_string(),
+                },
+            ],
+            &[],
+            500,
+        )
+        .unwrap();
+
+        // Single-page delta update + page delete leaves pdf:0 untouched
+        save_sidecar_delta_in(
+            &db,
+            "doc_abc_1",
+            r#"{"currentPage":13,"zoom":1.2}"#,
+            &[SqlPageAnnotation {
+                page_id: "pdf:11".to_string(),
+                page_json: r#"{"strokes":[2,3]}"#.to_string(),
+            }],
+            &["pdf:99".to_string()],
+            600,
+        )
+        .unwrap();
+
+        let boot = load_bootstrap_in(&db).unwrap();
+        assert_eq!(boot.library_docs_json.len(), 1);
+        assert!(boot.preferences_json.unwrap().contains("warm-daylight"));
+
+        let sc = load_sidecar_in(&db, "doc_abc_1").unwrap().unwrap();
+        assert_eq!(sc.pages.len(), 2);
+        assert!(sc
+            .pages
+            .iter()
+            .any(|p| p.page_id == "pdf:11" && p.page_json == r#"{"strokes":[2,3]}"#));
+
+        delete_library_doc_in(&db, "doc_abc_1").unwrap();
+        assert!(load_sidecar_in(&db, "doc_abc_1").unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn binary_assets_links_and_prune_work_safely() {
+        let root = temp_dir("assets_prune");
+        let assets = root.join("assets");
+        let pdfs = root.join("pdfs");
+        let db = root.join("workspace.db");
+        fs::create_dir_all(&pdfs).unwrap();
+
+        let asset_id = store_binary_asset_in(&assets, b"fake-png-bytes", "png").unwrap();
+        assert!(validate_asset_id(&asset_id).is_ok());
+        assert!(validate_asset_id("../evil.png").is_err());
+
+        // Linked PDF + duplicate copy gets pruned; non-linked doc copy stays intact
+        let ext_pdf = root.join("ExternalBook.pdf");
+        fs::write(&ext_pdf, b"%PDF-1.7\ncontent").unwrap();
+        upsert_library_doc_in(&db, "linkedhash", r#"{"title":"Linked"}"#, 10, None).unwrap();
+        upsert_library_doc_in(&db, "managedhash", r#"{"title":"Managed"}"#, 20, None).unwrap();
+        register_pdf_link_in(&db, "linkedhash", &ext_pdf, 16, 1).unwrap();
+        fs::write(pdfs.join("linkedhash.pdf"), b"%PDF-1.7\ncontent").unwrap();
+        fs::write(pdfs.join("managedhash.pdf"), b"%PDF-1.7\nkeep").unwrap();
+        fs::write(pdfs.join(".ingest-stale.tmp"), b"12345").unwrap();
+
+        let pruned = prune_redundant_pdfs_in(&root).unwrap();
+        assert_eq!(pruned.removed_files, 2);
+        assert!(!pdfs.join("linkedhash.pdf").exists());
+        assert!(pdfs.join("managedhash.pdf").exists());
+
+        let resolved = resolve_linked_pdf_in(&db, "linkedhash").unwrap().unwrap();
+        assert_eq!(resolved.1, 16);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

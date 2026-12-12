@@ -331,6 +331,12 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   readingRulerLines: 2,
   autoHideTopBarInRead: true,
   autoHideBottomToolbar: true,
+  activeOcrModelId: 'mixtex-onnx',
+  ocrCustomModelPath: null,
+  ocrCustomRuntimePath: null,
+  ocrMaxTokens: 296,
+  ocrLocalEndpointUrl: '',
+  copyImportedPdfs: false,
 };
 
 export function getThemeById(id: ThemeId): FolioTheme {

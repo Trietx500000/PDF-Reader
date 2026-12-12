@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckSquare,
   Download,
@@ -10,7 +10,27 @@ import {
 } from 'lucide-react';
 import type { PageEntry } from '@/types/folio';
 import { pdfEngine } from '@/lib/pdfEngine';
+import { computeFixedGridWindow } from '@/lib/pdfVirtualLayout';
 import { useFolioStore } from '@/store/useFolioStore';
+
+const ORGANIZER_CARD_HEIGHT_PX = 208;
+const ORGANIZER_ROW_HEIGHT_PX = 224; // 208 + gap-4 (16px)
+const MAX_ORGANIZER_THUMBS = 80;
+
+function putBoundedOrganizerThumb(
+  prev: Record<number, string>,
+  pageNum: number,
+  url: string
+): Record<number, string> {
+  const keys = Object.keys(prev);
+  if (keys.length < MAX_ORGANIZER_THUMBS || prev[pageNum]) {
+    return { ...prev, [pageNum]: url };
+  }
+  const next = { ...prev };
+  delete next[Number(keys[0])];
+  next[pageNum] = url;
+  return next;
+}
 
 interface PageOrganizerModalProps {
   docHash: string;
@@ -33,37 +53,84 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
   const [thumbs, setThumbs] = useState<Record<number, string>>({});
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(520);
+  const [columns, setColumns] = useState(() =>
+    typeof window !== 'undefined'
+      ? window.innerWidth >= 768
+        ? 4
+        : window.innerWidth >= 640
+          ? 3
+          : 2
+      : 4
+  );
+  const gridContainerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setThumbs({});
     setSelectedKeys([]);
     setDragIdx(null);
+    setScrollTop(0);
   }, [docHash]);
+
+  useEffect(() => {
+    const updateCols = () => {
+      setColumns(window.innerWidth >= 768 ? 4 : window.innerWidth >= 640 ? 3 : 2);
+    };
+    window.addEventListener('resize', updateCols);
+    return () => window.removeEventListener('resize', updateCols);
+  }, []);
+
+  useEffect(() => {
+    if (!open || !gridContainerRef.current) return;
+    const el = gridContainerRef.current;
+    const ro = new ResizeObserver((entries) => {
+      for (const e of entries) setViewportHeight(e.contentRect.height);
+    });
+    ro.observe(el);
+    setViewportHeight(el.clientHeight || 520);
+    return () => ro.disconnect();
+  }, [open]);
+
+  const gridWindow = useMemo(
+    () =>
+      computeFixedGridWindow({
+        itemCount: pageEntries.length,
+        columns,
+        rowHeightPx: ORGANIZER_ROW_HEIGHT_PX,
+        scrollTop,
+        viewportHeight,
+        overscanRows: 1,
+      }),
+    [pageEntries.length, columns, scrollTop, viewportHeight]
+  );
 
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    const load = async () => {
-      for (const entry of pageEntries) {
-        if (cancelled) break;
-        if (entry.kind === 'pdf' && entry.pdfPageIndex !== undefined) {
+    const timer = setTimeout(() => {
+      void (async () => {
+        for (let idx = gridWindow.startIdx; idx <= gridWindow.endIdx; idx++) {
+          if (cancelled) break;
+          const entry = pageEntries[idx];
+          if (!entry || entry.kind !== 'pdf' || entry.pdfPageIndex === undefined) continue;
           const pNum = entry.pdfPageIndex + 1;
           try {
             const url = await pdfEngine.renderThumbnail(docHash, pNum, 150);
             if (!cancelled && url) {
-              setThumbs((p) => (p[pNum] ? p : { ...p, [pNum]: url }));
+              setThumbs((p) => (p[pNum] ? p : putBoundedOrganizerThumb(p, pNum, url)));
             }
           } catch {
-            break;
+            // Skip failed page thumbnail without breaking visible range
           }
         }
-      }
-    };
-    void load();
+      })();
+    }, 60);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
-  }, [open, docHash, pageEntries.length]);
+  }, [open, docHash, pageEntries, gridWindow.startIdx, gridWindow.endIdx]);
 
   if (!open) return null;
 
@@ -214,27 +281,39 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
           </div>
         </div>
 
-        {/* Page Grid */}
-        <div className="flex-1 overflow-y-auto p-5 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
-          {pageEntries.map((entry, idx) => {
-            const pNum = (entry.pdfPageIndex ?? 0) + 1;
-            const thumb = entry.kind === 'pdf' ? thumbs[pNum] : undefined;
-            const selected = selectedKeys.includes(entry.key);
+        {/* Virtualized Page Grid */}
+        <div
+          ref={gridContainerRef}
+          onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+          className="flex-1 overflow-y-auto p-5"
+        >
+          {gridWindow.topSpacerPx > 0 && (
+            <div aria-hidden style={{ height: gridWindow.topSpacerPx }} />
+          )}
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
+            {pageEntries
+              .slice(gridWindow.startIdx, gridWindow.endIdx + 1)
+              .map((entry, offset) => {
+                const idx = gridWindow.startIdx + offset;
+                const pNum = (entry.pdfPageIndex ?? 0) + 1;
+                const thumb = entry.kind === 'pdf' ? thumbs[pNum] : undefined;
+                const selected = selectedKeys.includes(entry.key);
 
-            return (
-              <div
-                key={entry.key}
-                draggable
-                onDragStart={() => setDragIdx(idx)}
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={() => handleDrop(idx)}
-                className="group p-2.5 border flex flex-col gap-2 folio-radius-ui transition-all"
-                style={{
-                  backgroundColor: 'var(--bg-paper)',
-                  borderColor: selected ? 'var(--accent)' : 'var(--border-subtle)',
-                  opacity: dragIdx === idx ? 0.5 : 1,
-                }}
-              >
+                return (
+                  <div
+                    key={entry.key}
+                    draggable
+                    onDragStart={() => setDragIdx(idx)}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={() => handleDrop(idx)}
+                    className="group p-2.5 border flex flex-col gap-2 folio-radius-ui transition-all"
+                    style={{
+                      height: ORGANIZER_CARD_HEIGHT_PX,
+                      backgroundColor: 'var(--bg-paper)',
+                      borderColor: selected ? 'var(--accent)' : 'var(--border-subtle)',
+                      opacity: dragIdx === idx ? 0.5 : 1,
+                    }}
+                  >
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="flex items-center gap-1 cursor-grab" style={{ color: 'var(--text-muted)' }}>
                     <GripVertical size={12} />
@@ -305,8 +384,12 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
                   </button>
                 </div>
               </div>
-            );
-          })}
+                );
+              })}
+          </div>
+          {gridWindow.bottomSpacerPx > 0 && (
+            <div aria-hidden style={{ height: gridWindow.bottomSpacerPx }} />
+          )}
         </div>
       </div>
     </div>
