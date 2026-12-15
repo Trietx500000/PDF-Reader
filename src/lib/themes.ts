@@ -332,6 +332,7 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   autoHideTopBarInRead: true,
   autoHideBottomToolbar: true,
   activeOcrModelId: 'mixtex-onnx',
+  activeTextOcrModelId: 'ppocr-en-lite',
   ocrCustomModelPath: null,
   ocrCustomRuntimePath: null,
   ocrMaxTokens: 296,

@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   FALLBACK_OCR_MODELS,
   MIXTEX_ONNX_SPEC,
+  filterOcrCatalog,
   formatModelBytes,
   summarizeInspection,
   validateLocalEndpointUrl,
@@ -9,21 +10,54 @@ import {
 } from '@/lib/ocrModels';
 import { DEFAULT_PREFERENCES } from '@/lib/themes';
 
-describe('MixTeX OCR model catalog manifest', () => {
-  test('catalog matches MixTeX ONNX byte total and valid Hugging Face URLs', () => {
-    expect(FALLBACK_OCR_MODELS.length).toBe(1);
+describe('OCR model catalog manifest & browser filtering', () => {
+  test('catalog includes English default book OCR, language packs, and MixTeX ONNX with valid URLs', () => {
+    expect(FALLBACK_OCR_MODELS.length).toBeGreaterThanOrEqual(10);
+    const enLite = FALLBACK_OCR_MODELS.find((m) => m.id === 'ppocr-en-lite');
+    expect(enLite).toBeDefined();
+    expect(enLite?.category).toBe('text');
+    expect(enLite?.recommended).toBe(true);
+
     const sum = MIXTEX_ONNX_SPEC.files.reduce((acc, f) => acc + f.expectedBytes, 0);
     expect(sum).toBe(MIXTEX_ONNX_SPEC.totalBytes);
     expect(MIXTEX_ONNX_SPEC.totalBytes).toBe(427_835_689);
 
-    for (const file of MIXTEX_ONNX_SPEC.files) {
-      expect(file.url.startsWith('https://huggingface.co/malsuryc/MixTex-ZhEn-Latex-OCR-onnx/')).toBe(true);
-      expect(file.name.includes('/')).toBe(false);
-      expect(file.name.includes('..')).toBe(false);
-      if (file.sha256 !== null) {
-        expect(/^[0-9a-f]{64}$/.test(file.sha256)).toBe(true);
+    for (const model of FALLBACK_OCR_MODELS) {
+      for (const file of model.files) {
+        expect(file.url.startsWith('https://huggingface.co/')).toBe(true);
+        expect(file.name.includes('/')).toBe(false);
+        expect(file.name.includes('..')).toBe(false);
+        if (file.sha256 !== null) {
+          expect(/^[0-9a-f]{64}$/.test(file.sha256)).toBe(true);
+        }
       }
     }
+  });
+
+  test('filterOcrCatalog filters by category, search query, and installed status', () => {
+    const mathOnly = filterOcrCatalog(FALLBACK_OCR_MODELS, { category: 'math', query: '' });
+    expect(mathOnly.map((m) => m.id)).toEqual(['mixtex-onnx']);
+
+    const english = filterOcrCatalog(FALLBACK_OCR_MODELS, { category: 'text', query: 'english' });
+    expect(english.some((m) => m.id === 'ppocr-en-lite')).toBe(true);
+    expect(english.some((m) => m.id === 'ppocr-en-v5')).toBe(true);
+
+    const installed = filterOcrCatalog(FALLBACK_OCR_MODELS, {
+      category: 'all',
+      query: '',
+      installedOnly: true,
+      inspectionById: {
+        'ppocr-en-lite': {
+          modelId: 'ppocr-en-lite',
+          directory: '/models/ppocr-en-lite',
+          status: 'installed',
+          installedBytes: 10_262_177,
+          expectedBytes: 10_262_177,
+          files: [],
+        },
+      },
+    });
+    expect(installed.map((m) => m.id)).toEqual(['ppocr-en-lite']);
   });
 
   test('formatModelBytes renders binary units consistently', () => {
@@ -94,6 +128,7 @@ describe('MixTeX OCR model catalog manifest', () => {
 
   test('DEFAULT_PREFERENCES includes valid OCR defaults', () => {
     expect(DEFAULT_PREFERENCES.activeOcrModelId).toBe('mixtex-onnx');
+    expect(DEFAULT_PREFERENCES.activeTextOcrModelId).toBe('ppocr-en-lite');
     expect(DEFAULT_PREFERENCES.ocrCustomModelPath).toBeNull();
     expect(DEFAULT_PREFERENCES.ocrMaxTokens).toBe(296);
     expect(DEFAULT_PREFERENCES.ocrLocalEndpointUrl).toBe('');

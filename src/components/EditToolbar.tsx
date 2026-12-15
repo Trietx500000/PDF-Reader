@@ -10,6 +10,7 @@ import {
   PenLine,
   RectangleHorizontal,
   Redo2,
+  ScanText,
   Sigma,
   Sparkles,
   Square,
@@ -126,6 +127,15 @@ export const EditToolbar: React.FC<EditToolbarProps> = ({ onInsertImageFile }) =
       },
     },
     {
+      id: 'ocr-text',
+      label: 'Scan Text',
+      icon: <ScanText size={14} />,
+      onClick: () => {
+        setStampPickerOpen(false);
+        setEditTool('ocr-text');
+      },
+    },
+    {
       id: 'pen',
       label: 'Pen',
       icon: <PenLine size={14} />,
@@ -216,8 +226,8 @@ export const EditToolbar: React.FC<EditToolbarProps> = ({ onInsertImageFile }) =
         </div>
       )}
 
-      {/* Floating Scan Math Hint */}
-      {editTool === 'ocr-math' && (
+      {/* Floating Scan Math / Text Hint */}
+      {(editTool === 'ocr-math' || editTool === 'ocr-text') && (
         <div
           className="mb-2 mx-auto w-fit flex items-center gap-2.5 px-3 py-1.5 border folio-tray-shadow folio-radius-ui text-[11px]"
           style={{
@@ -226,8 +236,16 @@ export const EditToolbar: React.FC<EditToolbarProps> = ({ onInsertImageFile }) =
             color: 'var(--text-ink)',
           }}
         >
-          <Sparkles size={12} style={{ color: 'var(--accent)' }} />
-          <span>Drag a box around any formula on a PDF page to extract LaTeX</span>
+          {editTool === 'ocr-math' ? (
+            <Sparkles size={12} style={{ color: 'var(--accent)' }} />
+          ) : (
+            <ScanText size={12} style={{ color: 'var(--accent)' }} />
+          )}
+          <span>
+            {editTool === 'ocr-math'
+              ? 'Drag a box around any formula on a PDF page to extract LaTeX'
+              : 'Drag a box over any book-photo text region to extract & copy text'}
+          </span>
           <button
             type="button"
             onClick={() => setScreen('ocr-models')}

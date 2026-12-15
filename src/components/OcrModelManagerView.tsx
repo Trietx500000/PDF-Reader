@@ -13,6 +13,7 @@ import {
   Loader2,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -28,6 +29,7 @@ import {
   downloadOcrModel,
   downloadOnnxRuntime,
   fetchOcrModelCatalog,
+  filterOcrCatalog,
   formatModelBytes,
   getOcrRuntimeStatus,
   inspectOcrModel,
@@ -88,7 +90,10 @@ export const OcrModelManagerView: React.FC = () => {
   const [downloadingModelId, setDownloadingModelId] = useState<string | null>(null);
   const [progress, setProgress] = useState<OcrDownloadProgressEvent | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [filesExpanded, setFilesExpanded] = useState<boolean>(true);
+  const [expandedManifests, setExpandedManifests] = useState<Record<string, boolean>>({});
+  const [categoryFilter, setCategoryFilter] = useState<'all' | 'text' | 'math'>('all');
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [installedOnly, setInstalledOnly] = useState<boolean>(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [runtimeStatus, setRuntimeStatus] = useState<OcrRuntimeStatus | null>(null);
   const [installingRuntime, setInstallingRuntime] = useState<boolean>(false);
@@ -232,11 +237,16 @@ export const OcrModelManagerView: React.FC = () => {
     setDownloadingModelId(modelId);
     setProgress(null);
     try {
-      const updated = await downloadOcrModel(modelId);
+      const updated = await downloadOcrModel(modelId, preferences.ocrCustomModelPath);
       if (mountedRef.current) {
         setInspectionById((prev) => ({ ...prev, [modelId]: updated }));
-        updatePreference('activeOcrModelId', modelId);
-        showToast('MixTeX ONNX downloaded and verified');
+        const spec = catalog.find((c) => c.id === modelId);
+        if (spec?.category === 'text') {
+          updatePreference('activeTextOcrModelId', modelId);
+        } else {
+          updatePreference('activeOcrModelId', modelId);
+        }
+        showToast(`${spec?.displayName ?? 'OCR model'} downloaded and verified`);
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -268,12 +278,47 @@ export const OcrModelManagerView: React.FC = () => {
       const folder = await pickLocalModelFolder();
       if (!folder) return;
       updatePreference('ocrCustomModelPath', folder);
-      updatePreference('activeOcrModelId', modelId);
+      const spec = catalog.find((c) => c.id === modelId);
+      if (spec?.category === 'text') {
+        updatePreference('activeTextOcrModelId', modelId);
+      } else {
+        updatePreference('activeOcrModelId', modelId);
+      }
       showToast('Custom model folder selected');
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     }
   };
+
+  const handleSetActiveModel = (spec: OcrModelSpec) => {
+    if (spec.category === 'text') {
+      updatePreference('activeTextOcrModelId', spec.id);
+      showToast(`Active Book Text OCR set to ${spec.displayName}`);
+    } else {
+      updatePreference('activeOcrModelId', spec.id);
+      showToast(`Active Math OCR set to ${spec.displayName}`);
+    }
+  };
+
+  const filteredCatalog = useMemo(
+    () =>
+      filterOcrCatalog(catalog, {
+        category: categoryFilter,
+        query: searchQuery,
+        installedOnly,
+        inspectionById,
+      }),
+    [catalog, categoryFilter, searchQuery, installedOnly, inspectionById]
+  );
+
+  const textModelCount = useMemo(
+    () => catalog.filter((m) => m.category === 'text').length,
+    [catalog]
+  );
+  const mathModelCount = useMemo(
+    () => catalog.filter((m) => m.category === 'math').length,
+    [catalog]
+  );
 
   const handleClearCustomFolder = () => {
     updatePreference('ocrCustomModelPath', null);
@@ -283,7 +328,7 @@ export const OcrModelManagerView: React.FC = () => {
   const handleDeleteModel = async (modelId: string) => {
     setActionError(null);
     try {
-      await deleteOcrModel(modelId);
+      await deleteOcrModel(modelId, preferences.ocrCustomModelPath);
       setConfirmDeleteId(null);
       setProgress(null);
       await refreshInspection(modelId, false);
@@ -423,7 +468,7 @@ export const OcrModelManagerView: React.FC = () => {
               OCR Model Manager
             </h1>
             <p className="text-xs truncate" style={{ color: 'var(--text-muted)' }}>
-              Download, verify, and configure local formula-to-LaTeX models
+              Browse, download, and manage Book Text & Formula-to-LaTeX OCR models
             </p>
           </div>
         </div>
@@ -483,16 +528,108 @@ export const OcrModelManagerView: React.FC = () => {
           </div>
         )}
 
+        {/* Model Browser Filter Bar */}
+        <section
+          className="rounded-2xl border p-4 space-y-3"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+            <div className="relative flex-1">
+              <Search
+                size={15}
+                className="absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                style={{ color: 'var(--text-muted)' }}
+              />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search OCR models by language, task, or size…"
+                className="w-full pl-9 pr-3 py-2 rounded-lg border text-sm focus:outline-none"
+                style={{
+                  backgroundColor: 'var(--bg-paper)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-ink)',
+                }}
+              />
+            </div>
+
+            <label
+              className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border text-xs font-medium cursor-pointer shrink-0 select-none"
+              style={{
+                backgroundColor: 'var(--bg-paper)',
+                borderColor: installedOnly ? 'var(--accent)' : 'var(--border-subtle)',
+                color: installedOnly ? 'var(--accent)' : 'var(--text-ink)',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={installedOnly}
+                onChange={(e) => setInstalledOnly(e.target.checked)}
+                className="accent-current"
+              />
+              <span>Installed only</span>
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {(
+              [
+                { id: 'all', label: `All Models (${catalog.length})` },
+                { id: 'text', label: `Book & Document Text (${textModelCount})` },
+                { id: 'math', label: `Math & Formulas (${mathModelCount})` },
+              ] as const
+            ).map((tab) => {
+              const selected = categoryFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setCategoryFilter(tab.id)}
+                  className="px-3 py-1.5 rounded-full text-xs font-medium border cursor-pointer transition-colors"
+                  style={{
+                    backgroundColor: selected ? 'var(--accent)' : 'var(--bg-paper)',
+                    borderColor: selected ? 'var(--accent)' : 'var(--border-subtle)',
+                    color: selected ? '#ffffff' : 'var(--text-ink)',
+                  }}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
         {/* Model Catalog Cards */}
-        {catalog.map((spec) => {
+        {filteredCatalog.length === 0 && (
+          <div
+            className="rounded-2xl border p-8 text-center text-sm"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-muted)',
+            }}
+          >
+            No OCR models match your current filter.
+          </div>
+        )}
+
+        {filteredCatalog.map((spec) => {
           const meta = OCR_MODEL_METADATA[spec.id];
           const inspection = inspectionById[spec.id] ?? null;
           const status: OcrModelStatus = inspection?.status ?? 'not_installed';
           const statusMeta = STATUS_META[status];
           const summary = summarizeInspection(spec, inspection);
           const isDownloadingThis = downloadingModelId === spec.id;
-          const isActive = preferences.activeOcrModelId === spec.id;
+          const isActive =
+            spec.category === 'text'
+              ? preferences.activeTextOcrModelId === spec.id
+              : preferences.activeOcrModelId === spec.id;
           const hasCustomFolder = Boolean(preferences.ocrCustomModelPath);
+          const isManifestOpen = Boolean(expandedManifests[spec.id]) || isDownloadingThis;
 
           const livePct =
             isDownloadingThis && progress && progress.totalExpectedBytes > 0
@@ -533,20 +670,44 @@ export const OcrModelManagerView: React.FC = () => {
                           }}
                         >
                           <Sparkles size={11} />
-                          Default Model
+                          {spec.category === 'text' ? 'Active Book OCR' : 'Active Math OCR'}
                         </span>
                       )}
+                      {spec.recommended && (
+                        <span
+                          className="text-[11px] font-medium px-2 py-0.5 rounded-full border"
+                          style={{
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-muted)',
+                            backgroundColor: 'var(--bg-paper)',
+                          }}
+                        >
+                          Recommended
+                        </span>
+                      )}
+                      <span
+                        className="text-[11px] px-2 py-0.5 rounded-full border"
+                        style={{
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-muted)',
+                          backgroundColor: 'var(--bg-paper)',
+                        }}
+                      >
+                        {spec.category === 'text' ? 'Book / Document' : 'Math / LaTeX'} •{' '}
+                        {spec.tier === 'light' ? 'Lightweight' : 'High Accuracy'}
+                      </span>
                     </div>
 
                     <p className="text-xs font-mono truncate" style={{ color: 'var(--text-muted)' }}>
                       {spec.repoId}
                     </p>
 
-                    {meta && (
-                      <p className="text-xs sm:text-sm leading-relaxed pt-1" style={{ color: 'var(--text-muted)' }}>
-                        {meta.description}
-                      </p>
-                    )}
+                    <p
+                      className="text-xs sm:text-sm leading-relaxed pt-1"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      {spec.description || meta?.description}
+                    </p>
                   </div>
 
                   {/* Status Pill */}
@@ -607,7 +768,8 @@ export const OcrModelManagerView: React.FC = () => {
                       Input Resolution
                     </div>
                     <div className="text-xs sm:text-sm font-semibold mt-0.5">
-                      {meta?.inputSize ?? '400 x 500 px'}
+                      {meta?.inputSize ??
+                        (spec.category === 'text' ? 'Dynamic (<= 1280px)' : '448 x 448 px')}
                     </div>
                   </div>
                   <div
@@ -621,7 +783,7 @@ export const OcrModelManagerView: React.FC = () => {
                       Coverage
                     </div>
                     <div className="text-xs sm:text-sm font-semibold mt-0.5 truncate">
-                      {meta?.languages ?? 'Math + LaTeX'}
+                      {spec.languageTag || meta?.languages || 'Math + LaTeX'}
                     </div>
                   </div>
                 </div>
@@ -714,30 +876,44 @@ export const OcrModelManagerView: React.FC = () => {
                       <span>Cancel Download</span>
                     </button>
                   ) : (
-                    !hasCustomFolder && (
-                      <button
-                        type="button"
-                        disabled={!isNative || loadingInspect || verifyingChecksums}
-                        onClick={() => void handleDownload(spec.id)}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-opacity hover:opacity-90"
-                        style={{
-                          backgroundColor: 'var(--accent)',
-                          borderColor: 'var(--accent)',
-                          color: '#ffffff',
-                        }}
-                      >
-                        <Download size={15} />
-                        <span>
-                          {status === 'installed'
-                            ? 'Repair / Re-download Missing'
-                            : status === 'partial'
-                              ? 'Resume Download'
-                              : status === 'corrupt'
-                                ? 'Re-download Corrupt Files'
-                                : `Download Model (${formatModelBytes(spec.totalBytes)})`}
-                        </span>
-                      </button>
-                    )
+                    <button
+                      type="button"
+                      disabled={!isNative || loadingInspect || verifyingChecksums}
+                      onClick={() => void handleDownload(spec.id)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-opacity hover:opacity-90"
+                      style={{
+                        backgroundColor: 'var(--accent)',
+                        borderColor: 'var(--accent)',
+                        color: '#ffffff',
+                      }}
+                    >
+                      <Download size={15} />
+                      <span>
+                        {status === 'installed'
+                          ? 'Repair / Re-download Missing'
+                          : status === 'partial'
+                            ? 'Resume Download'
+                            : status === 'corrupt'
+                              ? 'Re-download Corrupt Files'
+                              : `Download Model (${formatModelBytes(spec.totalBytes)})`}
+                      </span>
+                    </button>
+                  )}
+
+                  {!isActive && (
+                    <button
+                      type="button"
+                      onClick={() => handleSetActiveModel(spec)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs sm:text-sm font-medium border cursor-pointer hover:opacity-85"
+                      style={{
+                        backgroundColor: 'var(--bg-paper)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-ink)',
+                      }}
+                    >
+                      <CheckCircle2 size={14} style={{ color: 'var(--accent)' }} />
+                      <span>Use This Model</span>
+                    </button>
                   )}
 
                   <button
@@ -806,8 +982,7 @@ export const OcrModelManagerView: React.FC = () => {
                     <RefreshCw size={13} className={loadingInspect ? 'animate-spin' : ''} />
                   </button>
 
-                  {!hasCustomFolder &&
-                    inspection &&
+                  {inspection &&
                     inspection.installedBytes > 0 &&
                     !isDownloadingThis &&
                     (confirmDeleteId === spec.id ? (
@@ -859,15 +1034,20 @@ export const OcrModelManagerView: React.FC = () => {
               <div>
                 <button
                   type="button"
-                  onClick={() => setFilesExpanded((v) => !v)}
+                  onClick={() =>
+                    setExpandedManifests((prev) => ({
+                      ...prev,
+                      [spec.id]: !isManifestOpen,
+                    }))
+                  }
                   className="w-full px-5 sm:px-6 py-3 flex items-center justify-between text-xs font-medium cursor-pointer transition-opacity hover:opacity-85"
                   style={{ color: 'var(--text-muted)' }}
                 >
                   <span>Model File Manifest ({spec.files.length} files)</span>
-                  {filesExpanded ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                  {isManifestOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
                 </button>
 
-                {filesExpanded && (
+                {isManifestOpen && (
                   <div
                     className="border-t divide-y"
                     style={{ borderColor: 'var(--border-subtle)' }}

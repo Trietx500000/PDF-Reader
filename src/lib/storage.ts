@@ -1009,6 +1009,81 @@ export async function clearSearchStorage(): Promise<void> {
   await invokeTauri('clear_search_index', {});
 }
 
+export interface StoredOcrPage {
+  spans: Array<{
+    text: string;
+    confidence: number;
+    xPct: number;
+    yPct: number;
+    widthPct: number;
+    heightPct: number;
+  }>;
+  plainText: string;
+}
+
+const memOcrPages = new Map<string, StoredOcrPage>();
+
+export async function saveOcrPage(
+  docHash: string,
+  pageNum: number,
+  spans: StoredOcrPage['spans'],
+  plainText: string
+): Promise<void> {
+  const key = `${docHash}:${pageNum}`;
+  memOcrPages.set(key, { spans, plainText });
+  if (isTauriRuntime()) {
+    await invokeTauri('save_ocr_page', {
+      docHash,
+      pageNum,
+      spansJson: JSON.stringify(spans),
+      plainText,
+    });
+  }
+}
+
+export async function loadOcrPage(
+  docHash: string,
+  pageNum: number
+): Promise<StoredOcrPage | null> {
+  const key = `${docHash}:${pageNum}`;
+  const cached = memOcrPages.get(key);
+  if (cached) return cached;
+  if (isTauriRuntime()) {
+    const row = await invokeTauri<{
+      pageNum: number;
+      spansJson: string;
+      plainText: string;
+    } | null>('load_ocr_page', { docHash, pageNum });
+    if (row) {
+      try {
+        const parsed = JSON.parse(row.spansJson) as StoredOcrPage['spans'];
+        const entry = { spans: Array.isArray(parsed) ? parsed : [], plainText: row.plainText };
+        memOcrPages.set(key, entry);
+        return entry;
+      } catch {
+        return { spans: [], plainText: row.plainText };
+      }
+    }
+  }
+  return null;
+}
+
+export async function listOcrPageNums(docHash: string): Promise<number[]> {
+  if (isTauriRuntime()) {
+    const nums = await invokeTauri<number[]>('list_ocr_page_nums', { docHash });
+    if (Array.isArray(nums)) return nums;
+  }
+  const prefix = `${docHash}:`;
+  const result: number[] = [];
+  for (const key of memOcrPages.keys()) {
+    if (key.startsWith(prefix)) {
+      const n = parseInt(key.slice(prefix.length), 10);
+      if (Number.isFinite(n)) result.push(n);
+    }
+  }
+  return result.sort((a, b) => a - b);
+}
+
 export async function fetchStorageStats(): Promise<StorageBreakdown | null> {
   return await invokeTauri<StorageBreakdown>('get_storage_stats', {});
 }

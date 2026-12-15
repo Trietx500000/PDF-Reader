@@ -22,7 +22,14 @@ import type {
 } from '@/types/folio';
 import { pdfEngine, type TextLayerSpan } from '@/lib/pdfEngine';
 import { computePageFilterStyle } from '@/lib/themes';
-import { prepareMixTexImagePayload, recognizeFormulaLatex } from '@/lib/ocrModels';
+import {
+  ocrSpansToTextLayerSpans,
+  prepareMixTexImagePayload,
+  preparePageTextImagePayload,
+  recognizeFormulaLatex,
+  recognizePageText,
+} from '@/lib/ocrModels';
+import { loadOcrPage } from '@/lib/storage';
 import { renderLatexOnly } from '@/lib/mathRender';
 import { resolveTextFontFamily } from '@/lib/textFonts';
 import { useFolioStore } from '@/store/useFolioStore';
@@ -227,7 +234,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
     height: number;
   } | null>(null);
   const [dragBox, setDragBox] = useState<{
-    kind: 'whiteout' | 'peek' | 'ocr-math';
+    kind: 'whiteout' | 'peek' | 'ocr-math' | 'ocr-text';
     startX: number;
     startY: number;
     curX: number;
@@ -305,8 +312,19 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
             if (cancelled) return;
             void pdfEngine
               .getTextItems(docHash, pdfPageNum)
-              .then((spans) => {
-                if (!cancelled) setTextSpans(spans);
+              .then(async (spans) => {
+                if (cancelled) return;
+                if (spans.length > 0) {
+                  setTextSpans(spans);
+                  return;
+                }
+                const cachedOcr = await loadOcrPage(docHash, pdfPageNum).catch(() => null);
+                if (cancelled) return;
+                if (cachedOcr && cachedOcr.spans.length > 0) {
+                  setTextSpans(ocrSpansToTextLayerSpans(cachedOcr.spans));
+                } else {
+                  setTextSpans([]);
+                }
               })
               .catch(() => {
                 if (!cancelled) setTextSpans([]);
@@ -331,6 +349,25 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
     shouldRenderFull,
     onPageAspectRatio,
   ]);
+
+  useEffect(() => {
+    if (entryKind !== 'pdf') return;
+    const pdfPageNum = entryPdfPageIndex + 1;
+    const onOcrUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ docHash?: string; pageNum?: number }>).detail;
+      if (detail?.docHash === docHash && detail?.pageNum === pdfPageNum) {
+        void loadOcrPage(docHash, pdfPageNum)
+          .then((cached) => {
+            if (cached && cached.spans.length > 0) {
+              setTextSpans(ocrSpansToTextLayerSpans(cached.spans));
+            }
+          })
+          .catch(() => {});
+      }
+    };
+    window.addEventListener('folio://ocr-page-updated', onOcrUpdated);
+    return () => window.removeEventListener('folio://ocr-page-updated', onOcrUpdated);
+  }, [docHash, entryKind, entryPdfPageIndex]);
 
   const highlights = overlays?.highlights ?? EMPTY_HIGHLIGHTS;
   const strokes = overlays?.strokes ?? EMPTY_STROKES;
@@ -479,6 +516,14 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
       e.stopPropagation();
       e.currentTarget.setPointerCapture(e.pointerId);
       setDragBox({ kind: 'ocr-math', startX: nx, startY: ny, curX: nx, curY: ny });
+      return;
+    }
+
+    if (editTool === 'ocr-text') {
+      e.preventDefault();
+      e.stopPropagation();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setDragBox({ kind: 'ocr-text', startX: nx, startY: ny, curX: nx, curY: ny });
       return;
     }
 
@@ -680,6 +725,55 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
           }
         }
       }
+    } else if (dragBox.kind === 'ocr-text') {
+      if (w <= 0.02 || h <= 0.015) {
+        showToast('Drag a larger box over the text region');
+      } else if (!canvasRef.current || canvasRef.current.width <= 0 || canvasRef.current.height <= 0) {
+        showToast('Switch to a rendered PDF page to scan text');
+      } else {
+        const c = canvasRef.current;
+        const sx = Math.max(0, Math.round(x * c.width));
+        const sy = Math.max(0, Math.round(y * c.height));
+        const sw = Math.max(20, Math.min(c.width - sx, Math.round(w * c.width)));
+        const sh = Math.max(20, Math.min(c.height - sy, Math.round(h * c.height)));
+        const crop = document.createElement('canvas');
+        crop.width = sw;
+        crop.height = sh;
+        const cctx = crop.getContext('2d');
+        if (cctx) {
+          cctx.drawImage(c, sx, sy, sw, sh, 0, 0, sw, sh);
+          try {
+            const prepared = preparePageTextImagePayload(crop, 1280);
+            setOcrScanningBox({ x, y, width: w, height: h });
+            void recognizePageText({
+              prepared,
+              modelId: preferences.activeTextOcrModelId ?? 'ppocr-en-lite',
+              customModelDir: preferences.ocrCustomModelPath,
+              customRuntimePath: preferences.ocrCustomRuntimePath,
+              endpointUrl: preferences.ocrLocalEndpointUrl,
+            })
+              .then((res) => {
+                if (!res.plainText.trim()) {
+                  showToast('No recognizable text found in selection');
+                  return;
+                }
+                if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                  void navigator.clipboard.writeText(res.plainText).catch(() => {});
+                }
+                showToast(`Extracted ${res.spans.length} lines (${res.elapsedMs}ms) — copied`);
+              })
+              .catch((err) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                showToast(msg || 'Text OCR failed');
+              })
+              .finally(() => {
+                setOcrScanningBox(null);
+              });
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Unable to prepare text crop');
+          }
+        }
+      }
     }
     setDragBox(null);
   };
@@ -739,7 +833,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
               ? 'crosshair'
               : mode === 'edit' && (editTool === 'text' || editTool === 'math' || editTool === 'stamp')
               ? 'text'
-              : mode === 'edit' && (editTool === 'whiteout' || editTool === 'ocr-math')
+              : mode === 'edit' && (editTool === 'whiteout' || editTool === 'ocr-math' || editTool === 'ocr-text')
               ? 'crosshair'
               : 'default',
         }}
@@ -1082,11 +1176,15 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
               width: `${Math.abs(dragBox.curX - dragBox.startX) * 100}%`,
               height: `${Math.abs(dragBox.curY - dragBox.startY) * 100}%`,
               borderColor:
-                dragBox.kind === 'peek' || dragBox.kind === 'ocr-math'
+                dragBox.kind === 'peek' ||
+                dragBox.kind === 'ocr-math' ||
+                dragBox.kind === 'ocr-text'
                   ? 'var(--accent)'
                   : 'var(--text-muted)',
               backgroundColor:
-                dragBox.kind === 'peek' || dragBox.kind === 'ocr-math'
+                dragBox.kind === 'peek' ||
+                dragBox.kind === 'ocr-math' ||
+                dragBox.kind === 'ocr-text'
                   ? 'color-mix(in srgb, var(--accent) 14%, transparent)'
                   : 'rgba(255,255,255,0.65)',
             }}

@@ -15,8 +15,11 @@ use tar::Archive;
 use tauri::{AppHandle, Emitter, Manager};
 use zip::ZipArchive;
 
-pub const MIXTEX_INPUT_HEIGHT: usize = 400;
-pub const MIXTEX_INPUT_WIDTH: usize = 500;
+// Swin-tiny (patch_size=4, window_size=7, 4 stages -> stride=32) requires
+// spatial dimensions divisible by 32 * 7 = 224 in this ONNX export.
+pub const MIXTEX_INPUT_HEIGHT: usize = 448;
+pub const MIXTEX_INPUT_WIDTH: usize = 448;
+const SWIN_ALIGNMENT: usize = 224;
 const ORT_RELEASE_VERSION: &str = "1.20.1";
 const MAX_LOCAL_MAX_TOKENS: usize = 296;
 
@@ -58,8 +61,39 @@ struct LoadedMixTex {
 
 #[derive(Default)]
 struct OcrEngineInner {
-    env: Option<(PathBuf, ort::environment::Environment)>,
     loaded: Option<LoadedMixTex>,
+}
+
+static SHARED_ORT_ENV: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
+
+pub fn with_ort_env<F, R>(runtime_path: &Path, f: F) -> Result<R, String>
+where
+    F: FnOnce(&ort::environment::Environment) -> Result<R, String>,
+{
+    let mut env_guard = SHARED_ORT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    if env_guard.is_none() {
+        let env = ort::init_from(runtime_path)
+            .map_err(|e| format!("Failed loading ONNX Runtime ({}): {}", runtime_path.display(), e))?
+            .with_name("folio-ocr")
+            .build()
+            .map_err(|e| format!("Failed initializing ONNX Runtime environment: {}", e))?;
+        *env_guard = Some(env);
+    }
+    f(env_guard.as_ref().expect("env initialized"))
+}
+
+pub fn build_ort_session(
+    env: &ort::environment::Environment,
+    model_path: &Path,
+) -> Result<Session, String> {
+    let mut builder = Session::builder(env)
+        .map_err(|e| format!("Failed creating ONNX session builder: {}", e))?;
+    builder = builder
+        .with_intra_threads(4)
+        .map_err(|e| format!("Failed configuring ONNX intra threads: {}", e))?;
+    builder
+        .commit_from_file(model_path)
+        .map_err(|e| format!("Failed loading ONNX model ({}): {}", model_path.display(), e))
 }
 
 #[derive(Clone, Default)]
@@ -88,7 +122,7 @@ fn gpt2_bytes_to_unicode() -> HashMap<char, u8> {
         }
     }
     let mut map = HashMap::with_capacity(256);
-    for (b, c_code) in bs.into_iter().zip(cs.into_iter()) {
+    for (b, c_code) in bs.into_iter().zip(cs) {
         if let Some(ch) = char::from_u32(c_code) {
             map.insert(ch, b);
         }
@@ -434,44 +468,28 @@ fn run_endpoint_ocr(endpoint_url: &str, png_base64: &str, max_tokens: usize) -> 
     Ok(latex)
 }
 
-fn build_ort_session(env: &ort::environment::Environment, model_path: &Path) -> Result<Session, String> {
-    let mut builder = Session::builder(env)
-        .map_err(|e| format!("Failed creating ONNX session builder: {}", e))?;
-    builder = builder
-        .with_intra_threads(4)
-        .map_err(|e| format!("Failed configuring ONNX intra threads: {}", e))?;
-    builder
-        .commit_from_file(model_path)
-        .map_err(|e| format!("Failed loading ONNX model ({}): {}", model_path.display(), e))
-}
-
 fn run_mixtex_inference(
     state: &OcrEngineState,
     model_dir: &Path,
     runtime_path: &Path,
     nchw: Vec<f32>,
+    height: usize,
+    width: usize,
     max_tokens: usize,
 ) -> Result<(String, usize), String> {
     let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.env.is_none() {
-        let env = ort::init_from(runtime_path)
-            .map_err(|e| format!("Failed loading ONNX Runtime ({}): {}", runtime_path.display(), e))?
-            .with_name("folio-mixtex")
-            .build()
-            .map_err(|e| format!("Failed initializing ONNX Runtime environment: {}", e))?;
-        guard.env = Some((runtime_path.to_path_buf(), env));
-    }
-
     let needs_reload = match guard.loaded.as_ref() {
         Some(loaded) => loaded.model_dir != model_dir || loaded.runtime_path != runtime_path,
         None => true,
     };
 
     if needs_reload {
-        let env = &guard.env.as_ref().expect("env initialized").1;
-        let encoder = build_ort_session(env, &model_dir.join("encoder_model.onnx"))?;
-        let decoder = build_ort_session(env, &model_dir.join("decoder_model.onnx"))?;
-        let tokenizer = MixTexTokenizer::from_model_dir(model_dir)?;
+        let (encoder, decoder, tokenizer) = with_ort_env(runtime_path, |env| {
+            let encoder = build_ort_session(env, &model_dir.join("encoder_model.onnx"))?;
+            let decoder = build_ort_session(env, &model_dir.join("decoder_model.onnx"))?;
+            let tokenizer = MixTexTokenizer::from_model_dir(model_dir)?;
+            Ok((encoder, decoder, tokenizer))
+        })?;
         guard.loaded = Some(LoadedMixTex {
             model_dir: model_dir.to_path_buf(),
             runtime_path: runtime_path.to_path_buf(),
@@ -489,11 +507,8 @@ fn run_mixtex_inference(
         .map(|i| i.name().to_string())
         .unwrap_or_else(|| "pixel_values".to_string());
 
-    let enc_tensor = Tensor::from_array((
-        [1usize, 3, MIXTEX_INPUT_HEIGHT, MIXTEX_INPUT_WIDTH],
-        nchw,
-    ))
-    .map_err(|e| format!("Failed creating encoder tensor: {}", e))?;
+    let enc_tensor = Tensor::from_array(([1usize, 3, height, width], nchw))
+        .map_err(|e| format!("Failed creating encoder tensor: {}", e))?;
 
     let enc_outputs = loaded
         .encoder
@@ -804,10 +819,16 @@ pub async fn recognize_formula_latex(
     }
 
     // Priority 2: local MixTeX ONNX inference via dynamic ONNX Runtime
-    if req.width != MIXTEX_INPUT_WIDTH || req.height != MIXTEX_INPUT_HEIGHT {
+    if req.width == 0
+        || req.height == 0
+        || req.width > 896
+        || req.height > 896
+        || !req.width.is_multiple_of(SWIN_ALIGNMENT)
+        || !req.height.is_multiple_of(SWIN_ALIGNMENT)
+    {
         return Err(format!(
-            "MixTeX input crop must be {}x{} (received {}x{})",
-            MIXTEX_INPUT_WIDTH, MIXTEX_INPUT_HEIGHT, req.width, req.height
+            "MixTeX input crop dimensions must be multiples of {} (recommended {}x{}, received {}x{})",
+            SWIN_ALIGNMENT, MIXTEX_INPUT_WIDTH, MIXTEX_INPUT_HEIGHT, req.width, req.height
         ));
     }
     let _ = get_model_spec(&req.model_id)?;
@@ -826,9 +847,19 @@ pub async fn recognize_formula_latex(
 
     let rgba = decode_base64_str(&req.rgba_base64)?;
     let nchw = rgba_to_mixtex_nchw(&rgba, req.width, req.height)?;
+    let req_height = req.height;
+    let req_width = req.width;
     let shared_state = engine_state.inner().clone();
     let (latex, token_count) = tauri::async_runtime::spawn_blocking(move || {
-        run_mixtex_inference(&shared_state, &model_dir, &runtime_path, nchw, max_tokens)
+        run_mixtex_inference(
+            &shared_state,
+            &model_dir,
+            &runtime_path,
+            nchw,
+            req_height,
+            req_width,
+            max_tokens,
+        )
     })
     .await
     .map_err(|e| format!("MixTeX inference task failed: {}", e))??;

@@ -33,6 +33,7 @@ export type EditToolId =
   | 'text'
   | 'math'
   | 'ocr-math'
+  | 'ocr-text'
   | 'pen'
   | 'stamp'
   | 'whiteout'
@@ -257,6 +258,7 @@ export interface AppPreferences {
   autoHideTopBarInRead: boolean;
   autoHideBottomToolbar: boolean;
   activeOcrModelId: string | null;
+  activeTextOcrModelId: string | null;
   ocrCustomModelPath: string | null;
   ocrCustomRuntimePath: string | null;
   ocrMaxTokens: number;

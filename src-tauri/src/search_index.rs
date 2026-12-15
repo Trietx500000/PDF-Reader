@@ -138,10 +138,8 @@ pub fn search_fts(db_path: &Path, query: &str, limit: usize) -> Result<Vec<Searc
         .map_err(|e| e.to_string())?;
 
     let mut hits = Vec::new();
-    for item in rows {
-        if let Ok(hit) = item {
-            hits.push(hit);
-        }
+    for hit in rows.flatten() {
+        hits.push(hit);
     }
     Ok(hits)
 }

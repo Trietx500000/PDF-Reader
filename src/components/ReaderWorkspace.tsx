@@ -10,6 +10,7 @@ import { StudyToolbar } from '@/components/StudyToolbar';
 import { EditToolbar } from '@/components/EditToolbar';
 import { FormulaPeekCard } from '@/components/FormulaPeekCard';
 import { PageOrganizerModal } from '@/components/PageOrganizerModal';
+import { BatchOcrModal } from '@/components/BatchOcrModal';
 import { MobileBottomBar } from '@/components/MobileBottomBar';
 
 const ExportOptionsModal = React.lazy(() =>
@@ -82,6 +83,7 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
   const showToast = useFolioStore((s) => s.showToast);
 
   const [pinPeekMode, setPinPeekMode] = useState(false);
+  const [batchOcrOpen, setBatchOcrOpen] = useState(false);
   const viewportScrollToPageRef = useRef<
     ((pageNum: number, behavior?: ScrollBehavior) => void) | null
   >(null);
@@ -240,6 +242,7 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
         onExportPdf={handleExportPdf}
         exporting={false}
         onJumpToPage={jumpToPage}
+        onOpenBatchOcr={() => setBatchOcrOpen(true)}
       />
 
       <div className="flex-1 flex min-h-0 overflow-hidden relative">
@@ -293,6 +296,16 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
       ))}
 
       <PageOrganizerModal docHash={activeDocHash} pageEntries={pageEntries} />
+
+      <BatchOcrModal
+        open={batchOcrOpen}
+        docHash={activeDocHash}
+        docTitle={meta.title}
+        collection={meta.collection}
+        pageCount={meta.pageCount || pageEntries.length}
+        currentPage={currentVisual}
+        onClose={() => setBatchOcrOpen(false)}
+      />
       {exportModalOpen && sidecar && (
         <Suspense fallback={null}>
           <ExportOptionsModal

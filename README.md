@@ -1,6 +1,6 @@
 # Folio — Warm Tactile Academic PDF Reader, Study & Homework Studio
 
-Folio (**v1.6.1**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
+Folio (**v1.7.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
 
 ---
 
@@ -24,6 +24,8 @@ Folio (**v1.6.1**) is a cross-platform (Windows, macOS, Linux, Android APK, and 
 - **10,000+ Page Virtualized Reading:** Continuous scroll mounts only the ~5–9 pages near the viewport (`O(log N)` prefix-sum layout), serves large PDFs to PDF.js through byte-range reads from Rust instead of loading whole files into the WebView, and keeps your exact page when zooming or resizing.
 - **SQLite Workspace Storage & Backups:** Desktop data lives in a WAL `workspace.db` (library, settings, per-page annotation deltas, content-addressed assets) with atomic sidecar writes, zero-copy linking of local PDFs (or optional copy-into-Folio), OPFS chunked storage on web, and full-workspace `.zip` backup / restore plus duplicate pruning in **Settings → Library, Storage & Backup**.
 - **Formula → LaTeX OCR (MixTeX):** Manage the local MixTeX ONNX model in the **OCR Model Manager** (resumable SHA-256-verified download, custom folder, optional self-hosted HTTP endpoint). Use the **Scan Math** tool in Edit mode, or the **LaTeX** button on a Formula Peek card, to turn a formula image into an editable KaTeX math note. Inference runs offline on CPU through a dynamically loaded ONNX Runtime that Folio can download for you.
+- **Book & Scanned-PDF Text OCR:** PDFs made of photos or scans of book pages become selectable, copyable, highlightable, and searchable. Use **Scan Text** in the top bar to OCR the current page, a page range, or all image-only pages (with progress and stop), or the **Scan Text** box tool in Edit mode to copy text from a region. Results persist in `workspace.db` and feed full-book search. English (PP-OCR Lite) is the default model.
+- **Browsable OCR Model Manager:** Search and filter a catalog of OCR models by task (Book & Document Text vs Math & Formulas), language, and size — English (Lite / High Accuracy), Latin/European, Chinese + English, Korean, Cyrillic, Arabic, Greek, Hindi, and MixTeX — with resumable verified downloads, custom folders, per-category active model, and one shared ONNX Runtime.
 - **Installable PWA & Zero-Android-Studio Mobile Support:** Built-in `vite-plugin-pwa` Warm Washi manifest (`#F5F2EA`, `display: "standalone"`, Workbox offline precaching + Google Fonts runtime caching), mobile safe-area inset layout (`env(safe-area-inset-top/bottom)`), mobile window-control hiding, and automated GitHub Actions `.apk` builds.
 
 ---
@@ -117,14 +119,27 @@ bun run tauri android build -- --apk
 - **CI (`.github/workflows/ci.yml`):** Runs `audit:paths`, `bun test`, `bun run build` (`tsc --noEmit && vite build`), and `cargo test` across Ubuntu (`ubuntu-22.04`), Windows (`windows-latest`), and macOS (`macos-latest`) on every push and PR to `main`.
 - **Desktop Release Installers (`.github/workflows/release.yml`):** Builds Windows (`.msi`, `-setup.exe`), macOS Universal Apple Silicon + Intel (`.dmg`, `.app.tar.gz`), and Linux (`.deb`, `.rpm`, `.AppImage`), and publishes them to GitHub Releases on `v*` tags (supporting optional Apple/Tauri signing secrets when present):
   ```bash
-  git tag -a v1.6.1 -m "Folio v1.6.1"
-  git push origin v1.6.1
+  git tag -a v1.7.0 -m "Folio v1.7.0"
+  git push origin v1.7.0
   ```
   Or run **Release Desktop Installers -> Run workflow** manually to build and upload installer workflow artifacts.
 
 ---
 
 ## Release Notes
+
+### v1.7.0
+
+**Added**
+- **Book & scanned-PDF text OCR:** New `ocr_text.rs` pipeline (contrast stretching, text-box detection, line recognition with CTC decoding) runs PP-OCR ONNX models through the shared ONNX Runtime. OCR text and boxes are stored in a new `doc_ocr_pages` table, shown as a selectable text layer on image-only pages, and indexed for search.
+- **Scan Text tools:** Top-bar **Scan Text** opens a batch modal (current page, page range, or all image-only pages) with progress and stop; the Edit-mode **Scan Text** tool copies text from a dragged region.
+- **Browsable OCR Model Manager:** Search, category tabs, installed-only filter, language/size badges, per-category active model (English Lite is the default book model), and a catalog of English, Latin, Chinese + English, Korean, Cyrillic, Arabic, Greek, and Hindi models.
+- **Custom folder downloads:** Download, resume, repair, and delete models directly in a custom model folder (delete only removes the model's own files).
+
+**Fixed**
+- **Resumable model downloads:** Cancelling now keeps the `.part` file, and downloads resume with HTTP Range requests; partial files count toward progress.
+- **MixTeX encoder shape error:** Input size changed to 448×448 (a multiple of the Swin window alignment) to fix the `Reshape` failure.
+- **Clippy cleanups** across the Rust backend.
 
 ### v1.6.1
 
@@ -221,7 +236,7 @@ bun run tauri android build -- --apk
 │   └── types/            # TypeScript schema for sidecars, fonts & preferences
 ├── src-tauri/
 │   ├── src/              # Tauri v2 backend (lib.rs, pdf_native.rs, pdf_store.rs, search_index.rs,
-│   │                     # workspace_db.rs, ocr_models.rs, ocr_engine.rs)
+│   │                     # workspace_db.rs, ocr_models.rs, ocr_engine.rs, ocr_text.rs)
 │   ├── Cargo.toml        # Rust crate config (rusqlite bundled, tauri plugins)
 │   └── tauri.conf.json   # Tauri v2 cross-platform app & bundle config
 ├── tests/                # Unit test suites (bun test: security, encryption, exporter, toolbar, store, search, storage, fonts, math XSS)

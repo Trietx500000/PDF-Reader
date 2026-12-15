@@ -8,10 +8,18 @@ export interface OcrModelFileSpec {
   required: boolean;
 }
 
+export type OcrModelCategory = 'text' | 'math';
+export type OcrModelTier = 'light' | 'accurate';
+
 export interface OcrModelSpec {
   id: string;
   displayName: string;
   repoId: string;
+  category: OcrModelCategory;
+  languageTag: string;
+  tier: OcrModelTier;
+  description: string;
+  recommended: boolean;
   totalBytes: number;
   files: OcrModelFileSpec[];
 }
@@ -66,6 +74,11 @@ export const MIXTEX_ONNX_SPEC: OcrModelSpec = {
   id: 'mixtex-onnx',
   displayName: 'MixTeX ZhEn LaTeX-OCR (ONNX)',
   repoId: 'malsuryc/MixTex-ZhEn-Latex-OCR-onnx',
+  category: 'math',
+  languageTag: 'LaTeX + Math (EN/ZH)',
+  tier: 'accurate',
+  description: 'Converts cropped equations, fractions, and symbols into editable LaTeX.',
+  recommended: true,
   totalBytes: 427_835_689,
   files: [
     {
@@ -148,14 +161,217 @@ export const MIXTEX_ONNX_SPEC: OcrModelSpec = {
   ],
 };
 
-export const FALLBACK_OCR_MODELS: OcrModelSpec[] = [MIXTEX_ONNX_SPEC];
+const PADDLE_BASE_URL = 'https://huggingface.co/monkt/paddleocr-onnx/resolve/main';
+const DET_V3 = {
+  path: 'detection/v3/det.onnx',
+  bytes: 2_429_873,
+  sha256: 'ee40e80071ba3a320d4efda75f3e22047a7d049e9bf7bcaaf9daea23fc21b935',
+};
+const DET_V5 = {
+  path: 'detection/v5/det.onnx',
+  bytes: 88_030_804,
+  sha256: '61824840edf6e74581898930b8091b1b2318f4b2705a2e8a40ad3de7ac480133',
+};
+
+function makePaddleSpec(opts: {
+  id: string;
+  displayName: string;
+  languageTag: string;
+  tier: OcrModelTier;
+  description: string;
+  recommended?: boolean;
+  det: typeof DET_V3;
+  langFolder: string;
+  recBytes: number;
+  recSha256: string;
+  dictBytes: number;
+}): OcrModelSpec {
+  const files: OcrModelFileSpec[] = [
+    {
+      name: 'det.onnx',
+      url: `${PADDLE_BASE_URL}/${opts.det.path}`,
+      expectedBytes: opts.det.bytes,
+      sha256: opts.det.sha256,
+      required: true,
+    },
+    {
+      name: 'rec.onnx',
+      url: `${PADDLE_BASE_URL}/languages/${opts.langFolder}/rec.onnx`,
+      expectedBytes: opts.recBytes,
+      sha256: opts.recSha256,
+      required: true,
+    },
+    {
+      name: 'dict.txt',
+      url: `${PADDLE_BASE_URL}/languages/${opts.langFolder}/dict.txt`,
+      expectedBytes: opts.dictBytes,
+      sha256: null,
+      required: true,
+    },
+  ];
+  return {
+    id: opts.id,
+    displayName: opts.displayName,
+    repoId: 'monkt/paddleocr-onnx',
+    category: 'text',
+    languageTag: opts.languageTag,
+    tier: opts.tier,
+    description: opts.description,
+    recommended: Boolean(opts.recommended),
+    totalBytes: files.reduce((acc, f) => acc + f.expectedBytes, 0),
+    files,
+  };
+}
+
+export const FALLBACK_OCR_MODELS: OcrModelSpec[] = [
+  makePaddleSpec({
+    id: 'ppocr-en-lite',
+    displayName: 'English Book & Document OCR (Lite)',
+    languageTag: 'English',
+    tier: 'light',
+    description: 'Default fast offline scanner for English printed books, handouts, and phone photos.',
+    recommended: true,
+    det: DET_V3,
+    langFolder: 'english',
+    recBytes: 7_830_888,
+    recSha256: '4e16deb22c4da6468bdca539b2cd3c8687825538b67109177c47d359ab994cd7',
+    dictBytes: 1_416,
+  }),
+  makePaddleSpec({
+    id: 'ppocr-en-v5',
+    displayName: 'English Book & Document OCR (High Accuracy)',
+    languageTag: 'English',
+    tier: 'accurate',
+    description: 'PP-OCRv5 detector for dense two-column textbooks, small footnotes, and skewed scans.',
+    det: DET_V5,
+    langFolder: 'english',
+    recBytes: 7_830_888,
+    recSha256: '4e16deb22c4da6468bdca539b2cd3c8687825538b67109177c47d359ab994cd7',
+    dictBytes: 1_416,
+  }),
+  makePaddleSpec({
+    id: 'ppocr-latin-lite',
+    displayName: 'Latin & European Languages OCR (Lite)',
+    languageTag: 'Latin / European',
+    tier: 'light',
+    description: 'Supports accented Latin scripts (French, German, Spanish, Portuguese, Vietnamese, etc.).',
+    det: DET_V3,
+    langFolder: 'latin',
+    recBytes: 7_862_832,
+    recSha256: '614ffc2d6d3902d360fad7f1b0dd455ee45e877069d14c4e51a99dc4ef144409',
+    dictBytes: 1_634,
+  }),
+  makePaddleSpec({
+    id: 'ppocr-cjk-v5',
+    displayName: 'Chinese + English Book OCR (High Accuracy)',
+    languageTag: 'Chinese + English',
+    tier: 'accurate',
+    description: 'Bilingual Chinese and English document recognition with PP-OCRv5 detector.',
+    det: DET_V5,
+    langFolder: 'chinese',
+    recBytes: 84_468_836,
+    recSha256: '26fa4f47060f58e25962b9af6beaee05c8182b90e026c4ecc6db165d9dfdc38a',
+    dictBytes: 74_012,
+  }),
+  makePaddleSpec({
+    id: 'ppocr-korean-lite',
+    displayName: 'Korean + English Book OCR (Lite)',
+    languageTag: 'Korean + English',
+    tier: 'light',
+    description: 'Lightweight Hangul and English recognition for scanned Korean books and notes.',
+    det: DET_V3,
+    langFolder: 'korean',
+    recBytes: 13_401_252,
+    recSha256: '322f140154c820fcb83c3d24cfe42c9ec70dd1a1834163306a7338136e4f1eaa',
+    dictBytes: 47_451,
+  }),
+  makePaddleSpec({
+    id: 'ppocr-eslav-lite',
+    displayName: 'Cyrillic / East Slavic OCR (Lite)',
+    languageTag: 'Cyrillic / Slavic',
+    tier: 'light',
+    description: 'Lightweight Cyrillic book and document OCR.',
+    det: DET_V3,
+    langFolder: 'eslav',
+    recBytes: 7_870_092,
+    recSha256: 'dc6bf0e855247decce214ba6dae5bc135fa0ad725a5918a7fcfb59fad6c9cdee',
+    dictBytes: 1_663,
+  }),
+  makePaddleSpec({
+    id: 'ppocr-arabic-lite',
+    displayName: 'Arabic Script OCR (Lite)',
+    languageTag: 'Arabic',
+    tier: 'light',
+    description: 'Lightweight Arabic script recognition for scanned texts.',
+    det: DET_V3,
+    langFolder: 'arabic',
+    recBytes: 8_978_664,
+    recSha256: '7982d371612785238fd99080cff36354deaec84fdc6ff7da9c82af4243fa0c9a',
+    dictBytes: 405,
+  }),
+  makePaddleSpec({
+    id: 'ppocr-greek-lite',
+    displayName: 'Greek Script OCR (Lite)',
+    languageTag: 'Greek',
+    tier: 'light',
+    description: 'Lightweight Greek document and academic text recognition.',
+    det: DET_V3,
+    langFolder: 'greek',
+    recBytes: 7_791_200,
+    recSha256: '13373f736dbb229e96945fc41c2573403d91503b0775c7b7294839e0c5f3a7a3',
+    dictBytes: 1_103,
+  }),
+  makePaddleSpec({
+    id: 'ppocr-hindi-lite',
+    displayName: 'Hindi / Devanagari OCR (Lite)',
+    languageTag: 'Hindi / Devanagari',
+    tier: 'light',
+    description: 'Lightweight Devanagari text recognition for scanned books.',
+    det: DET_V3,
+    langFolder: 'hindi',
+    recBytes: 8_980_224,
+    recSha256: '43df175fa3c877fbf7bcc4e5bd1e203e24ec450cd3ea96c9e802c86e39a4d4cf',
+    dictBytes: 508,
+  }),
+  MIXTEX_ONNX_SPEC,
+];
+
+export function filterOcrCatalog(
+  catalog: OcrModelSpec[],
+  opts: {
+    category: 'all' | OcrModelCategory;
+    query: string;
+    installedOnly?: boolean;
+    inspectionById?: Record<string, OcrModelInspection>;
+  }
+): OcrModelSpec[] {
+  const q = opts.query.trim().toLowerCase();
+  return catalog.filter((spec) => {
+    if (opts.category !== 'all' && spec.category !== opts.category) {
+      return false;
+    }
+    if (opts.installedOnly && opts.inspectionById) {
+      if (opts.inspectionById[spec.id]?.status !== 'installed') {
+        return false;
+      }
+    }
+    if (!q) return true;
+    return (
+      spec.displayName.toLowerCase().includes(q) ||
+      spec.languageTag.toLowerCase().includes(q) ||
+      spec.description.toLowerCase().includes(q) ||
+      spec.id.toLowerCase().includes(q) ||
+      spec.repoId.toLowerCase().includes(q)
+    );
+  });
+}
 
 export const OCR_MODEL_METADATA: Record<string, OcrModelCatalogMeta> = {
   'mixtex-onnx': {
     description:
       'Lightweight formula-to-LaTeX ONNX model supporting inline math, display equations, and mixed English/Chinese academic text.',
     architecture: 'Swin Vision Encoder + Transformer Decoder (ONNX)',
-    inputSize: '400 x 500 px',
+    inputSize: '448 x 448 px',
     languages: 'LaTeX Math, English, Chinese',
     defaultMaxTokens: 296,
     sourceUrl: 'https://huggingface.co/malsuryc/MixTex-ZhEn-Latex-OCR-onnx',
@@ -293,12 +509,18 @@ export async function inspectOcrModel(params: {
   });
 }
 
-export async function downloadOcrModel(modelId: string): Promise<OcrModelInspection> {
+export async function downloadOcrModel(
+  modelId: string,
+  customDir?: string | null
+): Promise<OcrModelInspection> {
   if (!isTauriRuntime()) {
     throw new Error('Model downloads require the native Folio desktop or Android app.');
   }
   const { invoke } = await import('@tauri-apps/api/core');
-  return await invoke<OcrModelInspection>('download_ocr_model', { modelId });
+  return await invoke<OcrModelInspection>('download_ocr_model', {
+    modelId,
+    customDir: customDir ?? null,
+  });
 }
 
 export async function cancelOcrModelDownload(): Promise<boolean> {
@@ -307,10 +529,16 @@ export async function cancelOcrModelDownload(): Promise<boolean> {
   return await invoke<boolean>('cancel_ocr_model_download');
 }
 
-export async function deleteOcrModel(modelId: string): Promise<void> {
+export async function deleteOcrModel(
+  modelId: string,
+  customDir?: string | null
+): Promise<void> {
   if (!isTauriRuntime()) return;
   const { invoke } = await import('@tauri-apps/api/core');
-  await invoke('delete_ocr_model', { modelId });
+  await invoke('delete_ocr_model', {
+    modelId,
+    customDir: customDir ?? null,
+  });
 }
 
 export async function listenOcrDownloadProgress(
@@ -334,8 +562,8 @@ export async function pickLocalModelFolder(): Promise<string | null> {
   return typeof selected === 'string' ? selected : null;
 }
 
-export const MIXTEX_INPUT_WIDTH = 500;
-export const MIXTEX_INPUT_HEIGHT = 400;
+export const MIXTEX_INPUT_WIDTH = 448;
+export const MIXTEX_INPUT_HEIGHT = 448;
 
 export interface OcrRuntimeStatus {
   runtimeFound: boolean;
@@ -377,8 +605,8 @@ export function uint8ToBase64(bytes: Uint8Array): string {
 }
 
 /**
- * Renders a cropped formula canvas or image onto an opaque white 500x400 RGB surface
- * matching MixTeX's ViTImageProcessor input dimensions without aspect-ratio squashing.
+ * Renders a cropped formula canvas or image onto an opaque white 448x448 RGB surface
+ * (multiple of Swin stride 32 * window_size 7 = 224) without aspect-ratio squashing.
  */
 export function prepareMixTexImagePayload(
   source: HTMLCanvasElement | HTMLImageElement
@@ -574,6 +802,186 @@ export async function recognizeFormulaLatex(params: {
       customRuntimePath: params.customRuntimePath ?? null,
       endpointUrl: endpoint || null,
       maxTokens: params.maxTokens ?? 296,
+    },
+  });
+}
+
+export interface TextOcrSpan {
+  text: string;
+  confidence: number;
+  xPct: number;
+  yPct: number;
+  widthPct: number;
+  heightPct: number;
+}
+
+export function ocrSpansToTextLayerSpans(spans: TextOcrSpan[]): {
+  str: string;
+  xPct: number;
+  yPct: number;
+  widthPct: number;
+  heightPct: number;
+  fontSizePct: number;
+  angleDeg: number;
+}[] {
+  return spans.map((sp) => ({
+    str: sp.text,
+    xPct: sp.xPct,
+    yPct: sp.yPct,
+    widthPct: sp.widthPct,
+    heightPct: sp.heightPct,
+    fontSizePct: Math.max(1.2, sp.heightPct * 0.85),
+    angleDeg: 0,
+  }));
+}
+
+export function parseOcrPageRange(raw: string, maxPages: number): number[] {
+  if (maxPages < 1) return [];
+  const pages = new Set<number>();
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const dash = trimmed.indexOf('-');
+    if (dash > 0) {
+      const start = parseInt(trimmed.slice(0, dash).trim(), 10);
+      const end = parseInt(trimmed.slice(dash + 1).trim(), 10);
+      if (Number.isFinite(start) && Number.isFinite(end)) {
+        const lo = Math.max(1, Math.min(start, end));
+        const hi = Math.min(maxPages, Math.max(start, end));
+        for (let p = lo; p <= hi; p += 1) {
+          pages.add(p);
+        }
+      }
+    } else {
+      const single = parseInt(trimmed, 10);
+      if (Number.isFinite(single) && single >= 1 && single <= maxPages) {
+        pages.add(single);
+      }
+    }
+  }
+  return Array.from(pages).sort((a, b) => a - b);
+}
+
+export interface PageTextOcrResult {
+  spans: TextOcrSpan[];
+  plainText: string;
+  source: string;
+  elapsedMs: number;
+}
+
+export interface PreparedPageTextImage {
+  rgbaBase64: string;
+  pngBase64: string;
+  width: number;
+  height: number;
+}
+
+/**
+ * Scales a full-page or cropped book-photo canvas cleanly (max 1280px longest edge)
+ * onto an opaque white background for PP-OCR detection and recognition.
+ */
+export function preparePageTextImagePayload(
+  source: HTMLCanvasElement,
+  maxEdge = 1280
+): PreparedPageTextImage {
+  if (source.width <= 0 || source.height <= 0) {
+    throw new Error('Cannot run text OCR on an empty page canvas.');
+  }
+  const scale = Math.min(1, maxEdge / Math.max(source.width, source.height));
+  const width = Math.max(32, Math.round(source.width * scale));
+  const height = Math.max(32, Math.round(source.height * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Could not acquire 2D canvas context for text OCR.');
+  }
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, width, height);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, 0, 0, width, height);
+
+  const imageData = ctx.getImageData(0, 0, width, height);
+  const rgbaBase64 = uint8ToBase64(new Uint8Array(imageData.data.buffer));
+  const dataUrl = canvas.toDataURL('image/png');
+  const commaIdx = dataUrl.indexOf(',');
+  const pngBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+
+  return { rgbaBase64, pngBase64, width, height };
+}
+
+export async function recognizePageText(params: {
+  prepared: PreparedPageTextImage;
+  modelId: string;
+  customModelDir?: string | null;
+  customRuntimePath?: string | null;
+  endpointUrl?: string | null;
+}): Promise<PageTextOcrResult> {
+  const endpoint = (params.endpointUrl ?? '').trim();
+  if (!isTauriRuntime()) {
+    if (!endpoint) {
+      throw new Error(
+        'Offline Book Text OCR runs in the Folio desktop/native app. Configure a local HTTP endpoint in OCR Model Manager to test in browser preview.'
+      );
+    }
+    const validation = validateLocalEndpointUrl(endpoint);
+    if (!validation.valid || !validation.normalized) {
+      throw new Error(validation.error ?? 'Invalid OCR endpoint URL.');
+    }
+    const started = performance.now();
+    const res = await fetch(validation.normalized, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        image: `data:image/png;base64,${params.prepared.pngBase64}`,
+        mode: 'document_text',
+        model: params.modelId,
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`OCR endpoint returned HTTP ${res.status}`);
+    }
+    const raw = await res.text();
+    let plainText = raw.trim();
+    let spans: TextOcrSpan[] = [];
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (typeof parsed.plainText === 'string') plainText = parsed.plainText.trim();
+      else if (typeof parsed.text === 'string') plainText = parsed.text.trim();
+      if (Array.isArray(parsed.spans)) {
+        spans = parsed.spans as TextOcrSpan[];
+      }
+    } catch {
+      // Plain text response
+    }
+    if (!plainText && spans.length === 0) {
+      throw new Error('OCR endpoint returned no recognizable text.');
+    }
+    if (spans.length === 0 && plainText) {
+      spans = [{ text: plainText, confidence: 1, xPct: 5, yPct: 5, widthPct: 90, heightPct: 6 }];
+    }
+    return {
+      spans,
+      plainText: plainText || spans.map((s) => s.text).join('\n'),
+      source: 'endpoint',
+      elapsedMs: Math.round(performance.now() - started),
+    };
+  }
+
+  const { invoke } = await import('@tauri-apps/api/core');
+  return await invoke<PageTextOcrResult>('recognize_page_text', {
+    req: {
+      rgbaBase64: params.prepared.rgbaBase64,
+      width: params.prepared.width,
+      height: params.prepared.height,
+      pngBase64: params.prepared.pngBase64,
+      modelId: params.modelId,
+      customModelDir: params.customModelDir ?? null,
+      customRuntimePath: params.customRuntimePath ?? null,
+      endpointUrl: endpoint || null,
     },
   });
 }

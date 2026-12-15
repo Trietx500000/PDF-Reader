@@ -10,8 +10,8 @@ import type { EditToolId } from '@/types/folio';
 
 describe('MixTeX OCR inference client & preprocessing', () => {
   test('MixTeX input dimensions and default runtime preferences match model config', () => {
-    expect(MIXTEX_INPUT_WIDTH).toBe(500);
-    expect(MIXTEX_INPUT_HEIGHT).toBe(400);
+    expect(MIXTEX_INPUT_WIDTH).toBe(448);
+    expect(MIXTEX_INPUT_HEIGHT).toBe(448);
     expect(DEFAULT_PREFERENCES.ocrCustomRuntimePath).toBeNull();
     const scanTool: EditToolId = 'ocr-math';
     expect(scanTool).toBe('ocr-math');

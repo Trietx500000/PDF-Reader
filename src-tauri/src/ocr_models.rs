@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +24,11 @@ pub struct OcrModelSpec {
     pub id: String,
     pub display_name: String,
     pub repo_id: String,
+    pub category: String, // "text" | "math"
+    pub language_tag: String,
+    pub tier: String, // "light" | "accurate"
+    pub description: String,
+    pub recommended: bool,
     pub total_bytes: u64,
     pub files: Vec<OcrModelFileSpec>,
 }
@@ -169,17 +174,227 @@ pub fn mixtex_onnx_spec() -> OcrModelSpec {
         id: "mixtex-onnx".to_string(),
         display_name: "MixTeX ZhEn LaTeX-OCR (ONNX)".to_string(),
         repo_id: "malsuryc/MixTex-ZhEn-Latex-OCR-onnx".to_string(),
+        category: "math".to_string(),
+        language_tag: "LaTeX + Math (EN/ZH)".to_string(),
+        tier: "accurate".to_string(),
+        description: "Converts cropped equations, fractions, and symbols into editable LaTeX."
+            .to_string(),
+        recommended: true,
         total_bytes,
         files,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn paddle_ocr_spec(
+    id: &str,
+    display_name: &str,
+    language_tag: &str,
+    tier: &str,
+    description: &str,
+    recommended: bool,
+    det_path: &str,
+    det_bytes: u64,
+    det_sha256: &str,
+    lang_folder: &str,
+    rec_bytes: u64,
+    rec_sha256: &str,
+    dict_bytes: u64,
+) -> OcrModelSpec {
+    const BASE: &str = "https://huggingface.co/monkt/paddleocr-onnx/resolve/main";
+    let files = vec![
+        OcrModelFileSpec {
+            name: "det.onnx".to_string(),
+            url: format!("{}/{}", BASE, det_path),
+            expected_bytes: det_bytes,
+            sha256: Some(det_sha256.to_string()),
+            required: true,
+        },
+        OcrModelFileSpec {
+            name: "rec.onnx".to_string(),
+            url: format!("{}/languages/{}/rec.onnx", BASE, lang_folder),
+            expected_bytes: rec_bytes,
+            sha256: Some(rec_sha256.to_string()),
+            required: true,
+        },
+        OcrModelFileSpec {
+            name: "dict.txt".to_string(),
+            url: format!("{}/languages/{}/dict.txt", BASE, lang_folder),
+            expected_bytes: dict_bytes,
+            sha256: None,
+            required: true,
+        },
+    ];
+    let total_bytes = files.iter().map(|f| f.expected_bytes).sum();
+    OcrModelSpec {
+        id: id.to_string(),
+        display_name: display_name.to_string(),
+        repo_id: "monkt/paddleocr-onnx".to_string(),
+        category: "text".to_string(),
+        language_tag: language_tag.to_string(),
+        tier: tier.to_string(),
+        description: description.to_string(),
+        recommended,
+        total_bytes,
+        files,
+    }
+}
+
+pub fn all_ocr_model_specs() -> Vec<OcrModelSpec> {
+    const DET_V3: &str = "detection/v3/det.onnx";
+    const DET_V3_BYTES: u64 = 2_429_873;
+    const DET_V3_SHA: &str = "ee40e80071ba3a320d4efda75f3e22047a7d049e9bf7bcaaf9daea23fc21b935";
+
+    const DET_V5: &str = "detection/v5/det.onnx";
+    const DET_V5_BYTES: u64 = 88_030_804;
+    const DET_V5_SHA: &str = "61824840edf6e74581898930b8091b1b2318f4b2705a2e8a40ad3de7ac480133";
+
+    vec![
+        paddle_ocr_spec(
+            "ppocr-en-lite",
+            "English Book & Document OCR (Lite)",
+            "English",
+            "light",
+            "Default fast offline scanner for English printed books, handouts, and phone photos.",
+            true,
+            DET_V3,
+            DET_V3_BYTES,
+            DET_V3_SHA,
+            "english",
+            7_830_888,
+            "4e16deb22c4da6468bdca539b2cd3c8687825538b67109177c47d359ab994cd7",
+            1_416,
+        ),
+        paddle_ocr_spec(
+            "ppocr-en-v5",
+            "English Book & Document OCR (High Accuracy)",
+            "English",
+            "accurate",
+            "PP-OCRv5 detector for dense two-column textbooks, small footnotes, and skewed scans.",
+            false,
+            DET_V5,
+            DET_V5_BYTES,
+            DET_V5_SHA,
+            "english",
+            7_830_888,
+            "4e16deb22c4da6468bdca539b2cd3c8687825538b67109177c47d359ab994cd7",
+            1_416,
+        ),
+        paddle_ocr_spec(
+            "ppocr-latin-lite",
+            "Latin & European Languages OCR (Lite)",
+            "Latin / European",
+            "light",
+            "Supports accented Latin scripts (French, German, Spanish, Portuguese, Vietnamese, etc.).",
+            false,
+            DET_V3,
+            DET_V3_BYTES,
+            DET_V3_SHA,
+            "latin",
+            7_862_832,
+            "614ffc2d6d3902d360fad7f1b0dd455ee45e877069d14c4e51a99dc4ef144409",
+            1_634,
+        ),
+        paddle_ocr_spec(
+            "ppocr-cjk-v5",
+            "Chinese + English Book OCR (High Accuracy)",
+            "Chinese + English",
+            "accurate",
+            "Bilingual Chinese and English document recognition with PP-OCRv5 detector.",
+            false,
+            DET_V5,
+            DET_V5_BYTES,
+            DET_V5_SHA,
+            "chinese",
+            84_468_836,
+            "26fa4f47060f58e25962b9af6beaee05c8182b90e026c4ecc6db165d9dfdc38a",
+            74_012,
+        ),
+        paddle_ocr_spec(
+            "ppocr-korean-lite",
+            "Korean + English Book OCR (Lite)",
+            "Korean + English",
+            "light",
+            "Lightweight Hangul and English recognition for scanned Korean books and notes.",
+            false,
+            DET_V3,
+            DET_V3_BYTES,
+            DET_V3_SHA,
+            "korean",
+            13_401_252,
+            "322f140154c820fcb83c3d24cfe42c9ec70dd1a1834163306a7338136e4f1eaa",
+            47_451,
+        ),
+        paddle_ocr_spec(
+            "ppocr-eslav-lite",
+            "Cyrillic / East Slavic OCR (Lite)",
+            "Cyrillic / Slavic",
+            "light",
+            "Lightweight Cyrillic book and document OCR.",
+            false,
+            DET_V3,
+            DET_V3_BYTES,
+            DET_V3_SHA,
+            "eslav",
+            7_870_092,
+            "dc6bf0e855247decce214ba6dae5bc135fa0ad725a5918a7fcfb59fad6c9cdee",
+            1_663,
+        ),
+        paddle_ocr_spec(
+            "ppocr-arabic-lite",
+            "Arabic Script OCR (Lite)",
+            "Arabic",
+            "light",
+            "Lightweight Arabic script recognition for scanned texts.",
+            false,
+            DET_V3,
+            DET_V3_BYTES,
+            DET_V3_SHA,
+            "arabic",
+            8_978_664,
+            "7982d371612785238fd99080cff36354deaec84fdc6ff7da9c82af4243fa0c9a",
+            405,
+        ),
+        paddle_ocr_spec(
+            "ppocr-greek-lite",
+            "Greek Script OCR (Lite)",
+            "Greek",
+            "light",
+            "Lightweight Greek document and academic text recognition.",
+            false,
+            DET_V3,
+            DET_V3_BYTES,
+            DET_V3_SHA,
+            "greek",
+            7_791_200,
+            "13373f736dbb229e96945fc41c2573403d91503b0775c7b7294839e0c5f3a7a3",
+            1_103,
+        ),
+        paddle_ocr_spec(
+            "ppocr-hindi-lite",
+            "Hindi / Devanagari OCR (Lite)",
+            "Hindi / Devanagari",
+            "light",
+            "Lightweight Devanagari text recognition for scanned books.",
+            false,
+            DET_V3,
+            DET_V3_BYTES,
+            DET_V3_SHA,
+            "hindi",
+            8_980_224,
+            "43df175fa3c877fbf7bcc4e5bd1e203e24ec450cd3ea96c9e802c86e39a4d4cf",
+            508,
+        ),
+        mixtex_onnx_spec(),
+    ]
+}
+
 pub fn get_model_spec(model_id: &str) -> Result<OcrModelSpec, String> {
     validate_model_id(model_id)?;
-    match model_id {
-        "mixtex-onnx" => Ok(mixtex_onnx_spec()),
-        _ => Err(format!("Unsupported OCR model id: {}", model_id)),
-    }
+    all_ocr_model_specs()
+        .into_iter()
+        .find(|m| m.id == model_id)
+        .ok_or_else(|| format!("Unsupported OCR model id: {}", model_id))
 }
 
 pub fn validate_model_id(model_id: &str) -> Result<(), String> {
@@ -271,8 +486,18 @@ pub fn inspect_model_directory(
         if exists {
             any_exists = true;
             installed_bytes = installed_bytes.saturating_add(size_bytes);
-        } else if f.required {
-            missing_required = true;
+        } else {
+            let part_path = dir.join(format!("{}.part", f.name));
+            if let Ok(part_meta) = fs::metadata(&part_path) {
+                if part_meta.is_file() && part_meta.len() > 0 {
+                    any_exists = true;
+                    installed_bytes =
+                        installed_bytes.saturating_add(part_meta.len().min(f.expected_bytes));
+                }
+            }
+            if f.required {
+                missing_required = true;
+            }
         }
 
         let checksum_ok = if exists && verify_checksums {
@@ -299,10 +524,9 @@ pub fn inspect_model_directory(
             }
         } else if exists {
             // Lightweight check when verify_checksums is false: verify expected size for large binaries
-            if f.sha256.is_some() && size_bytes != f.expected_bytes {
-                corrupt = true;
-                Some(false)
-            } else if size_bytes == 0 && f.required {
+            if (f.sha256.is_some() && size_bytes != f.expected_bytes)
+                || (size_bytes == 0 && f.required)
+            {
                 corrupt = true;
                 Some(false)
             } else {
@@ -349,9 +573,28 @@ pub fn delete_model_directory(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub fn delete_model_files_only(spec: &OcrModelSpec, dir: &Path) -> Result<(), String> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for f in &spec.files {
+        validate_model_filename(&f.name)?;
+        let target = dir.join(&f.name);
+        if target.exists() {
+            fs::remove_file(&target)
+                .map_err(|e| format!("Failed to remove {}: {}", f.name, e))?;
+        }
+        let part = dir.join(format!("{}.part", f.name));
+        if part.exists() {
+            let _ = fs::remove_file(&part);
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn get_ocr_model_catalog() -> Vec<OcrModelSpec> {
-    vec![mixtex_onnx_spec()]
+    all_ocr_model_specs()
 }
 
 #[tauri::command]
@@ -371,10 +614,19 @@ pub fn inspect_ocr_model(
 }
 
 #[tauri::command]
-pub fn delete_ocr_model(app: AppHandle, model_id: String) -> Result<(), String> {
-    let _ = get_model_spec(&model_id)?;
-    let dir = resolve_model_dir(&app, &model_id, None)?;
-    delete_model_directory(&dir)
+pub fn delete_ocr_model(
+    app: AppHandle,
+    model_id: String,
+    custom_dir: Option<String>,
+) -> Result<(), String> {
+    let spec = get_model_spec(&model_id)?;
+    let trimmed_custom = custom_dir.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let dir = resolve_model_dir(&app, &model_id, trimmed_custom)?;
+    if trimmed_custom.is_some() {
+        delete_model_files_only(&spec, &dir)
+    } else {
+        delete_model_directory(&dir)
+    }
 }
 
 #[tauri::command]
@@ -391,10 +643,11 @@ pub fn cancel_ocr_model_download(state: tauri::State<'_, OcrDownloadState>) -> b
 pub async fn download_ocr_model(
     app: AppHandle,
     model_id: String,
+    custom_dir: Option<String>,
     state: tauri::State<'_, OcrDownloadState>,
 ) -> Result<OcrModelInspection, String> {
     let spec = get_model_spec(&model_id)?;
-    let dir = resolve_model_dir(&app, &model_id, None)?;
+    let dir = resolve_model_dir(&app, &model_id, custom_dir.as_deref())?;
 
     if state
         .active
@@ -461,59 +714,72 @@ pub async fn download_ocr_model(
             }
 
             let part_path = dir.join(format!("{}.part", file_spec.name));
-            let resp = agent
-                .get(&file_spec.url)
-                .set("User-Agent", "Folio-PDF-Studio/1.5")
-                .call()
-                .map_err(|e| format!("Failed downloading {}: {}", file_spec.name, e))?;
+            let mut existing_bytes: u64 = match fs::metadata(&part_path) {
+                Ok(m) if m.is_file() => {
+                    let len = m.len();
+                    if len > file_spec.expected_bytes && file_spec.expected_bytes > 0 {
+                        let _ = fs::remove_file(&part_path);
+                        0
+                    } else {
+                        len
+                    }
+                }
+                _ => 0,
+            };
 
-            let content_len = resp
-                .header("Content-Length")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(file_spec.expected_bytes);
+            let mut file_written: u64 = existing_bytes;
+            let mut content_len: u64 = file_spec.expected_bytes;
 
-            let mut reader = resp.into_reader();
-            let mut out = File::create(&part_path)
-                .map_err(|e| format!("Failed creating {}: {}", file_spec.name, e))?;
-
-            let mut buf = [0u8; 65_536];
-            let mut file_written: u64 = 0;
-            let mut last_emitted: u64 = 0;
-
-            loop {
-                if cancel_flag.load(Ordering::SeqCst) {
-                    drop(out);
-                    let _ = fs::remove_file(&part_path);
-                    let _ = app_clone.emit(
-                        "folio://ocr-download-progress",
-                        OcrDownloadProgressEvent {
-                            model_id: spec.id.clone(),
-                            file_name: file_spec.name.clone(),
-                            file_index: idx,
-                            file_count,
-                            file_downloaded_bytes: file_written,
-                            file_total_bytes: content_len,
-                            total_downloaded_bytes: completed_before.saturating_add(file_written),
-                            total_expected_bytes: total_expected,
-                            phase: "cancelled".to_string(),
-                            message: Some("Download cancelled".to_string()),
-                        },
-                    );
-                    return Err("Download cancelled".to_string());
+            // If .part already holds all expected bytes, verify and finalize directly
+            if !(existing_bytes > 0 && existing_bytes == file_spec.expected_bytes) {
+                let mut req = agent
+                    .get(&file_spec.url)
+                    .set("User-Agent", "Folio-PDF-Studio/1.6");
+                if existing_bytes > 0 {
+                    req = req.set("Range", &format!("bytes={}-", existing_bytes));
                 }
 
-                let n = reader
-                    .read(&mut buf)
-                    .map_err(|e| format!("Stream read failed for {}: {}", file_spec.name, e))?;
-                if n == 0 {
-                    break;
-                }
-                out.write_all(&buf[..n])
-                    .map_err(|e| format!("Disk write failed for {}: {}", file_spec.name, e))?;
-                file_written = file_written.saturating_add(n as u64);
+                let resp = match req.call() {
+                    Ok(r) => r,
+                    Err(ureq::Error::Status(416, _)) => {
+                        let _ = fs::remove_file(&part_path);
+                        existing_bytes = 0;
+                        agent
+                            .get(&file_spec.url)
+                            .set("User-Agent", "Folio-PDF-Studio/1.6")
+                            .call()
+                            .map_err(|e| format!("Failed downloading {}: {}", file_spec.name, e))?
+                    }
+                    Err(e) => return Err(format!("Failed downloading {}: {}", file_spec.name, e)),
+                };
 
-                if file_written.saturating_sub(last_emitted) >= 262_144 || file_written == content_len {
-                    last_emitted = file_written;
+                let is_partial = resp.status() == 206 && existing_bytes > 0;
+                let resp_len = resp
+                    .header("Content-Length")
+                    .and_then(|s| s.parse::<u64>().ok());
+
+                let (mut out, start_offset, total_for_file) = if is_partial {
+                    let file = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&part_path)
+                        .map_err(|e| format!("Failed opening {}: {}", file_spec.name, e))?;
+                    let total = resp_len
+                        .map(|rem| existing_bytes.saturating_add(rem))
+                        .unwrap_or(file_spec.expected_bytes);
+                    (file, existing_bytes, total)
+                } else {
+                    let file = File::create(&part_path)
+                        .map_err(|e| format!("Failed creating {}: {}", file_spec.name, e))?;
+                    let total = resp_len.unwrap_or(file_spec.expected_bytes);
+                    (file, 0u64, total)
+                };
+
+                file_written = start_offset;
+                content_len = total_for_file;
+                let mut last_emitted: u64 = start_offset;
+
+                if start_offset > 0 {
                     let _ = app_clone.emit(
                         "folio://ocr-download-progress",
                         OcrDownloadProgressEvent {
@@ -526,13 +792,71 @@ pub async fn download_ocr_model(
                             total_downloaded_bytes: completed_before.saturating_add(file_written),
                             total_expected_bytes: total_expected,
                             phase: "downloading".to_string(),
-                            message: None,
+                            message: Some(format!("Resuming {}", file_spec.name)),
                         },
                     );
                 }
+
+                let mut reader = resp.into_reader();
+                let mut buf = [0u8; 65_536];
+
+                loop {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        let _ = out.flush();
+                        drop(out);
+                        // Keep .part on disk so the user can resume later
+                        let _ = app_clone.emit(
+                            "folio://ocr-download-progress",
+                            OcrDownloadProgressEvent {
+                                model_id: spec.id.clone(),
+                                file_name: file_spec.name.clone(),
+                                file_index: idx,
+                                file_count,
+                                file_downloaded_bytes: file_written,
+                                file_total_bytes: content_len,
+                                total_downloaded_bytes: completed_before.saturating_add(file_written),
+                                total_expected_bytes: total_expected,
+                                phase: "cancelled".to_string(),
+                                message: Some("Download paused — partial file kept for resume".to_string()),
+                            },
+                        );
+                        return Err("Download cancelled".to_string());
+                    }
+
+                    let n = reader
+                        .read(&mut buf)
+                        .map_err(|e| format!("Stream read failed for {}: {}", file_spec.name, e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.write_all(&buf[..n])
+                        .map_err(|e| format!("Disk write failed for {}: {}", file_spec.name, e))?;
+                    file_written = file_written.saturating_add(n as u64);
+
+                    if file_written.saturating_sub(last_emitted) >= 262_144
+                        || file_written == content_len
+                    {
+                        last_emitted = file_written;
+                        let _ = app_clone.emit(
+                            "folio://ocr-download-progress",
+                            OcrDownloadProgressEvent {
+                                model_id: spec.id.clone(),
+                                file_name: file_spec.name.clone(),
+                                file_index: idx,
+                                file_count,
+                                file_downloaded_bytes: file_written,
+                                file_total_bytes: content_len,
+                                total_downloaded_bytes: completed_before.saturating_add(file_written),
+                                total_expected_bytes: total_expected,
+                                phase: "downloading".to_string(),
+                                message: None,
+                            },
+                        );
+                    }
+                }
+                out.flush().map_err(|e| e.to_string())?;
+                drop(out);
             }
-            out.flush().map_err(|e| e.to_string())?;
-            drop(out);
 
             if let Some(expected_hash) = &file_spec.sha256 {
                 let _ = app_clone.emit(
@@ -632,6 +956,11 @@ mod tests {
             id: "test-ocr".to_string(),
             display_name: "Test OCR".to_string(),
             repo_id: "local/test".to_string(),
+            category: "math".to_string(),
+            language_tag: "Math".to_string(),
+            tier: "accurate".to_string(),
+            description: "Test".to_string(),
+            recommended: false,
             total_bytes: small_bytes.len() as u64 + 12,
             files: vec![
                 OcrModelFileSpec {
@@ -653,6 +982,12 @@ mod tests {
 
         assert_eq!(inspect_model_directory(&spec, &dir, true).status, "not_installed");
 
+        // Write a .part file for the first file -> partial status & counts .part bytes
+        fs::write(dir.join("encoder_model.onnx.part"), b"partial-12").unwrap();
+        let part_insp = inspect_model_directory(&spec, &dir, true);
+        assert_eq!(part_insp.status, "partial");
+        assert_eq!(part_insp.installed_bytes, 10);
+
         // Write only one required file -> partial
         fs::write(dir.join("encoder_model.onnx"), small_bytes).unwrap();
         assert_eq!(inspect_model_directory(&spec, &dir, true).status, "partial");
@@ -671,5 +1006,43 @@ mod tests {
 
         delete_model_directory(&dir).unwrap();
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn delete_model_files_only_preserves_unrelated_files_in_custom_folder() {
+        let dir = std::env::temp_dir().join(format!("folio_ocr_custom_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let spec = OcrModelSpec {
+            id: "mixtex-onnx".to_string(),
+            display_name: "Test".to_string(),
+            repo_id: "test/repo".to_string(),
+            category: "math".to_string(),
+            language_tag: "Math".to_string(),
+            tier: "accurate".to_string(),
+            description: "Test".to_string(),
+            recommended: false,
+            total_bytes: 12,
+            files: vec![OcrModelFileSpec {
+                name: "tokenizer.json".to_string(),
+                url: "https://huggingface.co/test/tokenizer.json".to_string(),
+                expected_bytes: 12,
+                sha256: None,
+                required: true,
+            }],
+        };
+
+        fs::write(dir.join("tokenizer.json"), b"{\"ok\":true!}").unwrap();
+        fs::write(dir.join("tokenizer.json.part"), b"partial").unwrap();
+        fs::write(dir.join("user-notes.txt"), b"keep me").unwrap();
+
+        delete_model_files_only(&spec, &dir).unwrap();
+        assert!(dir.exists());
+        assert!(!dir.join("tokenizer.json").exists());
+        assert!(!dir.join("tokenizer.json.part").exists());
+        assert!(dir.join("user-notes.txt").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

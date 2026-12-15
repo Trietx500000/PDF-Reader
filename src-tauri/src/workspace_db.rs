@@ -140,6 +140,14 @@ pub fn init_workspace_db(db_path: &Path) -> Result<(), String> {
             page_json TEXT NOT NULL,
             updated_at INTEGER NOT NULL,
             PRIMARY KEY (doc_hash, page_id)
+         );
+         CREATE TABLE IF NOT EXISTS doc_ocr_pages (
+            doc_hash TEXT NOT NULL,
+            page_num INTEGER NOT NULL,
+            spans_json TEXT NOT NULL,
+            plain_text TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (doc_hash, page_num)
          );",
     )
     .map_err(|e| e.to_string())?;
@@ -217,10 +225,8 @@ pub fn load_bootstrap_in(db_path: &Path) -> Result<WorkspaceBootstrap, String> {
         .query_map([], |r| r.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
     let mut docs = Vec::new();
-    for item in rows {
-        if let Ok(json) = item {
-            docs.push(json);
-        }
+    for json in rows.flatten() {
+        docs.push(json);
     }
 
     Ok(WorkspaceBootstrap {
@@ -289,6 +295,11 @@ pub fn delete_library_doc_in(db_path: &Path, doc_hash: &str) -> Result<(), Strin
         params![doc_hash],
     )
     .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM doc_ocr_pages WHERE doc_hash = ?1",
+        params![doc_hash],
+    )
+    .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -325,10 +336,8 @@ pub fn load_sidecar_in(db_path: &Path, doc_hash: &str) -> Result<Option<SqlSidec
         .map_err(|e| e.to_string())?;
 
     let mut pages = Vec::new();
-    for row in rows {
-        if let Ok(p) = row {
-            pages.push(p);
-        }
+    for p in rows.flatten() {
+        pages.push(p);
     }
 
     Ok(Some(SqlSidecarPayload {
@@ -693,6 +702,136 @@ pub fn get_storage_stats(app: AppHandle) -> Result<StorageBreakdown, String> {
     compute_storage_stats_in(&app_dir)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrPageRecord {
+    pub page_num: u32,
+    pub spans_json: String,
+    pub plain_text: String,
+    pub updated_at: i64,
+}
+
+pub fn save_ocr_page_in(
+    db_path: &Path,
+    doc_hash: &str,
+    page_num: u32,
+    spans_json: &str,
+    plain_text: &str,
+) -> Result<(), String> {
+    validate_doc_hash(doc_hash)?;
+    if page_num == 0 {
+        return Err("Page number must be >= 1".to_string());
+    }
+    init_workspace_db(db_path)?;
+    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = open_conn(db_path)?;
+    conn.execute(
+        "INSERT INTO doc_ocr_pages (doc_hash, page_num, spans_json, plain_text, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(doc_hash, page_num) DO UPDATE SET
+            spans_json = excluded.spans_json,
+            plain_text = excluded.plain_text,
+            updated_at = excluded.updated_at",
+        params![doc_hash, page_num, spans_json, plain_text, now_ms()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn load_ocr_page_in(
+    db_path: &Path,
+    doc_hash: &str,
+    page_num: u32,
+) -> Result<Option<OcrPageRecord>, String> {
+    validate_doc_hash(doc_hash)?;
+    init_workspace_db(db_path)?;
+    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = open_conn(db_path)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT page_num, spans_json, plain_text, updated_at
+             FROM doc_ocr_pages
+             WHERE doc_hash = ?1 AND page_num = ?2",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt
+        .query_map(params![doc_hash, page_num], |row| {
+            Ok(OcrPageRecord {
+                page_num: row.get(0)?,
+                spans_json: row.get(1)?,
+                plain_text: row.get(2)?,
+                updated_at: row.get(3)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    if let Some(res) = rows.next() {
+        return Ok(Some(res.map_err(|e| e.to_string())?));
+    }
+    Ok(None)
+}
+
+pub fn list_ocr_page_nums_in(db_path: &Path, doc_hash: &str) -> Result<Vec<u32>, String> {
+    validate_doc_hash(doc_hash)?;
+    init_workspace_db(db_path)?;
+    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = open_conn(db_path)?;
+    let mut stmt = conn
+        .prepare("SELECT page_num FROM doc_ocr_pages WHERE doc_hash = ?1 ORDER BY page_num ASC")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![doc_hash], |row| row.get::<_, u32>(0))
+        .map_err(|e| e.to_string())?;
+    let mut nums = Vec::new();
+    for p in rows.flatten() {
+        nums.push(p);
+    }
+    Ok(nums)
+}
+
+pub fn delete_doc_ocr_in(db_path: &Path, doc_hash: &str) -> Result<(), String> {
+    validate_doc_hash(doc_hash)?;
+    init_workspace_db(db_path)?;
+    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = open_conn(db_path)?;
+    conn.execute("DELETE FROM doc_ocr_pages WHERE doc_hash = ?1", params![doc_hash])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn save_ocr_page(
+    app: AppHandle,
+    doc_hash: String,
+    page_num: u32,
+    spans_json: String,
+    plain_text: String,
+) -> Result<(), String> {
+    let db = workspace_db_path(&app)?;
+    save_ocr_page_in(&db, &doc_hash, page_num, &spans_json, &plain_text)
+}
+
+#[tauri::command]
+pub fn load_ocr_page(
+    app: AppHandle,
+    doc_hash: String,
+    page_num: u32,
+) -> Result<Option<OcrPageRecord>, String> {
+    let db = workspace_db_path(&app)?;
+    load_ocr_page_in(&db, &doc_hash, page_num)
+}
+
+#[tauri::command]
+pub fn list_ocr_page_nums(app: AppHandle, doc_hash: String) -> Result<Vec<u32>, String> {
+    let db = workspace_db_path(&app)?;
+    list_ocr_page_nums_in(&db, &doc_hash)
+}
+
+#[tauri::command]
+pub fn delete_doc_ocr(app: AppHandle, doc_hash: String) -> Result<(), String> {
+    let db = workspace_db_path(&app)?;
+    delete_doc_ocr_in(&db, &doc_hash)
+}
+
 #[tauri::command]
 pub fn prune_redundant_pdf_copies(app: AppHandle) -> Result<PruneResult, String> {
     let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
@@ -806,6 +945,13 @@ mod tests {
 
         let resolved = resolve_linked_pdf_in(&db, "linkedhash").unwrap().unwrap();
         assert_eq!(resolved.1, 16);
+
+        save_ocr_page_in(&db, "linkedhash", 3, r#"[{"text":"Chapter 1"}]"#, "Chapter 1").unwrap();
+        let ocr = load_ocr_page_in(&db, "linkedhash", 3).unwrap().unwrap();
+        assert_eq!(ocr.plain_text, "Chapter 1");
+        assert_eq!(list_ocr_page_nums_in(&db, "linkedhash").unwrap(), vec![3]);
+        delete_doc_ocr_in(&db, "linkedhash").unwrap();
+        assert!(load_ocr_page_in(&db, "linkedhash", 3).unwrap().is_none());
 
         let _ = fs::remove_dir_all(&root);
     }

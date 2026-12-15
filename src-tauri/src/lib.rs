@@ -1,5 +1,6 @@
 mod ocr_engine;
 mod ocr_models;
+mod ocr_text;
 mod pdf_native;
 mod pdf_store;
 mod search_index;
@@ -9,6 +10,7 @@ use ocr_engine::{
     download_onnx_runtime, get_ocr_runtime_status, recognize_formula_latex, test_ocr_endpoint,
     OcrEngineState,
 };
+use ocr_text::{recognize_page_text, OcrTextEngineState};
 use ocr_models::{
     cancel_ocr_model_download, delete_ocr_model, download_ocr_model, get_ocr_model_catalog,
     inspect_ocr_model, OcrDownloadState,
@@ -19,8 +21,9 @@ use pdf_store::{
     read_pdf_range, PdfIngestState, MAX_DISK_PDF_BYTES,
 };
 use workspace_db::{
-    delete_library_doc_sql, get_storage_stats, init_workspace_db, load_sidecar_sql,
-    load_workspace_bootstrap, prune_redundant_pdf_copies, read_binary_asset, save_kv_setting,
+    delete_doc_ocr, delete_library_doc_sql, get_storage_stats, init_workspace_db,
+    list_ocr_page_nums, load_ocr_page, load_sidecar_sql, load_workspace_bootstrap,
+    prune_redundant_pdf_copies, read_binary_asset, save_kv_setting, save_ocr_page,
     save_sidecar_delta_sql, store_binary_asset, upsert_library_doc_sql, workspace_db_path,
     write_bytes_atomic,
 };
@@ -527,7 +530,7 @@ fn drain_launches_into_approved(
     launch_guard: &mut Vec<QueuedLaunchPdf>,
     approved_guard: &mut HashMap<String, PathBuf>,
 ) -> Vec<LaunchPdfRef> {
-    let queued: Vec<QueuedLaunchPdf> = launch_guard.drain(..).collect();
+    let queued: Vec<QueuedLaunchPdf> = std::mem::take(launch_guard);
     if approved_guard.len() + queued.len() > MAX_APPROVED_HANDLES {
         approved_guard.clear();
     }
@@ -608,6 +611,7 @@ pub fn run() {
         .manage(CloseFlushState(AtomicBool::new(false)))
         .manage(OcrDownloadState::default())
         .manage(OcrEngineState::default())
+        .manage(OcrTextEngineState::default())
         .manage(PdfIngestState::default());
 
     #[cfg(desktop)]
@@ -738,6 +742,11 @@ pub fn run() {
             download_onnx_runtime,
             test_ocr_endpoint,
             recognize_formula_latex,
+            recognize_page_text,
+            save_ocr_page,
+            load_ocr_page,
+            list_ocr_page_nums,
+            delete_doc_ocr,
             begin_pdf_ingest,
             append_pdf_ingest_chunk,
             finish_pdf_ingest,

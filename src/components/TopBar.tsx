@@ -5,6 +5,7 @@ import {
   Download,
   PanelLeft,
   Redo2,
+  ScanText,
   Search,
   Settings,
   Undo2,
@@ -20,6 +21,7 @@ interface TopBarProps {
   onExportPdf: () => void;
   exporting: boolean;
   onJumpToPage: (pageNum: number) => void;
+  onOpenBatchOcr?: () => void;
 }
 
 const MODES: { id: AppMode; label: string }[] = [
@@ -33,6 +35,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onExportPdf,
   exporting,
   onJumpToPage,
+  onOpenBatchOcr,
 }) => {
   const mode = useFolioStore((s) => s.mode);
   const setMode = useFolioStore((s) => s.setMode);
@@ -295,6 +298,20 @@ export const TopBar: React.FC<TopBarProps> = ({
               );
             })}
           </div>
+
+          {onOpenBatchOcr && (
+            <button
+              type="button"
+              onClick={onOpenBatchOcr}
+              className="hidden md:flex h-7 px-2 items-center gap-1 text-xs font-medium folio-radius-ui cursor-pointer hover:bg-black/5 transition-colors"
+              style={{ color: 'var(--text-muted)' }}
+              title="Scan Book / Image PDF Text (OCR)"
+              aria-label="Scan Book Text (OCR)"
+            >
+              <ScanText size={14} />
+              <span className="hidden lg:inline">Scan Text</span>
+            </button>
+          )}
 
           <button
             type="button"
