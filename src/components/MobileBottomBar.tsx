@@ -1,5 +1,5 @@
 import React from 'react';
-import { Download, PenLine, Search, Sigma, Type } from 'lucide-react';
+import { Camera, Download, PenLine, Search, Sigma, Type } from 'lucide-react';
 import type { AppMode, TextBoxItem } from '@/types/folio';
 import { useFolioStore } from '@/store/useFolioStore';
 import { TextStyleControls } from '@/components/TextStyleControls';
@@ -31,6 +31,9 @@ export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({ onExportPdf })
   const comfortOpen = useFolioStore((s) => s.comfortOpen);
   const setComfortOpen = useFolioStore((s) => s.setComfortOpen);
   const openSearch = useFolioStore((s) => s.openSearch);
+  const screenshotMode = useFolioStore((s) => s.screenshotMode);
+  const setScreenshotMode = useFolioStore((s) => s.setScreenshotMode);
+  const showToast = useFolioStore((s) => s.showToast);
 
   const selectedTextBox =
     activeDocHash && selectedElement?.kind === 'text'
@@ -181,6 +184,22 @@ export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({ onExportPdf })
         </div>
 
         <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => {
+              const next = !screenshotMode;
+              setScreenshotMode(next);
+              if (next) showToast('Drag a box on any page to screenshot');
+            }}
+            className="min-w-[40px] h-10 flex items-center justify-center folio-radius-ui cursor-pointer"
+            style={{
+              backgroundColor: screenshotMode ? 'var(--accent)' : 'transparent',
+              color: screenshotMode ? '#FCFBF8' : 'var(--text-muted)',
+            }}
+            aria-label="Screenshot Region"
+          >
+            <Camera size={16} />
+          </button>
           <button
             type="button"
             onClick={() => setComfortOpen(!comfortOpen)}

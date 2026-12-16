@@ -1549,20 +1549,21 @@ export async function buildFlattenedPdfBytes(
   });
 }
 
-async function renderEntryToPngBytes(
+export async function renderEntryToCanvas(
   docHash: string,
   entry: PageEntry,
   visualNum: number,
   totalOutPages: number,
   sidecar: DocumentSidecar,
-  options: PdfExportOptions
-): Promise<Uint8Array> {
+  options: PdfExportOptions,
+  scaleOverride?: number
+): Promise<HTMLCanvasElement> {
   if (typeof document === 'undefined') {
     throw new Error('PNG export requires a browser canvas environment.');
   }
 
   const paperColors = resolvePaperLookColors(options.paperLook, options.preferences);
-  const scale = getRasterScaleForQuality(options.quality);
+  const scale = scaleOverride ?? getRasterScaleForQuality(options.quality);
 
   let baseW = 612;
   let baseH = 792;
@@ -1572,29 +1573,37 @@ async function renderEntryToPngBytes(
     const { pdfEngine } = await import('@/lib/pdfEngine');
     const doc = await pdfEngine.loadDocument(docHash);
     const page = await doc.getPage(entry.pdfPageIndex + 1);
-    const rot = entry.rotation || 0;
-    const vp1 = page.getViewport({ scale: 1, rotation: rot });
-    baseW = vp1.width;
-    baseH = vp1.height;
+    try {
+      const rot = entry.rotation || 0;
+      const vp1 = page.getViewport({ scale: 1, rotation: rot });
+      baseW = vp1.width;
+      baseH = vp1.height;
 
-    const { outW, outH } = computeTargetDimensions(
-      baseW,
-      baseH,
-      options.pageSize,
-      options.orientation
-    );
-    const fitScale = Math.min(outW / baseW, outH / baseH);
-    const renderVp = page.getViewport({ scale: fitScale * scale, rotation: rot });
+      const { outW, outH } = computeTargetDimensions(
+        baseW,
+        baseH,
+        options.pageSize,
+        options.orientation
+      );
+      const fitScale = Math.min(outW / baseW, outH / baseH);
+      const renderVp = page.getViewport({ scale: fitScale * scale, rotation: rot });
 
-    pdfCanvas = document.createElement('canvas');
-    pdfCanvas.width = Math.max(1, Math.round(renderVp.width));
-    pdfCanvas.height = Math.max(1, Math.round(renderVp.height));
-    const pCtx = pdfCanvas.getContext('2d');
-    if (pCtx) {
-      await page.render({ canvasContext: pCtx, viewport: renderVp }).promise;
+      pdfCanvas = document.createElement('canvas');
+      pdfCanvas.width = Math.max(1, Math.round(renderVp.width));
+      pdfCanvas.height = Math.max(1, Math.round(renderVp.height));
+      const pCtx = pdfCanvas.getContext('2d');
+      if (pCtx) {
+        await page.render({ canvasContext: pCtx, viewport: renderVp }).promise;
+      }
+      baseW = outW;
+      baseH = outH;
+    } finally {
+      try {
+        page.cleanup();
+      } catch {
+        // ignore cleanup errors
+      }
     }
-    baseW = outW;
-    baseH = outH;
   } else {
     const rawW = 612;
     const rawH = Math.round(rawW / (entry.insertedPage?.aspectRatio || 0.772));
@@ -1862,6 +1871,25 @@ async function renderEntryToPngBytes(
     ctx.restore();
   }
 
+  return outCanvas;
+}
+
+async function renderEntryToPngBytes(
+  docHash: string,
+  entry: PageEntry,
+  visualNum: number,
+  totalOutPages: number,
+  sidecar: DocumentSidecar,
+  options: PdfExportOptions
+): Promise<Uint8Array> {
+  const outCanvas = await renderEntryToCanvas(
+    docHash,
+    entry,
+    visualNum,
+    totalOutPages,
+    sidecar,
+    options
+  );
   const blob = await new Promise<Blob | null>((resolve) =>
     outCanvas.toBlob((b) => resolve(b), 'image/png')
   );

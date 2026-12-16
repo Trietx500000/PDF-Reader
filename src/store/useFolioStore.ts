@@ -57,6 +57,19 @@ interface ToastMessage {
   text: string;
 }
 
+export interface ScreenshotDraft {
+  docHash: string;
+  pageId: string;
+  visualNum: number;
+  entry: import('@/types/folio').PageEntry;
+  rectNorm: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  };
+}
+
 interface FolioState {
   initialized: boolean;
   screen: AppScreen;
@@ -89,6 +102,8 @@ interface FolioState {
   exportSelectedKeys: string[] | null;
   bookZenMode: boolean;
   hudVisible: boolean;
+  screenshotMode: boolean;
+  screenshotDraft: ScreenshotDraft | null;
   selectedTextBoxId: string | null;
   selectedElement: SelectedElement | null;
   draftTextSnapshots: Record<string, DocumentSidecar>;
@@ -212,6 +227,8 @@ interface FolioState {
   setExportModalOpen: (open: boolean) => void;
   setBookZenMode: (zen: boolean) => void;
   setHudVisible: (visible: boolean) => void;
+  setScreenshotMode: (active: boolean) => void;
+  setScreenshotDraft: (draft: ScreenshotDraft | null) => void;
   setSelectedTextBoxId: (id: string | null) => void;
   setSelectedElement: (el: SelectedElement | null) => void;
   setPendingSearchJump: (jump: { docHash: string; pageNum: number; query: string } | null) => void;
@@ -301,6 +318,8 @@ export const useFolioStore = create<FolioState>((set, get) => ({
   exportSelectedKeys: null,
   bookZenMode: false,
   hudVisible: true,
+  screenshotMode: false,
+  screenshotDraft: null,
   selectedTextBoxId: null,
   selectedElement: null,
   draftTextSnapshots: {},
@@ -1325,6 +1344,16 @@ export const useFolioStore = create<FolioState>((set, get) => ({
     })),
   setBookZenMode: (bookZenMode) => set({ bookZenMode, hudVisible: !bookZenMode }),
   setHudVisible: (hudVisible) => set({ hudVisible }),
+  setScreenshotMode: (screenshotMode) =>
+    set({
+      screenshotMode,
+      ...(screenshotMode ? { screenshotDraft: null } : {}),
+    }),
+  setScreenshotDraft: (screenshotDraft) =>
+    set({
+      screenshotDraft,
+      ...(screenshotDraft ? { screenshotMode: false } : {}),
+    }),
   setSelectedTextBoxId: (selectedTextBoxId) => set({ selectedTextBoxId }),
   setSelectedElement: (selectedElement) =>
     set({

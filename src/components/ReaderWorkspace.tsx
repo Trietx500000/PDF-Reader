@@ -11,6 +11,7 @@ import { EditToolbar } from '@/components/EditToolbar';
 import { FormulaPeekCard } from '@/components/FormulaPeekCard';
 import { PageOrganizerModal } from '@/components/PageOrganizerModal';
 import { BatchOcrModal } from '@/components/BatchOcrModal';
+import { ScreenshotModal } from '@/components/ScreenshotModal';
 import { MobileBottomBar } from '@/components/MobileBottomBar';
 
 const ExportOptionsModal = React.lazy(() =>
@@ -306,6 +307,8 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
         currentPage={currentVisual}
         onClose={() => setBatchOcrOpen(false)}
       />
+
+      <ScreenshotModal />
       {exportModalOpen && sidecar && (
         <Suspense fallback={null}>
           <ExportOptionsModal

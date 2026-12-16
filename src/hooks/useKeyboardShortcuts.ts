@@ -37,6 +37,20 @@ export function useKeyboardShortcuts(handlers: ShortcutHandlers) {
         return;
       }
 
+      // Region Screenshot Mode: Ctrl+Shift+X / Cmd+Shift+X
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.shiftKey &&
+        e.key.toLowerCase() === 'x' &&
+        store.screen === 'reader'
+      ) {
+        e.preventDefault();
+        const next = !store.screenshotMode;
+        store.setScreenshotMode(next);
+        if (next) store.showToast('Drag a box on any page to screenshot');
+        return;
+      }
+
       // Settings: Ctrl+,
       if ((e.ctrlKey || e.metaKey) && e.key === ',') {
         e.preventDefault();
@@ -92,6 +106,8 @@ export function useKeyboardShortcuts(handlers: ShortcutHandlers) {
         store.setAppearanceStudioOpen(false);
         store.setPageOrganizerOpen(false);
         store.setExportModalOpen(false);
+        store.setScreenshotMode(false);
+        store.setScreenshotDraft(null);
         if (store.activeDocHash && store.selectedTextBoxId) {
           store.discardIfEmptyTextBox(store.activeDocHash, store.selectedTextBoxId);
         }

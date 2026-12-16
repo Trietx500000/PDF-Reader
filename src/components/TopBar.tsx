@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   ArrowLeft,
   Bookmark,
+  Camera,
   Download,
   PanelLeft,
   Redo2,
@@ -54,6 +55,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   const setScreen = useFolioStore((s) => s.setScreen);
   const hudVisible = useFolioStore((s) => s.hudVisible);
   const setHudVisible = useFolioStore((s) => s.setHudVisible);
+  const screenshotMode = useFolioStore((s) => s.screenshotMode);
+  const setScreenshotMode = useFolioStore((s) => s.setScreenshotMode);
+  const showToast = useFolioStore((s) => s.showToast);
   const preferences = useFolioStore((s) => s.preferences);
   const undo = useFolioStore((s) => s.undo);
   const redo = useFolioStore((s) => s.redo);
@@ -298,6 +302,26 @@ export const TopBar: React.FC<TopBarProps> = ({
               );
             })}
           </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              const next = !screenshotMode;
+              setScreenshotMode(next);
+              if (next) showToast('Drag a box on any page to screenshot');
+            }}
+            className="hidden md:flex h-7 px-2 items-center gap-1 text-xs font-medium border folio-radius-ui cursor-pointer transition-colors"
+            style={{
+              backgroundColor: screenshotMode ? 'var(--accent)' : 'transparent',
+              borderColor: screenshotMode ? 'var(--accent)' : 'transparent',
+              color: screenshotMode ? '#FCFBF8' : 'var(--text-muted)',
+            }}
+            title="Screenshot Region (Ctrl+Shift+X)"
+            aria-label="Screenshot Region"
+          >
+            <Camera size={14} />
+            <span className="hidden lg:inline">Snip</span>
+          </button>
 
           {onOpenBatchOcr && (
             <button

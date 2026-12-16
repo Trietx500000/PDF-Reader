@@ -1,6 +1,6 @@
 # Folio — Warm Tactile Academic PDF Reader, Study & Homework Studio
 
-Folio (**v1.7.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
+Folio (**v1.8.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
 
 ---
 
@@ -26,6 +26,7 @@ Folio (**v1.7.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and 
 - **Formula → LaTeX OCR (MixTeX):** Manage the local MixTeX ONNX model in the **OCR Model Manager** (resumable SHA-256-verified download, custom folder, optional self-hosted HTTP endpoint). Use the **Scan Math** tool in Edit mode, or the **LaTeX** button on a Formula Peek card, to turn a formula image into an editable KaTeX math note. Inference runs offline on CPU through a dynamically loaded ONNX Runtime that Folio can download for you.
 - **Book & Scanned-PDF Text OCR:** PDFs made of photos or scans of book pages become selectable, copyable, highlightable, and searchable. Use **Scan Text** in the top bar to OCR the current page, a page range, or all image-only pages (with progress and stop), or the **Scan Text** box tool in Edit mode to copy text from a region. Results persist in `workspace.db` and feed full-book search. English (PP-OCR Lite) is the default model.
 - **Browsable OCR Model Manager:** Search and filter a catalog of OCR models by task (Book & Document Text vs Math & Formulas), language, and size — English (Lite / High Accuracy), Latin/European, Chinese + English, Korean, Cyrillic, Arabic, Greek, Hindi, and MixTeX — with resumable verified downloads, custom folders, per-category active model, and one shared ONNX Runtime.
+- **Region Screenshot & Context-Aware Right-Click:** Press `Ctrl+Shift+X` (or use **Snip** in the top bar) and drag a box on any page to capture a crisp 2x / 3x image, with optional annotations and paper look, then copy, save PNG / JPG, pin, paste onto the page, or send to OCR. Right-clicking now works in every mode and adapts to selected text, pasted images, math / text / highlight elements, or an empty page.
 - **Installable PWA & Zero-Android-Studio Mobile Support:** Built-in `vite-plugin-pwa` Warm Washi manifest (`#F5F2EA`, `display: "standalone"`, Workbox offline precaching + Google Fonts runtime caching), mobile safe-area inset layout (`env(safe-area-inset-top/bottom)`), mobile window-control hiding, and automated GitHub Actions `.apk` builds.
 
 ---
@@ -46,6 +47,7 @@ Folio (**v1.7.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and 
 | `I` | Insert blank solution page below current page |
 | `Z` | Toggle Book Zen Mode (Read mode) |
 | `Alt+Drag` | Pin a cropped **Formula Peek** floating card |
+| `Ctrl+Shift+X` / `Cmd+Shift+X` | Toggle **Region Screenshot** mode (drag a box on any page) |
 | `Arrow Keys` / `Shift+Arrow Keys` | Nudge selected canvas element (`2px` / `10px`) |
 | `Ctrl+D` / `Cmd+D` | Duplicate selected canvas element |
 | `Delete` / `Backspace` | Delete selected canvas element |
@@ -119,14 +121,24 @@ bun run tauri android build -- --apk
 - **CI (`.github/workflows/ci.yml`):** Runs `audit:paths`, `bun test`, `bun run build` (`tsc --noEmit && vite build`), and `cargo test` across Ubuntu (`ubuntu-22.04`), Windows (`windows-latest`), and macOS (`macos-latest`) on every push and PR to `main`.
 - **Desktop Release Installers (`.github/workflows/release.yml`):** Builds Windows (`.msi`, `-setup.exe`), macOS Universal Apple Silicon + Intel (`.dmg`, `.app.tar.gz`), and Linux (`.deb`, `.rpm`, `.AppImage`), and publishes them to GitHub Releases on `v*` tags (supporting optional Apple/Tauri signing secrets when present):
   ```bash
-  git tag -a v1.7.0 -m "Folio v1.7.0"
-  git push origin v1.7.0
+  git tag -a v1.8.0 -m "Folio v1.8.0"
+  git push origin v1.8.0
   ```
   Or run **Release Desktop Installers -> Run workflow** manually to build and upload installer workflow artifacts.
 
 ---
 
 ## Release Notes
+
+### v1.8.0
+
+**Added**
+- **Region screenshot & snipping:** New `pdfScreenshot.ts` renders any page region at 2x / 3x through the shared page compositor (`renderEntryToCanvas`), with optional annotation layers and paper look. A preview modal offers copy, save (PNG / JPG), pin as Formula Peek, paste onto the page, and hand-off to Scan Math / Scan Text. Triggered by `Ctrl+Shift+X`, the top-bar **Snip** button, the mobile camera button, or the right-click menu.
+- **Context-aware right-click quick actions:** `CanvasContextMenu` now covers Read, Study, and Edit modes with separate menus for selected text, pasted images, math / text / highlight elements, and empty pages (including *Scan This Page Text*, quick-add text / math / sticky note, bookmark, rotate 90°, insert scratchpad page, and export this page).
+
+**Fixed**
+- **Right-click menu would not close:** Outside-click dismissal now uses a capture-phase listener (plus `Escape`, window blur, and resize), so it closes even when other UI stops event propagation.
+- **PDF.js memory:** Page render helpers now always call `page.cleanup()`.
 
 ### v1.7.0
 
@@ -229,7 +241,7 @@ bun run tauri android build -- --apk
 │   │                     # StudyToolbar, EditToolbar, FloatingBottomTray, TextMiniToolbar, TextStyleControls,
 │   │                     # MobileBottomBar, ScratchpadDrawer, TocSidebar, PageOrganizerModal, ExportOptionsModal, etc.
 │   ├── hooks/            # useKeyboardShortcuts (global shortcuts & canvas nudging)
-│   ├── lib/              # pdfEngine, pdfExporter, pdfEncrypt, zipBuilder, searchEngine, storage,
+│   ├── lib/              # pdfEngine, pdfExporter, pdfScreenshot, pdfEncrypt, zipBuilder, searchEngine, storage,
 │   │                     # fileBridge, fingerprint, textFonts, themes, mathRender, platform, samplePdfs
 │   ├── store/            # Zustand workspace, undo/redo history & preferences store
 │   ├── styles/           # Tailwind v4, KaTeX, tactile stationery CSS tokens & paper templates

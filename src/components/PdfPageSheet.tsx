@@ -189,6 +189,8 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
   const editTool = useFolioStore((s) => s.editTool);
   const activeStamp = useFolioStore((s) => s.activeStamp);
   const preferences = useFolioStore((s) => s.preferences);
+  const screenshotMode = useFolioStore((s) => s.screenshotMode);
+  const setScreenshotDraft = useFolioStore((s) => s.setScreenshotDraft);
   const selectedTextBoxId = useFolioStore((s) => s.selectedTextBoxId);
   const selectedElement = useFolioStore((s) => s.selectedElement);
   const setSelectedElement = useFolioStore((s) => s.setSelectedElement);
@@ -234,7 +236,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
     height: number;
   } | null>(null);
   const [dragBox, setDragBox] = useState<{
-    kind: 'whiteout' | 'peek' | 'ocr-math' | 'ocr-text';
+    kind: 'whiteout' | 'peek' | 'ocr-math' | 'ocr-text' | 'screenshot';
     startX: number;
     startY: number;
     curX: number;
@@ -478,6 +480,15 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
     const rect = sheetRef.current.getBoundingClientRect();
     const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
     const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+
+    // Region Screenshot Mode (works in Read, Study, and Edit modes)
+    if (screenshotMode) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setDragBox({ kind: 'screenshot', startX: nx, startY: ny, curX: nx, curY: ny });
+      return;
+    }
 
     // Alt+Drag or Pin Peek selection
     if (pinPeekMode || e.altKey) {
@@ -774,6 +785,18 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
           }
         }
       }
+    } else if (dragBox.kind === 'screenshot') {
+      if (w <= 0.015 || h <= 0.015) {
+        showToast('Drag a larger box to capture a screenshot');
+      } else {
+        setScreenshotDraft({
+          docHash,
+          pageId,
+          visualNum: visualPageNum,
+          entry,
+          rectNorm: { x, y, width: w, height: h },
+        });
+      }
     }
     setDragBox(null);
   };
@@ -784,7 +807,14 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
     clientY: number
   ) => {
     setSelectedElement(el);
-    setContextMenu({ kind: 'element', x: clientX, y: clientY, element: el });
+    setContextMenu({
+      kind: 'element',
+      x: clientX,
+      y: clientY,
+      element: el,
+      pageId,
+      visualPageNum,
+    });
   };
 
   const searchRects = useMemo(() => {
@@ -803,18 +833,47 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
         onPointerUp={handleSheetPointerUp}
         onMouseUp={handleSheetMouseUp}
         onContextMenu={(e) => {
-          if (mode === 'read') return;
           if (!sheetRef.current) return;
           e.preventDefault();
           const rect = sheetRef.current.getBoundingClientRect();
           const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
           const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+
+          const sel = window.getSelection();
+          const selText = sel?.toString().trim() ?? '';
+          if (sel && selText.length > 0 && sel.rangeCount > 0) {
+            const range = sel.getRangeAt(0);
+            if (sheetRef.current.contains(range.commonAncestorContainer)) {
+              const rects = Array.from(range.getClientRects())
+                .filter((r) => r.width > 1 && r.height > 1)
+                .map((r) => ({
+                  x: Math.max(0, (r.left - rect.left) / Math.max(1, rect.width)),
+                  y: Math.max(0, (r.top - rect.top) / Math.max(1, rect.height)),
+                  width: Math.min(1, r.width / Math.max(1, rect.width)),
+                  height: Math.min(1, r.height / Math.max(1, rect.height)),
+                }));
+              setContextMenu({
+                kind: 'selection',
+                x: e.clientX,
+                y: e.clientY,
+                pageId,
+                pdfPageIndex: entry.pdfPageIndex ?? 0,
+                visualPageNum,
+                text: selText,
+                rects,
+              });
+              return;
+            }
+          }
+
           setContextMenu({
             kind: 'empty',
             x: e.clientX,
             y: e.clientY,
             pageId,
             pdfPageIndex: entry.pdfPageIndex ?? 0,
+            visualPageNum,
+            entry,
             normX: nx,
             normY: ny,
           });
@@ -829,7 +888,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
           height: pageHeightPx,
           backgroundColor: 'var(--bg-paper)',
           cursor:
-            pinPeekMode
+            screenshotMode || pinPeekMode
               ? 'crosshair'
               : mode === 'edit' && (editTool === 'text' || editTool === 'math' || editTool === 'stamp')
               ? 'text'
@@ -1166,7 +1225,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
           />
         ))}
 
-        {/* Drag Preview Box for Whiteout, Formula Peek, or Scan Math */}
+        {/* Drag Preview Box for Whiteout, Formula Peek, OCR, or Screenshot */}
         {dragBox && (
           <div
             className="pointer-events-none absolute z-30 border-2 border-dashed"
@@ -1178,17 +1237,38 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
               borderColor:
                 dragBox.kind === 'peek' ||
                 dragBox.kind === 'ocr-math' ||
-                dragBox.kind === 'ocr-text'
+                dragBox.kind === 'ocr-text' ||
+                dragBox.kind === 'screenshot'
                   ? 'var(--accent)'
                   : 'var(--text-muted)',
               backgroundColor:
-                dragBox.kind === 'peek' ||
-                dragBox.kind === 'ocr-math' ||
-                dragBox.kind === 'ocr-text'
-                  ? 'color-mix(in srgb, var(--accent) 14%, transparent)'
-                  : 'rgba(255,255,255,0.65)',
+                dragBox.kind === 'screenshot'
+                  ? 'transparent'
+                  : dragBox.kind === 'peek' ||
+                      dragBox.kind === 'ocr-math' ||
+                      dragBox.kind === 'ocr-text'
+                    ? 'color-mix(in srgb, var(--accent) 14%, transparent)'
+                    : 'rgba(255,255,255,0.65)',
+              boxShadow:
+                dragBox.kind === 'screenshot'
+                  ? '0 0 0 9999px rgba(15, 23, 42, 0.32)'
+                  : undefined,
             }}
-          />
+          >
+            {dragBox.kind === 'screenshot' && (
+              <span
+                className="absolute -bottom-6 right-0 px-1.5 py-0.5 rounded text-[10px] font-mono shadow-sm whitespace-nowrap"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  color: 'var(--text-ink)',
+                  border: '1px solid var(--border-subtle)',
+                }}
+              >
+                {Math.max(1, Math.round(Math.abs(dragBox.curX - dragBox.startX) * pageWidthPx * 2))} ×{' '}
+                {Math.max(1, Math.round(Math.abs(dragBox.curY - dragBox.startY) * pageHeightPx * 2))} px
+              </span>
+            )}
+          </div>
         )}
 
         {/* Active OCR Scanning Overlay */}
@@ -1226,6 +1306,53 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
         onEditElement={(el) => {
           if (el.kind === 'text') setEditingTextId(el.id);
           if (el.kind === 'math') setEditingMathId(el.id);
+        }}
+        onQuickAddAt={(kind, targetPageId, nx, ny) => {
+          const st = useFolioStore.getState();
+          const ink = st.getActiveInkColor('pen');
+          if (kind === 'text') {
+            st.setMode('edit');
+            const id = `tb-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+            createDraftTextBox(docHash, {
+              id,
+              pageId: targetPageId,
+              x: Math.min(0.84, nx),
+              y: Math.min(0.92, ny),
+              width: 0.34,
+              text: '',
+              font: defaultTextFont,
+              fontSizePt: defaultTextSizePt,
+              color: defaultTextColor ?? ink,
+              createdAt: Date.now(),
+            });
+            setEditingTextId(id);
+          } else if (kind === 'math') {
+            st.setMode('edit');
+            const id = `math-${Date.now()}`;
+            addMathNode(docHash, {
+              id,
+              pageId: targetPageId,
+              x: Math.min(0.8, nx),
+              y: Math.min(0.88, ny),
+              latex: '\\sum_{i=1}^n i = \\frac{n(n+1)}{2}',
+              fontSizePt: 16,
+              color: ink,
+              createdAt: Date.now(),
+            });
+            setSelectedElement({ kind: 'math', id, pageId: targetPageId });
+            setEditingMathId(id);
+          } else {
+            const id = `note-${Date.now()}`;
+            st.addNoteBox(docHash, {
+              id,
+              pageId: targetPageId,
+              x: Math.min(0.65, nx),
+              y: Math.min(0.82, ny),
+              width: 0.34,
+              content: '',
+              createdAt: Date.now(),
+            });
+          }
         }}
         onPasteAt={(targetPageId, nx, ny) => {
           if (selectedElement && selectedElement.pageId === targetPageId) {
