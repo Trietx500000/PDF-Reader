@@ -427,7 +427,7 @@ export const OcrModelManagerView: React.FC = () => {
       {/* Top Bar */}
       <header
         data-tauri-drag-region
-        className="sticky top-0 z-20 flex items-center justify-between px-4 sm:px-6 py-3.5 border-b backdrop-blur-md"
+        className="sticky top-0 z-20 flex items-center justify-between px-4 sm:px-6 py-3.5 border-b"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',

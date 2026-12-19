@@ -7,6 +7,11 @@ import {
   readDiskPdfRange,
 } from '@/lib/storage';
 import { getOpfsPdfLength, readOpfsPdfRange } from '@/lib/opfsStore';
+import {
+  TILE_MAX_PIXELS,
+  TILE_MAX_SIDE_PX,
+  type PdfTileRect,
+} from '@/lib/pdfVirtualLayout';
 
 // Configure PDF.js worker using Vite-portable module URL
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -14,13 +19,13 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   import.meta.url
 ).toString();
 
-export const PDF_MAX_IMAGE_PIXELS = 36_000_000;
-export const PDF_MAX_META_CACHE = 600;
-export const PDF_MAX_THUMB_CACHE = 120;
-export const PDF_MAX_TEXT_CACHE = 60;
+export const PDF_MAX_IMAGE_PIXELS = 16_000_000;
+export const PDF_MAX_META_CACHE = 300;
+export const PDF_MAX_THUMB_CACHE = 48;
+export const PDF_MAX_TEXT_CACHE = 24;
 export const PDF_MAX_INDEX_PAGES = 500;
 export const PDF_MAX_WEB_INDEX_PAGES = 500;
-export const PDF_MAX_TEXT_SPANS_PER_PAGE = 15_000;
+export const PDF_MAX_TEXT_SPANS_PER_PAGE = 5_000;
 export const PDF_RANGE_CHUNK_BYTES = 256 * 1024;
 export const PDF_MAX_OUTLINE_ITEMS = 1_000;
 
@@ -275,8 +280,18 @@ export interface PdfEngine {
     pageNumber: number,
     canvas: HTMLCanvasElement,
     cssWidth: number,
-    rotationDeg?: number
+    rotationDeg?: number,
+    maxPixelsOverride?: number
   ): Promise<{ width: number; height: number }>;
+  renderPageTileToCanvas(
+    docHash: string,
+    pageNumber: number,
+    canvas: HTMLCanvasElement,
+    cssWidth: number,
+    rotationDeg: number,
+    tile: PdfTileRect,
+    onCommitRect?: (tile: PdfTileRect) => void
+  ): Promise<void>;
   getTextItems(docHash: string, pageNumber: number): Promise<TextLayerSpan[]>;
   extractPagesTextRange(
     docHash: string,
@@ -286,7 +301,9 @@ export interface PdfEngine {
   extractAllPagesText(docHash: string): Promise<{ pageNum: number; body: string }[]>;
   getOutline(docHash: string): Promise<PdfOutlineEntry[]>;
   getNativeBitmapUri(docHash: string, pageNumber: number): string | null;
+  cleanupDocument(docHash?: string, keepLoadedFonts?: boolean): void;
   evictDocument(docHash: string): void;
+  pruneInactiveDocuments(keepDocHashes: Iterable<string>, maxKeep?: number): string[];
 }
 
 function safeCleanupPage(page: PDFPageProxy | null | undefined): void {
@@ -306,7 +323,28 @@ class PdfJsEngine implements PdfEngine {
   private focusPageByDoc = new Map<string, number>();
   private activeRenders = new WeakMap<HTMLCanvasElement, RenderTask>();
   private renderTokens = new WeakMap<HTMLCanvasElement, number>();
-  private scheduler = new PdfPriorityScheduler(2, 1);
+  private scheduler = new PdfPriorityScheduler(1, 1);
+  private scratchCanvas: HTMLCanvasElement | null = null;
+  private scratchInUse = false;
+
+  private acquireScratchCanvas(): { canvas: HTMLCanvasElement; shared: boolean } {
+    if (!this.scratchInUse) {
+      if (!this.scratchCanvas) {
+        this.scratchCanvas = document.createElement('canvas');
+      }
+      this.scratchInUse = true;
+      return { canvas: this.scratchCanvas, shared: true };
+    }
+    return { canvas: document.createElement('canvas'), shared: false };
+  }
+
+  private releaseScratchCanvas(canvas: HTMLCanvasElement, shared: boolean): void {
+    canvas.width = 0;
+    canvas.height = 0;
+    if (shared) {
+      this.scratchInUse = false;
+    }
+  }
 
   hasLoadedDocument(docHash: string): boolean {
     return this.docCache.has(docHash);
@@ -331,7 +369,12 @@ class PdfJsEngine implements PdfEngine {
     diskByteLength?: number
   ): Promise<PDFDocumentProxy> {
     const existing = this.docCache.get(docHash);
-    if (existing) return existing;
+    if (existing) {
+      // Refresh LRU insertion order
+      this.docCache.delete(docHash);
+      this.docCache.set(docHash, existing);
+      return existing;
+    }
 
     const promise = (async () => {
       if (bytes) {
@@ -429,11 +472,16 @@ class PdfJsEngine implements PdfEngine {
 
           canvas.width = Math.max(1, Math.round(vp.width));
           canvas.height = Math.max(1, Math.round(vp.height));
-          const ctx = canvas.getContext('2d');
+          const ctx = canvas.getContext('2d', { alpha: false });
           if (!ctx) return '';
 
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
           await page.render({ canvasContext: ctx, viewport: vp }).promise;
-          const dataUrl = canvas.toDataURL('image/png');
+          let dataUrl = canvas.toDataURL('image/webp', 0.78);
+          if (!dataUrl.startsWith('data:image/webp')) {
+            dataUrl = canvas.toDataURL('image/png');
+          }
           setBoundedMap(this.thumbCache, key, dataUrl, PDF_MAX_THUMB_CACHE);
           return dataUrl;
         } finally {
@@ -450,7 +498,8 @@ class PdfJsEngine implements PdfEngine {
     pageNumber: number,
     canvas: HTMLCanvasElement,
     cssWidth: number,
-    rotationDeg = 0
+    rotationDeg = 0,
+    maxPixelsOverride?: number
   ): Promise<{ width: number; height: number }> {
     const token = (this.renderTokens.get(canvas) ?? 0) + 1;
     this.renderTokens.set(canvas, token);
@@ -462,11 +511,7 @@ class PdfJsEngine implements PdfEngine {
       } catch {
         // ignore cancel errors
       }
-      try {
-        await prevTask.promise;
-      } catch {
-        // wait for previous render to settle before touching canvas
-      }
+      this.activeRenders.delete(canvas);
     }
 
     if (this.renderTokens.get(canvas) !== token) {
@@ -486,7 +531,7 @@ class PdfJsEngine implements PdfEngine {
         }
 
         const page: PDFPageProxy = await doc.getPage(pageNumber);
-        const offscreen = document.createElement('canvas');
+        const { canvas: offscreen, shared } = this.acquireScratchCanvas();
         try {
           if (this.renderTokens.get(canvas) !== token) {
             return { width: cssWidth, height: cssWidth };
@@ -500,9 +545,12 @@ class PdfJsEngine implements PdfEngine {
             return { width: cssWidth, height: cssWidth };
           }
           const scale = cssWidth / baseVp.width;
-          const rawDpr = Math.min(window.devicePixelRatio || 1, 3);
-          const maxCanvasSide = 8192;
-          const maxCanvasPixels = 36_000_000;
+          const rawDpr = Math.min(window.devicePixelRatio || 1, 2);
+          const maxCanvasSide = 4096;
+          const maxCanvasPixels =
+            typeof maxPixelsOverride === 'number' && maxPixelsOverride > 0
+              ? Math.min(8_500_000, maxPixelsOverride)
+              : 8_500_000;
           const areaScale = Math.sqrt(
             maxCanvasPixels / Math.max(1, baseVp.width * baseVp.height)
           );
@@ -520,12 +568,14 @@ class PdfJsEngine implements PdfEngine {
           // Render offscreen so re-renders never flash or clear an existing canvas mid-draw
           offscreen.width = pixelW;
           offscreen.height = pixelH;
-          const offCtx = offscreen.getContext('2d', { willReadFrequently: true });
-          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          const offCtx = offscreen.getContext('2d', { alpha: false });
+          const ctx = canvas.getContext('2d', { alpha: false });
           if (!offCtx || !ctx) {
             return { width: cssWidth, height: cssWidth / (baseVp.width / baseVp.height) };
           }
 
+          offCtx.fillStyle = '#ffffff';
+          offCtx.fillRect(0, 0, pixelW, pixelH);
           offCtx.imageSmoothingEnabled = true;
           offCtx.imageSmoothingQuality = 'high';
           const renderTask = page.render({ canvasContext: offCtx, viewport: renderVp });
@@ -559,8 +609,121 @@ class PdfJsEngine implements PdfEngine {
             height: baseVp.height * scale,
           };
         } finally {
-          offscreen.width = 0;
-          offscreen.height = 0;
+          this.releaseScratchCanvas(offscreen, shared);
+          safeCleanupPage(page);
+        }
+      },
+      () => this.renderTokens.get(canvas) !== token
+    );
+  }
+
+  async renderPageTileToCanvas(
+    docHash: string,
+    pageNumber: number,
+    canvas: HTMLCanvasElement,
+    cssWidth: number,
+    rotationDeg: number,
+    tile: PdfTileRect,
+    onCommitRect?: (tile: PdfTileRect) => void
+  ): Promise<void> {
+    const token = (this.renderTokens.get(canvas) ?? 0) + 1;
+    this.renderTokens.set(canvas, token);
+
+    const prev = this.activeRenders.get(canvas);
+    if (prev) {
+      try {
+        prev.cancel();
+      } catch {
+        // ignore cancellation errors
+      }
+      this.activeRenders.delete(canvas);
+    }
+
+    await this.scheduler.scheduleForeground(
+      () => this.getPriorityDistance(docHash, pageNumber),
+      async () => {
+        if (this.renderTokens.get(canvas) !== token) return;
+        if (
+          !Number.isFinite(cssWidth) ||
+          cssWidth <= 0 ||
+          tile.widthCss <= 1 ||
+          tile.heightCss <= 1
+        ) {
+          return;
+        }
+
+        const doc = await this.loadDocument(docHash);
+        if (this.renderTokens.get(canvas) !== token) return;
+
+        const page: PDFPageProxy = await doc.getPage(pageNumber);
+        const { canvas: offscreen, shared } = this.acquireScratchCanvas();
+        try {
+          if (this.renderTokens.get(canvas) !== token) return;
+          const baseVp = page.getViewport({ scale: 1, rotation: rotationDeg });
+          if (!Number.isFinite(baseVp.width) || baseVp.width <= 0 || baseVp.height <= 0) {
+            return;
+          }
+
+          const rawDpr = Math.min(window.devicePixelRatio || 1, 2);
+          const desiredW = tile.widthCss * rawDpr;
+          const desiredH = tile.heightCss * rawDpr;
+          const sideCap = Math.min(
+            TILE_MAX_SIDE_PX / Math.max(1, desiredW),
+            TILE_MAX_SIDE_PX / Math.max(1, desiredH)
+          );
+          const areaCap = Math.sqrt(TILE_MAX_PIXELS / Math.max(1, desiredW * desiredH));
+          const effectiveDpr = rawDpr * Math.min(1, sideCap, areaCap);
+          const pixelW = Math.max(1, Math.min(TILE_MAX_SIDE_PX, Math.round(tile.widthCss * effectiveDpr)));
+          const pixelH = Math.max(1, Math.min(TILE_MAX_SIDE_PX, Math.round(tile.heightCss * effectiveDpr)));
+
+          const effectiveScale = (cssWidth / baseVp.width) * effectiveDpr;
+          const renderVp = page.getViewport({ scale: effectiveScale, rotation: rotationDeg });
+          const originPxX = tile.xCss * effectiveDpr;
+          const originPxY = tile.yCss * effectiveDpr;
+
+          offscreen.width = pixelW;
+          offscreen.height = pixelH;
+          const offCtx = offscreen.getContext('2d', { alpha: false });
+          const ctx = canvas.getContext('2d', { alpha: false });
+          if (!offCtx || !ctx) return;
+
+          offCtx.fillStyle = '#ffffff';
+          offCtx.fillRect(0, 0, pixelW, pixelH);
+          offCtx.imageSmoothingEnabled = true;
+          offCtx.imageSmoothingQuality = 'high';
+
+          const renderTask = page.render({
+            canvasContext: offCtx,
+            viewport: renderVp,
+            transform: [1, 0, 0, 1, -originPxX, -originPxY],
+          });
+          this.activeRenders.set(canvas, renderTask);
+
+          try {
+            await renderTask.promise;
+            if (this.renderTokens.get(canvas) === token) {
+              if (canvas.width !== pixelW || canvas.height !== pixelH) {
+                canvas.width = pixelW;
+                canvas.height = pixelH;
+              }
+              onCommitRect?.(tile);
+              ctx.imageSmoothingEnabled = true;
+              ctx.imageSmoothingQuality = 'high';
+              ctx.clearRect(0, 0, pixelW, pixelH);
+              ctx.drawImage(offscreen, 0, 0);
+            }
+          } catch (err) {
+            const msg = String(err);
+            if (!msg.includes('RenderingCancelledException')) {
+              throw err;
+            }
+          } finally {
+            if (this.activeRenders.get(canvas) === renderTask) {
+              this.activeRenders.delete(canvas);
+            }
+          }
+        } finally {
+          this.releaseScratchCanvas(offscreen, shared);
           safeCleanupPage(page);
         }
       },
@@ -682,6 +845,23 @@ class PdfJsEngine implements PdfEngine {
     return `pdfpage://localhost/doc/${docHash}/page/${pageNumber}`;
   }
 
+  cleanupDocument(docHash?: string, keepLoadedFonts = true): void {
+    const targets = docHash
+      ? (() => {
+          const entry = this.docCache.get(docHash);
+          return entry ? [entry] : [];
+        })()
+      : Array.from(this.docCache.values());
+
+    for (const docPromise of targets) {
+      void docPromise
+        .then((doc) => doc.cleanup(keepLoadedFonts))
+        .catch(() => {
+          // ignore cleanup errors on failed/already-destroyed docs
+        });
+    }
+  }
+
   evictDocument(docHash: string): void {
     const docPromise = this.docCache.get(docHash);
     if (docPromise) {
@@ -701,6 +881,25 @@ class PdfJsEngine implements PdfEngine {
     for (const k of this.textCache.keys()) {
       if (k.startsWith(`${docHash}:`)) this.textCache.delete(k);
     }
+    this.focusPageByDoc.delete(docHash);
+  }
+
+  pruneInactiveDocuments(keepDocHashes: Iterable<string>, maxKeep = 2): string[] {
+    const keepList: string[] = [];
+    for (const hash of keepDocHashes) {
+      if (!hash || keepList.includes(hash)) continue;
+      keepList.push(hash);
+      if (keepList.length >= Math.max(0, maxKeep)) break;
+    }
+    const keepSet = new Set(keepList);
+    const evicted: string[] = [];
+    for (const hash of Array.from(this.docCache.keys())) {
+      if (!keepSet.has(hash)) {
+        this.evictDocument(hash);
+        evicted.push(hash);
+      }
+    }
+    return evicted;
   }
 }
 

@@ -4,10 +4,13 @@ import {
   buildVirtualStackLayout,
   captureScrollAnchor,
   computeFixedGridWindow,
+  computeFullRenderOverscan,
+  computeVisibleTileRect,
   findCenterPageAndOffset,
   findVisibleWindow,
   getScrollTopForPage,
   resolveScrollTopForAnchor,
+  shouldUseTiledRender,
 } from '@/lib/pdfVirtualLayout';
 
 describe('10,000+ page virtual layout', () => {
@@ -144,5 +147,79 @@ describe('10,000+ page virtual layout', () => {
     const zoomedTop = resolveScrollTopForAnchor(compressedZoomed, anchor, 900, 24);
     const detected = findCenterPageAndOffset(compressedZoomed, zoomedTop, 900, 24);
     expect(detected.pageNum).toBe(8542);
+  });
+
+  test('captureScrollAnchor honors explicit cursor focusOffsetPx when zooming under pointer', () => {
+    const baseKeys = Array.from({ length: 20 }, (_, i) => `pdf:${i}`);
+    const layout1x = buildVirtualStackLayout({
+      keys: baseKeys,
+      defaultAspectRatio: 0.77,
+      pageWidthPx: 700,
+      gapPx: 24,
+    });
+    const layout2x = buildVirtualStackLayout({
+      keys: baseKeys,
+      defaultAspectRatio: 0.77,
+      pageWidthPx: 1400,
+      gapPx: 24,
+    });
+
+    const scrollTop = 1200;
+    const cursorY = 620;
+    const anchor = captureScrollAnchor(layout1x, scrollTop, 800, 24, cursorY);
+    expect(anchor.viewportOffsetPx).toBe(cursorY);
+
+    const beforeRawY = scrollTop - 24 + cursorY;
+    const nextScrollTop = resolveScrollTopForAnchor(layout2x, anchor, 800, 24);
+    const afterRawY = nextScrollTop - 24 + cursorY;
+    const beforePageTop = layout1x.rawTops[anchor.pageIndex];
+    const beforeFrac = (beforeRawY - beforePageTop) / layout1x.heights[anchor.pageIndex];
+    const afterPageTop = layout2x.rawTops[anchor.pageIndex];
+    const afterFrac = (afterRawY - afterPageTop) / layout2x.heights[anchor.pageIndex];
+    expect(Math.abs(beforeFrac - afterFrac)).toBeLessThan(0.01);
+  });
+
+  test('computeFullRenderOverscan drops neighbor pre-render at high zoom', () => {
+    expect(computeFullRenderOverscan(1.0)).toBe(1);
+    expect(computeFullRenderOverscan(1.5)).toBe(1);
+    expect(computeFullRenderOverscan(1.51)).toBe(0);
+    expect(computeFullRenderOverscan(2.5)).toBe(0);
+  });
+
+  test('shouldUseTiledRender activates only when zoomed past threshold on large canvases', () => {
+    expect(shouldUseTiledRender(1.0, 800, 1040, 2)).toBe(false);
+    expect(shouldUseTiledRender(1.75, 1400, 1820, 2)).toBe(false);
+    // Zoomed past 1.75 on a normal desktop page at 2x DPR => tiled
+    expect(shouldUseTiledRender(2.0, 1600, 2080, 2)).toBe(true);
+    // Very small page stays untiled even at 2x zoom
+    expect(shouldUseTiledRender(2.0, 400, 500, 1)).toBe(false);
+  });
+
+  test('computeVisibleTileRect pads and clamps cleanly to page bounds', () => {
+    const tile = computeVisibleTileRect({
+      pageWidthPx: 1600,
+      pageHeightPx: 2200,
+      visibleLeftPx: -20,
+      visibleTopPx: 500,
+      visibleRightPx: 900,
+      visibleBottomPx: 1200,
+      paddingPx: 100,
+    });
+    expect(tile).toEqual({
+      xCss: 0,
+      yCss: 400,
+      widthCss: 1000,
+      heightCss: 900,
+    });
+
+    const offscreen = computeVisibleTileRect({
+      pageWidthPx: 1600,
+      pageHeightPx: 2200,
+      visibleLeftPx: 1800,
+      visibleTopPx: 0,
+      visibleRightPx: 2400,
+      visibleBottomPx: 900,
+    });
+    expect(offscreen).toBeNull();
   });
 });

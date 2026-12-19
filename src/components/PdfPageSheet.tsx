@@ -21,6 +21,11 @@ import type {
   WhiteoutItem,
 } from '@/types/folio';
 import { pdfEngine, type TextLayerSpan } from '@/lib/pdfEngine';
+import {
+  computeVisibleTileRect,
+  shouldUseTiledRender,
+  TILED_BASE_MAX_PIXELS,
+} from '@/lib/pdfVirtualLayout';
 import { computePageFilterStyle } from '@/lib/themes';
 import {
   ocrSpansToTextLayerSpans,
@@ -57,6 +62,9 @@ interface PdfPageSheetProps {
   entry: PageEntry;
   visualPageNum: number;
   pageWidthPx: number;
+  zoom?: number;
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
+  isCurrentPage?: boolean;
   shouldRenderFull: boolean;
   pinPeekMode: boolean;
   defaultAspectRatio?: number;
@@ -175,6 +183,9 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
   entry,
   visualPageNum,
   pageWidthPx,
+  zoom,
+  scrollContainerRef,
+  isCurrentPage,
   shouldRenderFull,
   pinPeekMode,
   defaultAspectRatio,
@@ -221,10 +232,25 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
 
   const sheetRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const tileCanvasRef = useRef<HTMLCanvasElement>(null);
+  const renderedIdentityRef = useRef<string>('');
+  const lastTileKeyRef = useRef<string>('');
+
+  // Release WebView2 GPU canvas backing texture immediately when leaving full render or unmounting
+  useEffect(() => {
+    const c = canvasRef.current;
+    return () => {
+      if (c) {
+        c.width = 0;
+        c.height = 0;
+      }
+    };
+  }, [shouldRenderFull]);
   const [aspectRatio, setAspectRatio] = useState<number>(
     entry.insertedPage?.aspectRatio ?? defaultAspectRatio ?? 0.77
   );
   const [textSpans, setTextSpans] = useState<TextLayerSpan[]>([]);
+  const [isPointerInPage, setIsPointerInPage] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [editingMathId, setEditingMathId] = useState<string | null>(null);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
@@ -266,6 +292,26 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
   const entryPdfPageIndex = entry.pdfPageIndex ?? 0;
   const entryRotation = entry.rotation;
   const entryInsertedAspect = entry.insertedPage?.aspectRatio;
+  const effectiveZoom = zoom ?? 1;
+  const safeDpr =
+    typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+  const useTiledRender =
+    entryKind === 'pdf' &&
+    shouldRenderFull &&
+    shouldUseTiledRender(effectiveZoom, pageWidthPx, pageHeightPx, safeDpr);
+
+  // Release high-zoom tile GPU texture when leaving tiled mode or unmounting
+  useEffect(() => {
+    const tileCanvas = tileCanvasRef.current;
+    return () => {
+      lastTileKeyRef.current = '';
+      if (tileCanvas) {
+        tileCanvas.width = 0;
+        tileCanvas.height = 0;
+        tileCanvas.style.visibility = 'hidden';
+      }
+    };
+  }, [useTiledRender, docHash, entry.key]);
 
   useEffect(() => {
     let cancelled = false;
@@ -299,17 +345,25 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
     }
 
     let textTimer: ReturnType<typeof setTimeout> | null = null;
-    if (canvasRef.current) {
+    let renderTimer: ReturnType<typeof setTimeout> | null = null;
+    const identityKey = `${docHash}:${entry.key}:${entryRotation}`;
+    const isInitialPaintForPage = renderedIdentityRef.current !== identityKey;
+    const debounceMs = isInitialPaintForPage ? 0 : 90;
+
+    const runRender = () => {
+      if (cancelled || !canvasRef.current) return;
       void pdfEngine
         .renderPageToCanvas(
           docHash,
           pdfPageNum,
           canvasRef.current,
           pageWidthPx,
-          entryRotation
+          entryRotation,
+          useTiledRender ? TILED_BASE_MAX_PIXELS : undefined
         )
         .then(() => {
           if (cancelled) return;
+          renderedIdentityRef.current = identityKey;
           textTimer = setTimeout(() => {
             if (cancelled) return;
             void pdfEngine
@@ -334,11 +388,18 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
           }, 40);
         })
         .catch(handlePdfError);
+    };
+
+    if (debounceMs === 0) {
+      runRender();
+    } else {
+      renderTimer = setTimeout(runRender, debounceMs);
     }
 
     return () => {
       cancelled = true;
       if (textTimer) clearTimeout(textTimer);
+      if (renderTimer) clearTimeout(renderTimer);
     };
   }, [
     docHash,
@@ -349,7 +410,106 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
     entryInsertedAspect,
     pageWidthPx,
     shouldRenderFull,
+    useTiledRender,
     onPageAspectRatio,
+  ]);
+
+  // High-zoom viewport-clipped tile rendering (<= 4 MP / 16 MB RGBA cap)
+  useEffect(() => {
+    if (!useTiledRender) return;
+    const tileCanvas = tileCanvasRef.current;
+    const sheetEl = sheetRef.current;
+    if (!tileCanvas || !sheetEl) return;
+
+    const pdfPageNum = entryPdfPageIndex + 1;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const containerEl = scrollContainerRef?.current ?? null;
+
+    // Hide stale tile geometry until the new zoom/page tile commits synchronously
+    tileCanvas.style.visibility = 'hidden';
+    lastTileKeyRef.current = '';
+
+    const scheduleTileRender = (delayMs: number) => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (cancelled || !tileCanvasRef.current || !sheetRef.current) return;
+        const sheetRect = sheetRef.current.getBoundingClientRect();
+        const vpRect = containerEl
+          ? containerEl.getBoundingClientRect()
+          : {
+              left: 0,
+              top: 0,
+              right: window.innerWidth,
+              bottom: window.innerHeight,
+            };
+
+        const tile = computeVisibleTileRect({
+          pageWidthPx,
+          pageHeightPx,
+          visibleLeftPx: vpRect.left - sheetRect.left,
+          visibleTopPx: vpRect.top - sheetRect.top,
+          visibleRightPx: vpRect.right - sheetRect.left,
+          visibleBottomPx: vpRect.bottom - sheetRect.top,
+          paddingPx: 96,
+        });
+        if (!tile) return;
+
+        const tileKey = `${docHash}:${entry.key}:${entryRotation}:${pageWidthPx}:${tile.xCss},${tile.yCss},${tile.widthCss}x${tile.heightCss}`;
+        if (lastTileKeyRef.current === tileKey) return;
+        lastTileKeyRef.current = tileKey;
+
+        void pdfEngine
+          .renderPageTileToCanvas(
+            docHash,
+            pdfPageNum,
+            tileCanvasRef.current,
+            pageWidthPx,
+            entryRotation,
+            tile,
+            (committed) => {
+              const target = tileCanvasRef.current;
+              if (!target || cancelled) return;
+              target.style.left = `${committed.xCss}px`;
+              target.style.top = `${committed.yCss}px`;
+              target.style.width = `${committed.widthCss}px`;
+              target.style.height = `${committed.heightCss}px`;
+              target.style.visibility = 'visible';
+            }
+          )
+          .catch(() => {
+            if (lastTileKeyRef.current === tileKey) {
+              lastTileKeyRef.current = '';
+            }
+          });
+      }, delayMs);
+    };
+
+    scheduleTileRender(90);
+
+    const onScrollOrResize = () => scheduleTileRender(90);
+    if (containerEl) {
+      containerEl.addEventListener('scroll', onScrollOrResize, { passive: true });
+    }
+    window.addEventListener('resize', onScrollOrResize, { passive: true });
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      if (containerEl) {
+        containerEl.removeEventListener('scroll', onScrollOrResize);
+      }
+      window.removeEventListener('resize', onScrollOrResize);
+    };
+  }, [
+    useTiledRender,
+    docHash,
+    entry.key,
+    entryPdfPageIndex,
+    entryRotation,
+    pageWidthPx,
+    pageHeightPx,
+    scrollContainerRef,
   ]);
 
   useEffect(() => {
@@ -878,6 +1038,19 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
             normY: ny,
           });
         }}
+        onPointerEnter={() => setIsPointerInPage(true)}
+        onPointerLeave={() => {
+          const sel = window.getSelection();
+          if (
+            sel &&
+            !sel.isCollapsed &&
+            sel.rangeCount > 0 &&
+            sheetRef.current?.contains(sel.getRangeAt(0).commonAncestorContainer)
+          ) {
+            return;
+          }
+          setIsPointerInPage(false);
+        }}
         className={`relative mx-auto overflow-hidden select-none folio-radius-paper folio-paper-shadow ${
           entry.kind === 'inserted'
             ? `paper-template-${entry.insertedPage?.template ?? 'dot'}`
@@ -900,8 +1073,12 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
         {/* Underlying PDF Canvas or Low-Res Placeholder */}
         {entry.kind === 'pdf' && (
           <div
-            className="absolute inset-0 w-full h-full"
-            style={{ filter: opticalStyle.filter }}
+            className="absolute inset-0 w-full h-full overflow-hidden"
+            style={
+              opticalStyle.filter && opticalStyle.filter !== 'none'
+                ? { filter: opticalStyle.filter }
+                : undefined
+            }
           >
             {loadError ? (
               <div
@@ -920,11 +1097,21 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
                 </span>
               </div>
             ) : shouldRenderFull ? (
-              <canvas
-                ref={canvasRef}
-                className="w-full h-full block"
-                style={{ imageRendering: 'auto' }}
-              />
+              <>
+                <canvas
+                  ref={canvasRef}
+                  className="w-full h-full block"
+                  style={{ imageRendering: 'auto' }}
+                />
+                {useTiledRender && (
+                  <canvas
+                    ref={tileCanvasRef}
+                    data-pdf-tile-canvas="true"
+                    className="pointer-events-none absolute block"
+                    style={{ visibility: 'hidden', imageRendering: 'auto' }}
+                  />
+                )}
+              </>
             ) : (
               <div
                 className="w-full h-full flex items-center justify-center text-xs"
@@ -1011,10 +1198,11 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
           ));
         })}
 
-        {/* Invisible Selectable PDF Text Layer (in Read mode or Study Select when no element clicked) */}
+        {/* Invisible Selectable PDF Text Layer (mounted lazily on current, hovered, or searched page) */}
         {entry.kind === 'pdf' &&
           shouldRenderFull &&
-          (mode === 'read' || (mode === 'study' && studyTool === 'select')) && (
+          (mode === 'read' || (mode === 'study' && studyTool === 'select')) &&
+          (Boolean(isCurrentPage) || isPointerInPage || Boolean(searchHighlightQuery)) && (
             <div className="folio-text-layer z-10">
               {textSpans.map((sp, i) => (
                 <span

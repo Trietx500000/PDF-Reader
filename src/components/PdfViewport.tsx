@@ -5,6 +5,7 @@ import { pdfEngine } from '@/lib/pdfEngine';
 import {
   buildVirtualStackLayout,
   captureScrollAnchor,
+  computeFullRenderOverscan,
   findCenterPageAndOffset,
   findVisibleWindow,
   getScrollTopForPage,
@@ -86,6 +87,15 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
   });
   const suppressScrollSyncRef = useRef(false);
   const suppressRafRef = useRef<number>(0);
+  const pendingCursorXRef = useRef<{ clientX: number; fracX: number } | null>(null);
+  const zoomRafRef = useRef<number>(0);
+  const zoomCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const zoomGestureRef = useRef<{
+    baseZoom: number;
+    originX: number;
+    originY: number;
+  } | null>(null);
+  const pendingZoomTargetRef = useRef<number | null>(null);
   const twoFingerTouchStart = useRef<{ time: number; count: number; moved: boolean }>({
     time: 0,
     count: 0,
@@ -185,12 +195,27 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     [isContinuous, stackLayout, effectiveScrollTop, containerHeight, paddingTopPx]
   );
 
+  const fullRenderOverscan = computeFullRenderOverscan(zoom);
+
   const coreRenderWindow = useMemo(
     () =>
       isContinuous
-        ? findVisibleWindow(stackLayout, effectiveScrollTop, containerHeight, paddingTopPx, 1)
+        ? findVisibleWindow(
+            stackLayout,
+            effectiveScrollTop,
+            containerHeight,
+            paddingTopPx,
+            fullRenderOverscan
+          )
         : null,
-    [isContinuous, stackLayout, effectiveScrollTop, containerHeight, paddingTopPx]
+    [
+      isContinuous,
+      stackLayout,
+      effectiveScrollTop,
+      containerHeight,
+      paddingTopPx,
+      fullRenderOverscan,
+    ]
   );
 
   const visibleEntries = useMemo(() => {
@@ -260,6 +285,18 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     } else {
       lastScrollTop.current = nextTop;
       setScrollTop((cur) => (cur === nextTop ? cur : nextTop));
+    }
+
+    // Keep horizontal position locked under cursor during Ctrl+Wheel / trackpad pinch zoom
+    const cursorXAnchor = pendingCursorXRef.current;
+    if (cursorXAnchor && pagesStackRef.current) {
+      pendingCursorXRef.current = null;
+      const stackRect = pagesStackRef.current.getBoundingClientRect();
+      const targetClientX = stackRect.left + cursorXAnchor.fracX * stackRect.width;
+      const deltaX = targetClientX - cursorXAnchor.clientX;
+      if (Math.abs(deltaX) >= 0.5) {
+        root.scrollLeft += deltaX;
+      }
     }
 
     const { pageNum, scrollPageOffset } = findCenterPageAndOffset(
@@ -394,6 +431,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     return () => {
       if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
       if (suppressRafRef.current) cancelAnimationFrame(suppressRafRef.current);
+      if (zoomRafRef.current) cancelAnimationFrame(zoomRafRef.current);
     };
   }, []);
 
@@ -495,13 +533,119 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     scrollContainerRef,
   ]);
 
-  // Ctrl+Wheel smooth zoom
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (!e.ctrlKey && !e.metaKey) return;
-    e.preventDefault();
-    const delta = e.deltaY < 0 ? 0.1 : -0.1;
-    adjustZoom(docHash, delta);
-  };
+  // Native non-passive Ctrl+Wheel / trackpad pinch zoom with GPU transform preview
+  useEffect(() => {
+    const root = scrollContainerRef.current;
+    if (!root) return;
+
+    const clearPreviewTransform = () => {
+      const stack = pagesStackRef.current;
+      if (stack) {
+        stack.style.transform = '';
+        stack.style.transformOrigin = '';
+        stack.style.willChange = '';
+      }
+      zoomGestureRef.current = null;
+    };
+
+    const commitZoomGesture = () => {
+      if (zoomCommitTimerRef.current) {
+        clearTimeout(zoomCommitTimerRef.current);
+        zoomCommitTimerRef.current = null;
+      }
+      if (zoomRafRef.current) {
+        cancelAnimationFrame(zoomRafRef.current);
+        zoomRafRef.current = 0;
+      }
+      const gesture = zoomGestureRef.current;
+      const target = pendingZoomTargetRef.current;
+      pendingZoomTargetRef.current = null;
+      clearPreviewTransform();
+      if (target !== null && (!gesture || Math.abs(target - gesture.baseZoom) >= 0.001)) {
+        setZoom(docHash, target);
+      } else {
+        pendingCursorXRef.current = null;
+      }
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+
+      const rawDelta =
+        e.deltaMode === 1
+          ? e.deltaY * 16
+          : e.deltaMode === 2
+            ? e.deltaY * 120
+            : e.deltaY;
+      // Smooth multiplicative zoom feel for both notched wheels and trackpad pinch
+      const factor = Math.exp(-rawDelta * 0.0022);
+      const baseCommittedZoom = useFolioStore.getState().sidecars[docHash]?.zoom ?? 1;
+      const currentZoom = pendingZoomTargetRef.current ?? baseCommittedZoom;
+      const nextZoom = Math.max(0.5, Math.min(4, Number((currentZoom * factor).toFixed(3))));
+      pendingZoomTargetRef.current = nextZoom;
+
+      // Capture exact cursor anchor once at gesture start so GPU preview and layout commit agree
+      if (!zoomGestureRef.current && pagesStackRef.current) {
+        const rootRect = root.getBoundingClientRect();
+        const cursorY = Math.max(0, Math.min(root.clientHeight, e.clientY - rootRect.top));
+        if (isContinuous) {
+          anchorRef.current = captureScrollAnchor(
+            stackLayoutRef.current,
+            root.scrollTop,
+            root.clientHeight,
+            paddingTopPx,
+            cursorY
+          );
+        }
+        const stackRect = pagesStackRef.current.getBoundingClientRect();
+        if (stackRect.width > 0) {
+          pendingCursorXRef.current = {
+            clientX: e.clientX,
+            fracX: (e.clientX - stackRect.left) / stackRect.width,
+          };
+        }
+        zoomGestureRef.current = {
+          baseZoom: Math.max(0.01, baseCommittedZoom),
+          originX: e.clientX - stackRect.left,
+          originY: e.clientY - stackRect.top,
+        };
+      }
+
+      if (!zoomRafRef.current) {
+        zoomRafRef.current = requestAnimationFrame(() => {
+          zoomRafRef.current = 0;
+          const gesture = zoomGestureRef.current;
+          const target = pendingZoomTargetRef.current;
+          const stack = pagesStackRef.current;
+          if (!gesture || target === null || !stack) return;
+          const previewScale = target / gesture.baseZoom;
+          stack.style.willChange = 'transform';
+          stack.style.transformOrigin = `${gesture.originX}px ${gesture.originY}px`;
+          stack.style.transform = `scale(${previewScale})`;
+        });
+      }
+
+      if (zoomCommitTimerRef.current) clearTimeout(zoomCommitTimerRef.current);
+      zoomCommitTimerRef.current = setTimeout(commitZoomGesture, 110);
+    };
+
+    root.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      root.removeEventListener('wheel', onWheel);
+      if (zoomCommitTimerRef.current) {
+        clearTimeout(zoomCommitTimerRef.current);
+        zoomCommitTimerRef.current = null;
+      }
+      if (zoomRafRef.current) {
+        cancelAnimationFrame(zoomRafRef.current);
+        zoomRafRef.current = 0;
+      }
+      pendingZoomTargetRef.current = null;
+      pendingCursorXRef.current = null;
+      clearPreviewTransform();
+    };
+  }, [scrollContainerRef, docHash, isContinuous, paddingTopPx, setZoom]);
 
   // Two-finger tap to Undo and three-finger tap to Redo on touchscreens
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
@@ -538,7 +682,6 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
-        onWheel={handleWheel}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
@@ -584,7 +727,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
               (coreRenderWindow !== null &&
                 idx >= coreRenderWindow.startIdx &&
                 idx <= coreRenderWindow.endIdx) ||
-              Math.abs(visualNum - currentPage) <= 1;
+              Math.abs(visualNum - currentPage) <= fullRenderOverscan;
 
             const searchHighlightQuery =
               pendingSearchJump &&
@@ -600,6 +743,9 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
                 entry={entry}
                 visualPageNum={visualNum}
                 pageWidthPx={Math.round(basePageWidth)}
+                zoom={zoom}
+                scrollContainerRef={scrollContainerRef}
+                isCurrentPage={visualNum === currentPage}
                 shouldRenderFull={shouldRenderFull}
                 pinPeekMode={pinPeekMode}
                 defaultAspectRatio={defaultAspectRatio}

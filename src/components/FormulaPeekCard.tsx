@@ -173,10 +173,9 @@ export const FormulaPeekCard: React.FC<FormulaPeekCardProps> = ({ docHash, peek 
         left: clampedLeft,
         top: clampedTop,
         width: maxVisibleWidth,
-        backgroundColor: 'color-mix(in srgb, var(--bg-surface) 94%, transparent)',
+        backgroundColor: 'var(--bg-surface)',
         borderColor: 'var(--border-subtle)',
         color: 'var(--text-ink)',
-        backdropFilter: 'blur(6px)',
       }}
     >
       <div

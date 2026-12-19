@@ -259,8 +259,7 @@ export const ReadingDesk: React.FC = () => {
         <div
           className="fixed inset-0 z-50 flex items-center justify-center pointer-events-none"
           style={{
-            backgroundColor: 'color-mix(in srgb, var(--bg-desk) 82%, transparent)',
-            backdropFilter: 'blur(3px)',
+            backgroundColor: 'color-mix(in srgb, var(--bg-desk) 92%, transparent)',
           }}
         >
           <div

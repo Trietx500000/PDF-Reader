@@ -44,8 +44,9 @@ import {
   sortLibraryDocs,
 } from '@/lib/storage';
 import { pdfEngine } from '@/lib/pdfEngine';
+import { scanDocumentSecurity, type PdfSecurityReport } from '@/lib/pdfSecurityScan';
 
-const MAX_HISTORY = 80;
+const MAX_HISTORY = 40;
 
 interface SidecarHistory {
   past: DocumentSidecar[];
@@ -104,6 +105,8 @@ interface FolioState {
   hudVisible: boolean;
   screenshotMode: boolean;
   screenshotDraft: ScreenshotDraft | null;
+  securityReports: Record<string, PdfSecurityReport>;
+  dismissedSecurityBanners: Record<string, boolean>;
   selectedTextBoxId: string | null;
   selectedElement: SelectedElement | null;
   draftTextSnapshots: Record<string, DocumentSidecar>;
@@ -229,6 +232,7 @@ interface FolioState {
   setHudVisible: (visible: boolean) => void;
   setScreenshotMode: (active: boolean) => void;
   setScreenshotDraft: (draft: ScreenshotDraft | null) => void;
+  dismissSecurityBanner: (docHash: string) => void;
   setSelectedTextBoxId: (id: string | null) => void;
   setSelectedElement: (el: SelectedElement | null) => void;
   setPendingSearchJump: (jump: { docHash: string; pageNum: number; query: string } | null) => void;
@@ -320,6 +324,8 @@ export const useFolioStore = create<FolioState>((set, get) => ({
   hudVisible: true,
   screenshotMode: false,
   screenshotDraft: null,
+  securityReports: {},
+  dismissedSecurityBanners: {},
   selectedTextBoxId: null,
   selectedElement: null,
   draftTextSnapshots: {},
@@ -501,12 +507,15 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       delete nextSidecars[docHash];
       const nextHistory = { ...s.history };
       delete nextHistory[docHash];
+      const nextReports = { ...s.securityReports };
+      delete nextReports[docHash];
       return {
         library: s.library.filter((d) => d.docHash !== docHash),
         openTabs,
         activeDocHash,
         sidecars: nextSidecars,
         history: nextHistory,
+        securityReports: nextReports,
         screen: activeDocHash ? s.screen : 'desk',
       };
     });
@@ -552,20 +561,61 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       selectedElement: null,
       scrollRestoreNonce: s.scrollRestoreNonce + 1,
     }));
+
+    // Keep active document + at most 1 most recent tab resident in PDF.js
+    const prevActive = state.activeDocHash;
+    if (prevActive && prevActive !== docHash) {
+      pdfEngine.cleanupDocument(prevActive, true);
+    }
+    const keepHashes = prevActive && prevActive !== docHash ? [docHash, prevActive] : [docHash];
+    pdfEngine.pruneInactiveDocuments(keepHashes, 2);
+
+    // Run deep PDF security scan asynchronously so opening stays instant
+    void scanDocumentSecurity(docHash)
+      .then((report) => {
+        if (!report) return;
+        set((s) => ({
+          securityReports: { ...s.securityReports, [docHash]: report },
+        }));
+      })
+      .catch(() => {});
   },
 
   closeTab: (docHash) => {
     void flushPendingSaves();
+    pdfEngine.evictDocument(docHash);
     set((s) => {
       const nextTabs = s.openTabs.filter((t) => t !== docHash);
+      const nextHistory = { ...s.history };
+      delete nextHistory[docHash];
+      const nextSidecars = { ...s.sidecars };
+      delete nextSidecars[docHash];
+      const nextReports = { ...s.securityReports };
+      delete nextReports[docHash];
+
       if (nextTabs.length === 0) {
-        return { openTabs: [], activeDocHash: null, screen: 'desk' };
+        pdfEngine.pruneInactiveDocuments([], 0);
+        return {
+          openTabs: [],
+          activeDocHash: null,
+          screen: 'desk',
+          history: nextHistory,
+          sidecars: nextSidecars,
+          securityReports: nextReports,
+        };
       }
       const nextActive =
         s.activeDocHash === docHash ? nextTabs[nextTabs.length - 1] : s.activeDocHash;
+      const keepHashes = nextActive
+        ? [nextActive, ...nextTabs.filter((t) => t !== nextActive).reverse()]
+        : [];
+      pdfEngine.pruneInactiveDocuments(keepHashes, 2);
       return {
         openTabs: nextTabs,
         activeDocHash: nextActive,
+        history: nextHistory,
+        sidecars: nextSidecars,
+        securityReports: nextReports,
         scrollRestoreNonce: s.scrollRestoreNonce + 1,
       };
     });
@@ -573,6 +623,11 @@ export const useFolioStore = create<FolioState>((set, get) => ({
 
   goToDesk: () => {
     void flushPendingSaves();
+    const active = get().activeDocHash;
+    pdfEngine.pruneInactiveDocuments(active ? [active] : [], 1);
+    if (active) {
+      pdfEngine.cleanupDocument(active, false);
+    }
     set({ screen: 'desk', comfortOpen: false, selectedTextBoxId: null });
   },
 
@@ -1354,6 +1409,10 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       screenshotDraft,
       ...(screenshotDraft ? { screenshotMode: false } : {}),
     }),
+  dismissSecurityBanner: (docHash) =>
+    set((s) => ({
+      dismissedSecurityBanners: { ...s.dismissedSecurityBanners, [docHash]: true },
+    })),
   setSelectedTextBoxId: (selectedTextBoxId) => set({ selectedTextBoxId }),
   setSelectedElement: (selectedElement) =>
     set({

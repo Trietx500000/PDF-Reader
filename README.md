@@ -16,9 +16,12 @@ Folio (**v1.8.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and 
 - **Exact Reading Position Persistence:** Sub-page fractional scroll offsets (`scrollPageOffset`) and `currentPage` are persisted into sidecars and flushed immediately on window close, app hide, or tab close so reopening a PDF lands on the exact spot you left off.
 - **Cross-Lecture Search & Command Palette:** Instant **PDF name / filename search** (matches title, raw filename with or without `.pdf`, `_`/`-` separators, diacritics, and collection) shown as **Document** hits above in-page passage hits, plus full-text search across all indexed PDFs and annotations (`Ctrl+Shift+F` or `/`), backed by SQLite FTS5 (`rusqlite` bundled) in Tauri Desktop/Mobile and an IndexedDB indexer in web/PWA mode.
 - **Free-Form Reading Desk:** Drag book covers to reorder your shelf (order persists across sessions and is not reset by re-opening a book), drag a cover onto a collection tab to move it, or use **Move Earlier / Move Later** from the cover `...` menu for touch and keyboard.
-- **Sharp Zoom & Visible Scrollbars:** PDF pages render through a double-buffered HiDPI canvas (up to 8192px per side, high-quality smoothing) so zooming never flashes blank or pixelates, and warm-toned 10px scrollbars with a stable gutter stay clearly visible beside the desk and pages.
+- **Smooth Cursor-Anchored Zoom & Low-RAM Rendering:** `Ctrl+Wheel` / trackpad pinch zoom uses a GPU `transform: scale()` preview anchored under the pointer (no React re-render or reflow per tick) and commits the exact layout ~110 ms after the gesture settles. Pages render through an opaque HiDPI canvas capped at ~8.5 MP, with high-zoom (`> 1.75x`) **viewport tile rendering** so VRAM stays bounded to roughly one screenful, adaptive neighbor pre-render, and WebP thumbnails.
+- **Memory Hygiene:** Only the active tab plus one recent tab keep a parsed PDF resident (LRU eviction), closing a tab frees its undo history, sidecar, and security report, PDF.js `doc.cleanup()` runs on tab switch and when returning to the Desk, the invisible text layer mounts only on the current, hovered, or searched page, and blur-backed overlays were replaced by plain translucent surfaces.
+- **Deep PDF Security Scan:** Every opened PDF is scanned in the background (`pdf_security.rs`) for active content such as JavaScript, auto-launch actions, embedded files, external links, and malformed structure, and a `PdfSecurityBanner` summarizes findings without delaying opening.
+- **Sharp Zoom & Visible Scrollbars:** Warm-toned 10px scrollbars with a stable gutter stay clearly visible beside the desk and pages, and zooming never flashes blank thanks to double-buffered canvas swaps.
 - **Graceful Recovery From Missing/Corrupt PDFs:** If a document's stored binary is missing or unreadable, the page sheet shows an inline "Unable to load page" card with the reason, and the Contents sidebar and Page Organizer simply skip thumbnails — no unhandled errors or blank crashes.
-- **Open Straight From File Explorer & Security Hardening:** Register Folio as your default PDF app (or use *Open with*) and double-clicking a `.pdf` opens it directly in the reader instead of the library. A second double-click while Folio is already running forwards the file via a CSPRNG-authenticated localhost channel and focuses the window. The Tauri WebView enforces a strict Content Security Policy (no `'unsafe-eval'` or inline scripts), disables PDF.js `eval`/XFA evaluation, rejects Windows UNC/network paths, uses one-time opaque launch handles instead of arbitrary file path reads, and bounds image/file memory budgets (`250 MB` / `36 MP`).
+- **Open Straight From File Explorer & Security Hardening:** Register Folio as your default PDF app (or use *Open with*) and double-clicking a `.pdf` opens it directly in the reader instead of the library. A second double-click while Folio is already running forwards the file via a CSPRNG-authenticated localhost channel and focuses the window. The Tauri WebView enforces a strict Content Security Policy (no `'unsafe-eval'` or inline scripts), disables PDF.js `eval`/XFA evaluation, rejects Windows UNC/network paths, uses one-time opaque launch handles instead of arbitrary file path reads, and bounds image/file memory budgets (`250 MB` / `16 MP`).
 - **Consistent Auto-Hiding Bottom Toolbars:** Both the Study and Edit floating toolbars share one unified desktop baseline (`16px` from bottom) alongside the zoom pill and auto-hide cleanly until hovering near the bottom edge (toggleable in Settings).
 - **Readable In Every Theme:** The Font and Size pickers are theme-matched custom menus, and native dropdowns now follow each theme's light/dark `color-scheme`, so text keeps strong contrast across all 10 palettes.
 - **10,000+ Page Virtualized Reading:** Continuous scroll mounts only the ~5–9 pages near the viewport (`O(log N)` prefix-sum layout), serves large PDFs to PDF.js through byte-range reads from Rust instead of loading whole files into the WebView, and keeps your exact page when zooming or resizing.
@@ -129,6 +132,24 @@ bun run tauri android build -- --apk
 ---
 
 ## Release Notes
+
+### Unreleased
+
+**Added**
+- **Deep PDF security scan:** New Rust `pdf_security.rs` streams each opened PDF for JavaScript, auto-launch / URI / submit actions, embedded files, encryption anomalies, and malformed structure, with an in-reader `PdfSecurityBanner`. The scan runs asynchronously so opening stays instant.
+- **High-zoom tile rendering:** Above `1.75x`, a low-resolution base canvas (~1 MP) plus a viewport-clipped high-resolution tile (`<= 2048px`, `<= 4 MP`) replaces a full-page raster.
+- **Engine helpers:** `pruneInactiveDocuments` (LRU), `cleanupDocument`, `renderPageTileToCanvas`, `computeFullRenderOverscan`, `shouldUseTiledRender`, `computeVisibleTileRect`.
+
+**Changed**
+- **Zoom:** Wheel / pinch zoom shows a GPU `transform: scale()` preview and commits layout after ~110 ms idle, anchored under the cursor on both axes.
+- **RAM:** Canvas cap `36 MP -> 8.5 MP`, DPR cap `2`, PDF.js image cap `36 MP -> 16 MP`, smaller meta / thumbnail / text caches, one foreground render at a time with a reused scratch canvas, opaque `{ alpha: false }` contexts, WebP thumbnails, `MAX_HISTORY` `80 -> 40`, sidebar and organizer thumbnails `80 -> 36`, text spans per page `15,000 -> 5,000`.
+- **Overscan:** Neighbor pages are no longer rendered at full resolution when zoomed past `1.5x`.
+- **UI layers:** Removed `backdrop-filter` blur from OCR, screenshot, peek, and drag-drop overlays, and skipped the CSS `filter` wrapper when the paper look is `Original`.
+
+**Fixed**
+- **Closed tabs leaked memory:** `closeTab` now drops that document's undo history, sidecar, and security report and destroys its parsed PDF.
+- **Render cancel stall:** Replacing a render no longer waits for the cancelled task to settle.
+- **macOS / iOS build:** `RunEvent::Opened` borrows `urls` to avoid a partial-move compile error.
 
 ### v1.8.0
 

@@ -613,7 +613,7 @@ pub async fn pick_and_ingest_desktop_pdfs(
     Err("Desktop zero-copy picker unavailable on mobile".to_string())
 }
 
-fn resolve_pdf_source_path(app: &AppHandle, doc_hash: &str) -> Result<Option<(PathBuf, u64)>, String> {
+pub(crate) fn resolve_pdf_source_path(app: &AppHandle, doc_hash: &str) -> Result<Option<(PathBuf, u64)>, String> {
     let dir = pdf_store_dir(app)?;
     let managed = pdf_disk_path_in(&dir, doc_hash)?;
     if let Ok(meta) = fs::metadata(&managed) {

@@ -2,6 +2,7 @@ mod ocr_engine;
 mod ocr_models;
 mod ocr_text;
 mod pdf_native;
+mod pdf_security;
 mod pdf_store;
 mod search_index;
 mod workspace_db;
@@ -29,6 +30,7 @@ use workspace_db::{
 };
 
 use pdf_native::{parse_pdfpage_uri, NativePdfRenderer, StubNativeRenderer};
+use pdf_security::scan_pdf_security;
 use search_index::{clear_all, delete_doc, index_pages, init_db, search_fts, PageTextInput, SearchHit};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -747,6 +749,7 @@ pub fn run() {
             load_ocr_page,
             list_ocr_page_nums,
             delete_doc_ocr,
+            scan_pdf_security,
             begin_pdf_ingest,
             append_pdf_ingest_chunk,
             finish_pdf_ingest,

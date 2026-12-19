@@ -2,6 +2,7 @@ import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } fr
 import type { PageEntry } from '@/types/folio';
 import { useFolioStore } from '@/store/useFolioStore';
 import { TopBar } from '@/components/TopBar';
+import { PdfSecurityBanner } from '@/components/PdfSecurityBanner';
 import { TocSidebar } from '@/components/TocSidebar';
 import { PdfViewport } from '@/components/PdfViewport';
 import type { PageOverlaySlice } from '@/components/PdfPageSheet';
@@ -245,6 +246,8 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
         onJumpToPage={jumpToPage}
         onOpenBatchOcr={() => setBatchOcrOpen(true)}
       />
+
+      <PdfSecurityBanner docHash={activeDocHash} />
 
       <div className="flex-1 flex min-h-0 overflow-hidden relative">
         <TocSidebar

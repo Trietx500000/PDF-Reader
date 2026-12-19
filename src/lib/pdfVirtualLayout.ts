@@ -225,19 +225,23 @@ export function captureScrollAnchor(
   layout: VirtualStackLayout,
   scrollTop: number,
   viewportHeight: number,
-  paddingTopPx = 24
+  paddingTopPx = 24,
+  focusOffsetPx?: number
 ): ScrollAnchor {
   if (layout.count === 0) {
     return { pageIndex: 0, pageFraction: 0, viewportOffsetPx: 0 };
   }
   const vpH = Math.max(1, viewportHeight);
   const contentScroll = Math.max(0, scrollTop - paddingTopPx);
-  if (contentScroll <= 0.5) {
+  if (contentScroll <= 0.5 && focusOffsetPx === undefined) {
     return { pageIndex: 0, pageFraction: 0, viewportOffsetPx: 0 };
   }
 
   const rawViewTop = mapScrollToRawY(layout, contentScroll, vpH);
-  const viewportOffsetPx = Math.min(vpH * 0.42, rawViewTop);
+  const viewportOffsetPx =
+    focusOffsetPx !== undefined
+      ? Math.max(0, Math.min(vpH, focusOffsetPx))
+      : Math.min(vpH * 0.42, rawViewTop);
   const rawFocusY = rawViewTop + viewportOffsetPx;
   const pageIndex = findPageIndexAtRawY(layout, rawFocusY);
   const pageH = Math.max(1, layout.heights[pageIndex]);
@@ -320,4 +324,81 @@ export function computeFixedGridWindow(params: {
   const bottomSpacerPx = Math.max(0, (totalRows - 1 - lastRow) * rowHeightPx);
 
   return { startIdx, endIdx, topSpacerPx, bottomSpacerPx };
+}
+
+export const FULL_RENDER_HIGH_ZOOM_THRESHOLD = 1.5;
+export const TILE_RENDER_ZOOM_THRESHOLD = 1.75;
+export const TILE_MAX_SIDE_PX = 2048;
+export const TILE_MAX_PIXELS = 4_000_000;
+export const TILED_BASE_MAX_PIXELS = 1_000_000;
+
+/**
+ * Adaptive full-page overscan: keep 1 neighbor page warm at normal reading
+ * zooms, and drop to 0 when zoomed in so off-screen pages free GPU textures.
+ */
+export function computeFullRenderOverscan(zoom: number): number {
+  return zoom > FULL_RENDER_HIGH_ZOOM_THRESHOLD ? 0 : 1;
+}
+
+export interface PdfTileRect {
+  xCss: number;
+  yCss: number;
+  widthCss: number;
+  heightCss: number;
+}
+
+/**
+ * Decide whether a page should switch from full-page rasterization to a
+ * low-res base canvas + viewport-clipped high-res tile canvas.
+ */
+export function shouldUseTiledRender(
+  zoom: number,
+  pageWidthPx: number,
+  pageHeightPx: number,
+  dpr = 1
+): boolean {
+  if (zoom <= TILE_RENDER_ZOOM_THRESHOLD) return false;
+  const safeDpr = Math.max(1, Math.min(2, dpr));
+  const scaledW = pageWidthPx * safeDpr;
+  const scaledH = pageHeightPx * safeDpr;
+  return (
+    scaledW * scaledH > TILE_MAX_PIXELS ||
+    scaledW > 2200 ||
+    scaledH > 2200
+  );
+}
+
+/**
+ * Compute a single viewport-clipped tile rectangle in page-local CSS pixels,
+ * padded slightly for smooth panning and clamped to page boundaries.
+ */
+export function computeVisibleTileRect(params: {
+  pageWidthPx: number;
+  pageHeightPx: number;
+  visibleLeftPx: number;
+  visibleTopPx: number;
+  visibleRightPx: number;
+  visibleBottomPx: number;
+  paddingPx?: number;
+}): PdfTileRect | null {
+  const { pageWidthPx, pageHeightPx } = params;
+  if (
+    !Number.isFinite(pageWidthPx) ||
+    !Number.isFinite(pageHeightPx) ||
+    pageWidthPx <= 0 ||
+    pageHeightPx <= 0
+  ) {
+    return null;
+  }
+  const pad = Math.max(0, params.paddingPx ?? 96);
+  const left = Math.max(0, Math.floor(params.visibleLeftPx - pad));
+  const top = Math.max(0, Math.floor(params.visibleTopPx - pad));
+  const right = Math.min(Math.ceil(pageWidthPx), Math.ceil(params.visibleRightPx + pad));
+  const bottom = Math.min(Math.ceil(pageHeightPx), Math.ceil(params.visibleBottomPx + pad));
+
+  const widthCss = right - left;
+  const heightCss = bottom - top;
+  if (widthCss <= 1 || heightCss <= 1) return null;
+
+  return { xCss: left, yCss: top, widthCss, heightCss };
 }

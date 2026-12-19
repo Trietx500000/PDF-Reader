@@ -6,7 +6,7 @@ import { computeFixedGridWindow } from '@/lib/pdfVirtualLayout';
 import { useFolioStore } from '@/store/useFolioStore';
 
 const SIDEBAR_ROW_HEIGHT_PX = 136;
-const MAX_SIDEBAR_THUMBS = 80;
+const MAX_SIDEBAR_THUMBS = 36;
 
 function putBoundedThumb(
   prev: Record<number, string>,
@@ -99,7 +99,12 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
 
   // Fetch thumbnails only for currently visible virtualized sidebar items
   useEffect(() => {
-    if (!tocOpen || tab !== 'thumbs') return;
+    if (!tocOpen || tab !== 'thumbs') {
+      setThumbState((prev) =>
+        Object.keys(prev.urls).length === 0 ? prev : { docHash, urls: {} }
+      );
+      return;
+    }
     if (thumbState.docHash !== docHash) {
       setThumbState({ docHash, urls: {} });
     }

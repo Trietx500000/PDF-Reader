@@ -275,7 +275,7 @@ export const ScreenshotModal: React.FC = () => {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ backgroundColor: 'rgba(15, 23, 42, 0.48)', backdropFilter: 'blur(3px)' }}
+      style={{ backgroundColor: 'rgba(15, 23, 42, 0.58)' }}
       onClick={() => setScreenshotDraft(null)}
     >
       <div

@@ -15,7 +15,7 @@ import { useFolioStore } from '@/store/useFolioStore';
 
 const ORGANIZER_CARD_HEIGHT_PX = 208;
 const ORGANIZER_ROW_HEIGHT_PX = 224; // 208 + gap-4 (16px)
-const MAX_ORGANIZER_THUMBS = 80;
+const MAX_ORGANIZER_THUMBS = 36;
 
 function putBoundedOrganizerThumb(
   prev: Record<number, string>,
@@ -65,6 +65,12 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
       : 4
   );
   const gridContainerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setThumbs({});
+    }
+  }, [open]);
 
   useEffect(() => {
     setThumbs({});
