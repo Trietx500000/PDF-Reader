@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { ChevronLeft, ChevronRight, Minus, Plus } from 'lucide-react';
 import type { PageEntry } from '@/types/folio';
 import { pdfEngine } from '@/lib/pdfEngine';
+import { computePageFilterStyle } from '@/lib/themes';
 import {
   buildVirtualStackLayout,
   captureScrollAnchor,
@@ -74,6 +75,12 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
 
   const pagesStackRef = useRef<HTMLDivElement>(null);
   const lastScrollTop = useRef(0);
+  const lastScrollTimeRef = useRef(0);
+  const scrollVelocityRef = useRef(0);
+  const pendingScrollRef = useRef<{ pageNum: number; offset: number } | null>(null);
+  const scrollOffsetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastReportedPageRef = useRef(currentPage);
+  lastReportedPageRef.current = currentPage;
   const scrollRafRef = useRef<number>(0);
   const isRestoringScrollRef = useRef(false);
   const restoredKeyRef = useRef<string>('');
@@ -177,6 +184,8 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     committedLayoutRef.current !== null &&
     committedLayoutRef.current !== stackLayout;
 
+  const opticalStyle = useMemo(() => computePageFilterStyle(preferences), [preferences]);
+
   const effectiveScrollTop = layoutChanged
     ? resolveScrollTopForAnchor(
         stackLayout,
@@ -185,7 +194,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
         paddingTopPx,
         112
       )
-    : scrollTop;
+    : (scrollContainerRef.current?.scrollTop ?? scrollTop);
 
   const virtualWindow = useMemo(
     () =>
@@ -388,17 +397,58 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     });
   }, []);
 
+  const flushPendingScrollOffset = useCallback(() => {
+    if (scrollOffsetTimerRef.current) {
+      clearTimeout(scrollOffsetTimerRef.current);
+      scrollOffsetTimerRef.current = null;
+    }
+    const pending = pendingScrollRef.current;
+    if (!pending) return;
+    pendingScrollRef.current = null;
+    setCurrentPage(docHash, pending.pageNum, pageEntries.length, pending.offset);
+  }, [docHash, pageEntries.length, setCurrentPage]);
+
+  useEffect(() => {
+    const onHideOrUnload = () => {
+      if (document.hidden || eventIsUnload()) {
+        flushPendingScrollOffset();
+      }
+    };
+    const eventIsUnload = () => true;
+    const onVisibility = () => {
+      if (document.hidden) flushPendingScrollOffset();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onHideOrUnload);
+    window.addEventListener('beforeunload', onHideOrUnload);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onHideOrUnload);
+      window.removeEventListener('beforeunload', onHideOrUnload);
+      flushPendingScrollOffset();
+    };
+  }, [flushPendingScrollOffset]);
+
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
     if (isRestoringScrollRef.current || suppressScrollSyncRef.current) return;
     const el = e.currentTarget;
     const st = el.scrollTop;
+    const now = performance.now();
+    const dt = now - lastScrollTimeRef.current;
+    if (dt > 0 && dt < 250) {
+      scrollVelocityRef.current = Math.abs(st - lastScrollTop.current) / (dt / 1000);
+    } else {
+      scrollVelocityRef.current = 0;
+    }
+    lastScrollTimeRef.current = now;
 
-    // Auto-retract HUD in Read mode when scrolling down
+    // Auto-retract HUD in Read mode only when visibility actually flips
     if (mode === 'read' && preferences.autoHideTopBarInRead) {
+      const currentlyVisible = useFolioStore.getState().hudVisible;
       if (st > lastScrollTop.current + 12 && st > 40) {
-        setHudVisible(false);
+        if (currentlyVisible) setHudVisible(false);
       } else if (st < lastScrollTop.current - 16 || st < 20) {
-        setHudVisible(true);
+        if (!currentlyVisible) setHudVisible(true);
       }
     }
     lastScrollTop.current = st;
@@ -408,7 +458,8 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
       setScrollTop(st);
     });
 
-    // O(log N) center page & sub-page offset detection for up to 10,000+ pages
+    // O(log N) center page & sub-page offset detection; commit immediately only on page change
+    // and defer fine sub-page offset writes until scroll settles / tab hides / closes
     if (isContinuous) {
       anchorRef.current = captureScrollAnchor(
         stackLayoutRef.current,
@@ -423,7 +474,19 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
         paddingTopPx
       );
       pdfEngine.setPriorityFocusPage(docHash, pageNum);
-      setCurrentPage(docHash, pageNum, pageEntries.length, scrollPageOffset);
+      if (pageNum !== lastReportedPageRef.current) {
+        lastReportedPageRef.current = pageNum;
+        pendingScrollRef.current = null;
+        if (scrollOffsetTimerRef.current) {
+          clearTimeout(scrollOffsetTimerRef.current);
+          scrollOffsetTimerRef.current = null;
+        }
+        setCurrentPage(docHash, pageNum, pageEntries.length, scrollPageOffset);
+      } else {
+        pendingScrollRef.current = { pageNum, offset: scrollPageOffset };
+        if (scrollOffsetTimerRef.current) clearTimeout(scrollOffsetTimerRef.current);
+        scrollOffsetTimerRef.current = setTimeout(flushPendingScrollOffset, 180);
+      }
     }
   };
 
@@ -745,6 +808,9 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
                 pageWidthPx={Math.round(basePageWidth)}
                 zoom={zoom}
                 scrollContainerRef={scrollContainerRef}
+                opticalStyle={opticalStyle}
+                lastScrollTimeRef={lastScrollTimeRef}
+                scrollVelocityRef={scrollVelocityRef}
                 isCurrentPage={visualNum === currentPage}
                 shouldRenderFull={shouldRenderFull}
                 pinPeekMode={pinPeekMode}

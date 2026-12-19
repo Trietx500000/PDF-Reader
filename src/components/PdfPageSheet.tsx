@@ -64,6 +64,9 @@ interface PdfPageSheetProps {
   pageWidthPx: number;
   zoom?: number;
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
+  opticalStyle?: ReturnType<typeof computePageFilterStyle>;
+  lastScrollTimeRef?: React.RefObject<number>;
+  scrollVelocityRef?: React.RefObject<number>;
   isCurrentPage?: boolean;
   shouldRenderFull: boolean;
   pinPeekMode: boolean;
@@ -185,6 +188,9 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
   pageWidthPx,
   zoom,
   scrollContainerRef,
+  opticalStyle: opticalStyleProp,
+  lastScrollTimeRef,
+  scrollVelocityRef,
   isCurrentPage,
   shouldRenderFull,
   pinPeekMode,
@@ -199,7 +205,6 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
   const studyTool = useFolioStore((s) => s.studyTool);
   const editTool = useFolioStore((s) => s.editTool);
   const activeStamp = useFolioStore((s) => s.activeStamp);
-  const preferences = useFolioStore((s) => s.preferences);
   const screenshotMode = useFolioStore((s) => s.screenshotMode);
   const setScreenshotDraft = useFolioStore((s) => s.setScreenshotDraft);
   const selectedTextBoxId = useFolioStore((s) => s.selectedTextBoxId);
@@ -271,7 +276,10 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
 
   const pageId = entry.key;
   const pageHeightPx = Math.round(pageWidthPx / Math.max(0.35, aspectRatio));
-  const opticalStyle = useMemo(() => computePageFilterStyle(preferences), [preferences]);
+  const opticalStyle = useMemo(
+    () => opticalStyleProp ?? computePageFilterStyle(useFolioStore.getState().preferences),
+    [opticalStyleProp]
+  );
 
   const isSelectMode =
     (mode === 'edit' && editTool === 'select') ||
@@ -345,13 +353,21 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
     }
 
     let textTimer: ReturnType<typeof setTimeout> | null = null;
+    let textIdleId: number | null = null;
     let renderTimer: ReturnType<typeof setTimeout> | null = null;
     const identityKey = `${docHash}:${entry.key}:${entryRotation}`;
     const isInitialPaintForPage = renderedIdentityRef.current !== identityKey;
-    const debounceMs = isInitialPaintForPage ? 0 : 90;
+    const baseDebounceMs = isInitialPaintForPage ? 0 : 90;
 
     const runRender = () => {
       if (cancelled || !canvasRef.current) return;
+      // Defer new PDF.js raster paints briefly during high-velocity scroll flings
+      const lastScrollMs = lastScrollTimeRef?.current ?? 0;
+      const scrollVel = scrollVelocityRef?.current ?? 0;
+      if (lastScrollMs > 0 && scrollVel > 2200 && performance.now() - lastScrollMs < 80) {
+        renderTimer = setTimeout(runRender, 80);
+        return;
+      }
       void pdfEngine
         .renderPageToCanvas(
           docHash,
@@ -364,7 +380,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
         .then(() => {
           if (cancelled) return;
           renderedIdentityRef.current = identityKey;
-          textTimer = setTimeout(() => {
+          const loadText = () => {
             if (cancelled) return;
             void pdfEngine
               .getTextItems(docHash, pdfPageNum)
@@ -385,10 +401,27 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
               .catch(() => {
                 if (!cancelled) setTextSpans([]);
               });
-          }, 40);
+          };
+          if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+            textIdleId = (
+              window as Window & {
+                requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number;
+              }
+            ).requestIdleCallback(loadText, { timeout: 150 });
+          } else {
+            textTimer = setTimeout(loadText, 40);
+          }
         })
         .catch(handlePdfError);
     };
+
+    const startVelocity = scrollVelocityRef?.current ?? 0;
+    const startLastScroll = lastScrollTimeRef?.current ?? 0;
+    const flingActive =
+      startLastScroll > 0 &&
+      startVelocity > 2200 &&
+      performance.now() - startLastScroll < 80;
+    const debounceMs = flingActive ? 80 : baseDebounceMs;
 
     if (debounceMs === 0) {
       runRender();
@@ -399,6 +432,15 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
     return () => {
       cancelled = true;
       if (textTimer) clearTimeout(textTimer);
+      if (
+        textIdleId !== null &&
+        typeof window !== 'undefined' &&
+        'cancelIdleCallback' in window
+      ) {
+        (
+          window as Window & { cancelIdleCallback: (id: number) => void }
+        ).cancelIdleCallback(textIdleId);
+      }
       if (renderTimer) clearTimeout(renderTimer);
     };
   }, [
@@ -411,6 +453,8 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
     pageWidthPx,
     shouldRenderFull,
     useTiledRender,
+    lastScrollTimeRef,
+    scrollVelocityRef,
     onPageAspectRatio,
   ]);
 
@@ -856,14 +900,15 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
             const prepared = prepareMixTexImagePayload(crop);
             setOcrScanningBox({ x, y, width: w, height: h });
             const currentColors = useFolioStore.getState();
+            const prefs = currentColors.preferences;
             const inkColor = currentColors.getActiveInkColor('pen');
             void recognizeFormulaLatex({
               prepared,
-              modelId: preferences.activeOcrModelId ?? 'mixtex-onnx',
-              customModelDir: preferences.ocrCustomModelPath,
-              customRuntimePath: preferences.ocrCustomRuntimePath,
-              endpointUrl: preferences.ocrLocalEndpointUrl,
-              maxTokens: preferences.ocrMaxTokens,
+              modelId: prefs.activeOcrModelId ?? 'mixtex-onnx',
+              customModelDir: prefs.ocrCustomModelPath,
+              customRuntimePath: prefs.ocrCustomRuntimePath,
+              endpointUrl: prefs.ocrLocalEndpointUrl,
+              maxTokens: prefs.ocrMaxTokens,
             })
               .then((res) => {
                 const id = `math-${Date.now()}`;
@@ -916,12 +961,13 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
           try {
             const prepared = preparePageTextImagePayload(crop, 1280);
             setOcrScanningBox({ x, y, width: w, height: h });
+            const prefs = useFolioStore.getState().preferences;
             void recognizePageText({
               prepared,
-              modelId: preferences.activeTextOcrModelId ?? 'ppocr-en-lite',
-              customModelDir: preferences.ocrCustomModelPath,
-              customRuntimePath: preferences.ocrCustomRuntimePath,
-              endpointUrl: preferences.ocrLocalEndpointUrl,
+              modelId: prefs.activeTextOcrModelId ?? 'ppocr-en-lite',
+              customModelDir: prefs.ocrCustomModelPath,
+              customRuntimePath: prefs.ocrCustomRuntimePath,
+              endpointUrl: prefs.ocrLocalEndpointUrl,
             })
               .then((res) => {
                 if (!res.plainText.trim()) {
@@ -1059,6 +1105,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
         style={{
           width: pageWidthPx,
           height: pageHeightPx,
+          contain: 'layout paint style',
           backgroundColor: 'var(--bg-paper)',
           cursor:
             screenshotMode || pinPeekMode

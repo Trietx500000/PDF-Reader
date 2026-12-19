@@ -170,7 +170,7 @@ export const FloatingBottomTray: React.FC<FloatingBottomTrayProps> = ({
           overTrayRef.current = false;
           scheduleHideIfIdle();
         }}
-        className={`fixed left-1/2 -translate-x-1/2 z-30 max-w-[96vw] md:max-w-[calc(100vw-230px)] lg:max-w-[96vw] folio-bottom-tray transition-all duration-200 ease-out ${
+        className={`fixed left-1/2 -translate-x-1/2 z-30 max-w-[96vw] md:max-w-[calc(100vw-230px)] lg:max-w-[96vw] folio-bottom-tray transition-[transform,opacity] duration-200 ease-out ${
           isVisible
             ? 'translate-y-0 opacity-100'
             : 'translate-y-[calc(100%+28px)] opacity-0 pointer-events-none'

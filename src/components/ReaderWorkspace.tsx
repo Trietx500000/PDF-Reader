@@ -92,15 +92,32 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
 
   const meta = library.find((d) => d.docHash === activeDocHash);
   const sidecar = activeDocHash ? sidecars[activeDocHash] : undefined;
+  const pageCount = meta?.pageCount ?? 1;
+  const pageOrder = sidecar?.pageOrder;
+  const insertedPages = sidecar?.insertedPages;
 
   const pageEntries = useMemo(
-    () => buildPageEntries(meta?.pageCount ?? 1, sidecar),
-    [meta?.pageCount, sidecar]
+    () => buildPageEntries(pageCount, sidecar),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [pageCount, pageOrder, insertedPages]
   );
+
+  const prevOverlayBucketsRef = useRef<Map<string, PageOverlaySlice>>(new Map());
+  const highlights = sidecar?.highlights;
+  const strokes = sidecar?.strokes;
+  const textBoxes = sidecar?.textBoxes;
+  const mathNodes = sidecar?.mathNodes;
+  const noteBoxes = sidecar?.noteBoxes;
+  const stamps = sidecar?.stamps;
+  const whiteouts = sidecar?.whiteouts;
+  const images = sidecar?.images;
 
   const overlaysByPageId = useMemo(() => {
     const map = new Map<string, PageOverlaySlice>();
-    if (!sidecar) return map;
+    if (!highlights && !strokes && !textBoxes && !mathNodes && !noteBoxes && !stamps && !whiteouts && !images) {
+      prevOverlayBucketsRef.current = map;
+      return map;
+    }
     const ensure = (pageId: string): PageOverlaySlice => {
       let bucket = map.get(pageId);
       if (!bucket) {
@@ -118,16 +135,43 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
       }
       return bucket;
     };
-    for (const item of sidecar.highlights) ensure(item.pageId).highlights.push(item);
-    for (const item of sidecar.strokes) ensure(item.pageId).strokes.push(item);
-    for (const item of sidecar.textBoxes) ensure(item.pageId).textBoxes.push(item);
-    for (const item of sidecar.mathNodes) ensure(item.pageId).mathNodes.push(item);
-    for (const item of sidecar.noteBoxes) ensure(item.pageId).noteBoxes.push(item);
-    for (const item of sidecar.stamps) ensure(item.pageId).stamps.push(item);
-    for (const item of sidecar.whiteouts) ensure(item.pageId).whiteouts.push(item);
-    for (const item of sidecar.images) ensure(item.pageId).images.push(item);
+    if (highlights) for (const item of highlights) ensure(item.pageId).highlights.push(item);
+    if (strokes) for (const item of strokes) ensure(item.pageId).strokes.push(item);
+    if (textBoxes) for (const item of textBoxes) ensure(item.pageId).textBoxes.push(item);
+    if (mathNodes) for (const item of mathNodes) ensure(item.pageId).mathNodes.push(item);
+    if (noteBoxes) for (const item of noteBoxes) ensure(item.pageId).noteBoxes.push(item);
+    if (stamps) for (const item of stamps) ensure(item.pageId).stamps.push(item);
+    if (whiteouts) for (const item of whiteouts) ensure(item.pageId).whiteouts.push(item);
+    if (images) for (const item of images) ensure(item.pageId).images.push(item);
+
+    // Reuse unchanged page bucket references so React.memo(PdfPageSheet) skips unrelated pages
+    const prevBuckets = prevOverlayBucketsRef.current;
+    const sameArray = <T,>(a: T[], b: T[]): boolean => {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+      }
+      return true;
+    };
+    for (const [pageId, nextBucket] of map.entries()) {
+      const prevBucket = prevBuckets.get(pageId);
+      if (
+        prevBucket &&
+        sameArray(prevBucket.highlights, nextBucket.highlights) &&
+        sameArray(prevBucket.strokes, nextBucket.strokes) &&
+        sameArray(prevBucket.textBoxes, nextBucket.textBoxes) &&
+        sameArray(prevBucket.mathNodes, nextBucket.mathNodes) &&
+        sameArray(prevBucket.noteBoxes, nextBucket.noteBoxes) &&
+        sameArray(prevBucket.stamps, nextBucket.stamps) &&
+        sameArray(prevBucket.whiteouts, nextBucket.whiteouts) &&
+        sameArray(prevBucket.images, nextBucket.images)
+      ) {
+        map.set(pageId, prevBucket);
+      }
+    }
+    prevOverlayBucketsRef.current = map;
     return map;
-  }, [sidecar]);
+  }, [highlights, strokes, textBoxes, mathNodes, noteBoxes, stamps, whiteouts, images]);
 
   const jumpToPage = useCallback(
     (pageNum: number) => {

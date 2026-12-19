@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import {
   assembleSidecarFromSql,
+  captureSidecarOverlayRefs,
   computeSidecarDelta,
   createEmptySidecar,
+  hasSidecarOverlayChanges,
   partitionSidecarByPage,
 } from '@/lib/storage';
 
@@ -80,5 +82,30 @@ describe('per-page sidecar delta partitioning and SQLite assembly', () => {
     expect(reassembled.highlights.length).toBe(1);
     expect(reassembled.strokes.length).toBe(2);
     expect(reassembled.updatedAt).toBe(9999);
+  });
+
+  test('hasSidecarOverlayChanges ignores scroll/zoom-only updates and detects overlay mutations', () => {
+    const base = createEmptySidecar('doc_refs_1');
+    const refs = captureSidecarOverlayRefs(base);
+
+    const scrolled = { ...base, currentPage: 5, scrollPageOffset: 0.42, zoom: 1.5 };
+    expect(hasSidecarOverlayChanges(refs, scrolled)).toBe(false);
+
+    const withHighlight = {
+      ...scrolled,
+      highlights: [
+        {
+          id: 'h1',
+          pageId: 'pdf:4',
+          pageIndex: 4,
+          color: 'gold' as const,
+          text: 'test',
+          rects: [],
+          createdAt: 1,
+        },
+      ],
+    };
+    expect(hasSidecarOverlayChanges(refs, withHighlight)).toBe(true);
+    expect(hasSidecarOverlayChanges(undefined, base)).toBe(true);
   });
 });

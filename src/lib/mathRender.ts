@@ -1,12 +1,35 @@
 import katex from 'katex';
 
 const MAX_RENDER_INPUT = 50_000;
+const MAX_KATEX_CACHE = 256;
 const KATEX_SAFE_OPTS = {
   throwOnError: false,
   trust: false,
   maxExpand: 100,
   maxSize: 20,
 } as const;
+
+const markdownKatexCache = new Map<string, string>();
+const latexOnlyCache = new Map<string, string>();
+
+function getCached(cache: Map<string, string>, key: string): string | undefined {
+  const hit = cache.get(key);
+  if (hit !== undefined) {
+    cache.delete(key);
+    cache.set(key, hit);
+  }
+  return hit;
+}
+
+function setCached(cache: Map<string, string>, key: string, value: string): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= MAX_KATEX_CACHE) {
+    const oldest = cache.keys().next();
+    if (!oldest.done) cache.delete(oldest.value);
+  }
+  cache.set(key, value);
+}
 
 function escapeHtml(text: string): string {
   return text
@@ -23,6 +46,8 @@ function escapeHtml(text: string): string {
 export function renderMarkdownWithKatex(rawInput: string): string {
   const input =
     rawInput.length > MAX_RENDER_INPUT ? rawInput.slice(0, MAX_RENDER_INPUT) : rawInput;
+  const cached = getCached(markdownKatexCache, input);
+  if (cached !== undefined) return cached;
   const tokens: { type: 'text' | 'inline-math' | 'block-math'; value: string }[] = [];
   let i = 0;
 
@@ -53,7 +78,7 @@ export function renderMarkdownWithKatex(rawInput: string): string {
     i = end;
   }
 
-  return tokens
+  const html = tokens
     .map((tok) => {
       if (tok.type === 'block-math') {
         try {
@@ -89,16 +114,24 @@ export function renderMarkdownWithKatex(rawInput: string): string {
       return html;
     })
     .join('');
+  setCached(markdownKatexCache, input, html);
+  return html;
 }
 
 export function renderLatexOnly(latex: string, displayMode = true): string {
   const capped = latex.length > MAX_RENDER_INPUT ? latex.slice(0, MAX_RENDER_INPUT) : latex;
+  const cacheKey = `${displayMode ? '1' : '0'}:${capped}`;
+  const cached = getCached(latexOnlyCache, cacheKey);
+  if (cached !== undefined) return cached;
+  let rendered: string;
   try {
-    return katex.renderToString(capped.trim() || '\\;', {
+    rendered = katex.renderToString(capped.trim() || '\\;', {
       displayMode,
       ...KATEX_SAFE_OPTS,
     });
   } catch {
-    return escapeHtml(capped);
+    rendered = escapeHtml(capped);
   }
+  setCached(latexOnlyCache, cacheKey, rendered);
+  return rendered;
 }

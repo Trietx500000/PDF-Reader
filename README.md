@@ -133,6 +133,13 @@ bun run tauri android build -- --apk
 
 ## Release Notes
 
+### Unreleased
+
+**Changed**
+- **120fps Ink rendering:** `InkCanvas` now uses a proportional fixed SVG coordinate space (`1000 × coordH`), a `WeakMap` path cache so zoom/resize never recomputes unchanged `perfect-freehand` strokes, `rAF` + DOM ref draft strokes (zero React re-renders while writing), cached `getBoundingClientRect()` per drag, and bounding-box + squared-distance eraser hit testing.
+- **Scroll path & sidecar saves:** `ReaderWorkspace` splits `buildPageEntries` / `overlaysByPageId` dependencies and reuses unchanged page bucket objects; `PdfViewport` commits `currentPage` immediately on page changes while deferring fine `scrollPageOffset` updates until idle / tab hide / unload; `saveSidecar` uses a header-only `save_sidecar_delta_sql` fast path when no annotation arrays changed.
+- **Page sheet & motion:** `PdfPageSheet` receives memoized `opticalStyle` from `PdfViewport` (removing full `preferences` subscriptions), adds `contain: layout paint style` on the inner page sheet, defers new PDF.js paints briefly during high-velocity scroll flings (`> 2200 px/s`), and schedules text extraction via `requestIdleCallback`. `mathRender` adds 256-entry LRU caches for KaTeX HTML. `ReadingRuler` tracks via `rAF` + `translate3d` (`ResizeObserver`-backed), and `FloatingBottomTray` uses `transition-[transform,opacity]`.
+
 ### v1.9.0
 
 **Added**

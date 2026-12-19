@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import { getStroke } from 'perfect-freehand';
 import type { InkStroke } from '@/types/folio';
 import { useFolioStore } from '@/store/useFolioStore';
@@ -15,6 +15,65 @@ export function getSvgPathFromStroke(points: number[][]): string {
   );
   d.push('Z');
   return d.join(' ');
+}
+
+export const INK_COORD_WIDTH = 1000;
+
+export function computeInkCoordHeight(widthPx: number, heightPx: number): number {
+  const safeW = Math.max(1, widthPx);
+  const safeH = Math.max(1, heightPx);
+  return Math.max(1, Math.round(INK_COORD_WIDTH * (safeH / safeW)));
+}
+
+export function hitTestStrokeNormalized(
+  stroke: InkStroke,
+  nx: number,
+  ny: number,
+  radius: number
+): boolean {
+  const pts = stroke.points;
+  if (pts.length === 0) return false;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const px = pts[i][0];
+    const py = pts[i][1];
+    if (px < minX) minX = px;
+    if (py < minY) minY = py;
+    if (px > maxX) maxX = px;
+    if (py > maxY) maxY = py;
+  }
+  if (nx < minX - radius || nx > maxX + radius || ny < minY - radius || ny > maxY + radius) {
+    return false;
+  }
+  const r2 = radius * radius;
+  for (let i = 0; i < pts.length; i++) {
+    const dx = pts[i][0] - nx;
+    const dy = pts[i][1] - ny;
+    if (dx * dx + dy * dy < r2) return true;
+  }
+  return false;
+}
+
+const strokePathCache = new WeakMap<
+  InkStroke,
+  { coordH: number; smoothing: number; d: string }
+>();
+
+function getCachedStrokeSvgPath(
+  stroke: InkStroke,
+  coordH: number,
+  smoothing: number
+): string {
+  const cached = strokePathCache.get(stroke);
+  if (cached && cached.coordH === coordH && cached.smoothing === smoothing) {
+    return cached.d;
+  }
+  const d = renderStrokeSvgPath(stroke, INK_COORD_WIDTH, coordH, smoothing);
+  strokePathCache.set(stroke, { coordH, smoothing, d });
+  return d;
 }
 
 export function renderStrokeSvgPath(
@@ -104,7 +163,10 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
   const penSmoothing = useFolioStore((s) => s.preferences.penSmoothing);
 
   const svgRef = useRef<SVGSVGElement>(null);
-  const [draftPoints, setDraftPoints] = useState<[number, number, number][] | null>(null);
+  const svgRectRef = useRef<DOMRect | null>(null);
+  const draftPathRef = useRef<SVGPathElement>(null);
+  const draftPointsRef = useRef<[number, number, number][] | null>(null);
+  const draftRafRef = useRef<number>(0);
   const activePointerId = useRef<number | null>(null);
   const isErasing = useRef(false);
   const eraserRecordedRef = useRef(false);
@@ -116,15 +178,68 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
   } | null>(null);
 
   const canDraw = activeTool !== 'none';
+  const coordW = INK_COORD_WIDTH;
+  const coordH = useMemo(() => computeInkCoordHeight(widthPx, heightPx), [widthPx, heightPx]);
 
   const toNormalized = (e: React.PointerEvent<SVGElement>): [number, number, number] => {
-    const svg = svgRef.current ?? (e.currentTarget as unknown as SVGSVGElement);
-    const rect = svg.getBoundingClientRect();
+    const rect =
+      svgRectRef.current ??
+      (svgRef.current ?? (e.currentTarget as unknown as SVGSVGElement)).getBoundingClientRect();
     const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
     const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
     const pressure = e.pointerType === 'pen' && e.pressure > 0 ? e.pressure : 0.5;
     return [x, y, pressure];
   };
+
+  const paintDraftPath = () => {
+    const el = draftPathRef.current;
+    const pts = draftPointsRef.current;
+    if (!el || !pts || activeTool === 'eraser' || activeTool === 'none') {
+      if (el) el.setAttribute('d', '');
+      return;
+    }
+    const isHi = activeTool === 'highlighter';
+    const fake: InkStroke = {
+      id: 'draft',
+      pageId,
+      tool: activeTool,
+      color: getActiveInkColor(activeTool),
+      size: isHi ? 22 : activeTool === 'pen' ? 4.2 : 3.2,
+      opacity: isHi ? 0.36 : 0.96,
+      multiply: isHi,
+      points: pts,
+      createdAt: 0,
+    };
+    el.setAttribute('d', renderStrokeSvgPath(fake, coordW, coordH, penSmoothing));
+  };
+
+  const scheduleDraftPaint = () => {
+    if (draftRafRef.current) return;
+    draftRafRef.current = requestAnimationFrame(() => {
+      draftRafRef.current = 0;
+      paintDraftPath();
+    });
+  };
+
+  const clearDraftPath = () => {
+    if (draftRafRef.current) {
+      cancelAnimationFrame(draftRafRef.current);
+      draftRafRef.current = 0;
+    }
+    draftPointsRef.current = null;
+    if (draftPathRef.current) {
+      draftPathRef.current.setAttribute('d', '');
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (draftRafRef.current) {
+        cancelAnimationFrame(draftRafRef.current);
+        draftRafRef.current = 0;
+      }
+    };
+  }, []);
 
   const ensureEraserRecorded = () => {
     if (!eraserRecordedRef.current) {
@@ -142,7 +257,7 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
     if (eraserMode === 'whole') {
       const hitIds: string[] = [];
       for (const st of currentPageStrokes) {
-        if (st.points.some(([px, py]) => Math.hypot(px - nx, py - ny) < hitRadius)) {
+        if (hitTestStrokeNormalized(st, nx, ny, hitRadius)) {
           hitIds.push(st.id);
         }
       }
@@ -151,14 +266,22 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
         removeStrokes(docHash, hitIds, false);
       }
     } else {
+      const segRadius = hitRadius * 0.85;
+      const segR2 = segRadius * segRadius;
       let changed = false;
       const nextPageStrokes: InkStroke[] = [];
       for (const st of currentPageStrokes) {
+        if (!hitTestStrokeNormalized(st, nx, ny, segRadius)) {
+          nextPageStrokes.push(st);
+          continue;
+        }
         const segments: [number, number, number][][] = [];
         let current: [number, number, number][] = [];
         let hitAny = false;
         for (const pt of st.points) {
-          if (Math.hypot(pt[0] - nx, pt[1] - ny) < hitRadius * 0.85) {
+          const dx = pt[0] - nx;
+          const dy = pt[1] - ny;
+          if (dx * dx + dy * dy < segR2) {
             hitAny = true;
             if (current.length >= 2) segments.push(current);
             current = [];
@@ -195,6 +318,7 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
 
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
+    svgRectRef.current = (svgRef.current ?? e.currentTarget).getBoundingClientRect();
     activePointerId.current = e.pointerId;
 
     const pt = toNormalized(e);
@@ -205,7 +329,19 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
       return;
     }
 
-    setDraftPoints([pt]);
+    draftPointsRef.current = [pt];
+    const el = draftPathRef.current;
+    if (el) {
+      el.setAttribute('fill', getActiveInkColor(activeTool));
+      el.setAttribute('fill-opacity', String(activeTool === 'highlighter' ? 0.36 : 0.96));
+      el.style.mixBlendMode =
+        activeTool === 'highlighter'
+          ? isDarkPage
+            ? 'screen'
+            : 'multiply'
+          : 'normal';
+    }
+    scheduleDraftPaint();
   };
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -231,17 +367,20 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
       eraseAt(pt[0], pt[1]);
       return;
     }
-    setDraftPoints((prev) => {
-      if (!prev) return null;
-      const last = prev[prev.length - 1];
-      if (last && Math.hypot(pt[0] - last[0], pt[1] - last[1]) < 0.0012) {
-        return prev;
-      }
-      return [...prev, pt];
-    });
+    const pts = draftPointsRef.current;
+    if (!pts) return;
+    const last = pts[pts.length - 1];
+    if (last) {
+      const dx = pt[0] - last[0];
+      const dy = pt[1] - last[1];
+      if (dx * dx + dy * dy < 0.0012 * 0.0012) return;
+    }
+    pts.push(pt);
+    scheduleDraftPaint();
   };
 
   const finishStroke = (e: React.PointerEvent<SVGSVGElement>) => {
+    svgRectRef.current = null;
     if (dragStrokeRef.current) {
       dragStrokeRef.current = null;
       return;
@@ -251,8 +390,9 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
     isErasing.current = false;
     eraserRecordedRef.current = false;
 
-    if (!draftPoints || activeTool === 'eraser' || activeTool === 'none') {
-      setDraftPoints(null);
+    const pts = draftPointsRef.current;
+    if (!pts || pts.length === 0 || activeTool === 'eraser' || activeTool === 'none') {
+      clearDraftPath();
       return;
     }
 
@@ -267,52 +407,35 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
       opacity: isHi ? 0.36 : 0.96,
       multiply: isHi,
       points:
-        draftPoints.length === 1
-          ? [draftPoints[0], [draftPoints[0][0] + 0.001, draftPoints[0][1] + 0.001, draftPoints[0][2]]]
-          : draftPoints,
+        pts.length === 1
+          ? [pts[0], [pts[0][0] + 0.001, pts[0][1] + 0.001, pts[0][2]]]
+          : pts.slice(),
       createdAt: Date.now(),
     };
+    clearDraftPath();
     addStroke(docHash, newStroke);
-    setDraftPoints(null);
   };
-
-  const draftPath = useMemo(() => {
-    if (!draftPoints || activeTool === 'eraser' || activeTool === 'none') return '';
-    const isHi = activeTool === 'highlighter';
-    const fake: InkStroke = {
-      id: 'draft',
-      pageId,
-      tool: activeTool,
-      color: getActiveInkColor(activeTool),
-      size: isHi ? 22 : activeTool === 'pen' ? 4.2 : 3.2,
-      opacity: isHi ? 0.36 : 0.96,
-      multiply: isHi,
-      points: draftPoints,
-      createdAt: 0,
-    };
-    return renderStrokeSvgPath(fake, widthPx, heightPx, penSmoothing);
-  }, [draftPoints, activeTool, widthPx, heightPx, penSmoothing, pageId, getActiveInkColor]);
 
   const strokePaths = useMemo(
     () =>
       strokes.map((st) => ({
         st,
-        d: renderStrokeSvgPath(st, widthPx, heightPx, penSmoothing),
+        d: getCachedStrokeSvgPath(st, coordH, penSmoothing),
       })),
-    [strokes, widthPx, heightPx, penSmoothing]
+    [strokes, coordH, penSmoothing]
   );
 
   const selectedStroke = selectedStrokeId
     ? strokes.find((s) => s.id === selectedStrokeId) ?? null
     : null;
   const selectedBounds = selectedStroke
-    ? getStrokeBoundsPx(selectedStroke, widthPx, heightPx)
+    ? getStrokeBoundsPx(selectedStroke, coordW, coordH)
     : null;
 
   return (
     <svg
       ref={svgRef}
-      viewBox={`0 0 ${Math.max(1, widthPx)} ${Math.max(1, heightPx)}`}
+      viewBox={`0 0 ${coordW} ${coordH}`}
       className="absolute inset-0 w-full h-full z-15"
       style={{
         pointerEvents: canDraw ? 'auto' : 'none',
@@ -350,6 +473,7 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
               e.stopPropagation();
               onSelectStroke?.(st.id);
               const pt = toNormalized(e);
+              svgRectRef.current = svgRef.current?.getBoundingClientRect() ?? null;
               dragStrokeRef.current = {
                 id: st.id,
                 lastNx: pt[0],
@@ -375,6 +499,7 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
               }
             }}
             onPointerUp={() => {
+              svgRectRef.current = null;
               dragStrokeRef.current = null;
             }}
             onContextMenu={(e) => {
@@ -403,21 +528,7 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
         />
       )}
 
-      {draftPath && activeTool !== 'eraser' && activeTool !== 'none' && (
-        <path
-          d={draftPath}
-          fill={getActiveInkColor(activeTool)}
-          fillOpacity={activeTool === 'highlighter' ? 0.36 : 0.96}
-          style={{
-            mixBlendMode:
-              activeTool === 'highlighter'
-                ? isDarkPage
-                  ? 'screen'
-                  : 'multiply'
-                : 'normal',
-          }}
-        />
-      )}
+      <path ref={draftPathRef} d="" pointerEvents="none" />
     </svg>
   );
 };

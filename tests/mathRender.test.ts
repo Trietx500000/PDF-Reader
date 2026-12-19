@@ -26,4 +26,17 @@ describe('mathRender XSS safety and formatting', () => {
     const huge = 'x'.repeat(60_000);
     expect(renderMarkdownWithKatex(huge).length).toBeLessThan(60_000);
   });
+
+  test('caches repeated renders while differentiating displayMode', () => {
+    const inline1 = renderLatexOnly('\\alpha + \\beta', false);
+    const inline2 = renderLatexOnly('\\alpha + \\beta', false);
+    const block = renderLatexOnly('\\alpha + \\beta', true);
+    expect(inline2).toBe(inline1);
+    expect(block).toContain('katex-display');
+    expect(inline1).not.toContain('katex-display');
+
+    const md1 = renderMarkdownWithKatex('Test $a^2 + b^2 = c^2$');
+    const md2 = renderMarkdownWithKatex('Test $a^2 + b^2 = c^2$');
+    expect(md2).toBe(md1);
+  });
 });

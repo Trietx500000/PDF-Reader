@@ -538,7 +538,52 @@ export function assembleSidecarFromSql(
 
 // ---------- Native SQLite Bootstrap & One-Time Migration ----------
 
+export interface SidecarOverlayRefs {
+  highlights: DocumentSidecar['highlights'];
+  strokes: DocumentSidecar['strokes'];
+  textBoxes: DocumentSidecar['textBoxes'];
+  mathNodes: DocumentSidecar['mathNodes'];
+  noteBoxes: DocumentSidecar['noteBoxes'];
+  stamps: DocumentSidecar['stamps'];
+  whiteouts: DocumentSidecar['whiteouts'];
+  images: DocumentSidecar['images'];
+  formulaPeeks: DocumentSidecar['formulaPeeks'];
+}
+
+export function captureSidecarOverlayRefs(sidecar: DocumentSidecar): SidecarOverlayRefs {
+  return {
+    highlights: sidecar.highlights,
+    strokes: sidecar.strokes,
+    textBoxes: sidecar.textBoxes,
+    mathNodes: sidecar.mathNodes,
+    noteBoxes: sidecar.noteBoxes,
+    stamps: sidecar.stamps,
+    whiteouts: sidecar.whiteouts,
+    images: sidecar.images,
+    formulaPeeks: sidecar.formulaPeeks,
+  };
+}
+
+export function hasSidecarOverlayChanges(
+  prev: SidecarOverlayRefs | undefined,
+  next: DocumentSidecar
+): boolean {
+  if (!prev) return true;
+  return (
+    prev.highlights !== next.highlights ||
+    prev.strokes !== next.strokes ||
+    prev.textBoxes !== next.textBoxes ||
+    prev.mathNodes !== next.mathNodes ||
+    prev.noteBoxes !== next.noteBoxes ||
+    prev.stamps !== next.stamps ||
+    prev.whiteouts !== next.whiteouts ||
+    prev.images !== next.images ||
+    prev.formulaPeeks !== next.formulaPeeks
+  );
+}
+
 const lastSavedPageSnapshots = new Map<string, Map<string, string>>();
+const lastSavedOverlayRefs = new Map<string, SidecarOverlayRefs>();
 let nativeBootstrapCache: WorkspaceBootstrap | null = null;
 let nativeBootstrapPromise: Promise<WorkspaceBootstrap | null> | null = null;
 
@@ -817,6 +862,7 @@ export function normalizeSidecar(docHash: string, raw: unknown): DocumentSidecar
 export async function deleteDocumentCompletely(docHash: string): Promise<void> {
   nativeBootstrapCache = null;
   lastSavedPageSnapshots.delete(docHash);
+  lastSavedOverlayRefs.delete(docHash);
   await Promise.all([
     idbDelete(STORE_DOCS, docHash),
     idbDelete(STORE_LIBRARY, docHash),
@@ -887,6 +933,36 @@ export async function saveSidecar(sidecar: DocumentSidecar): Promise<void> {
   if (isTauriRuntime()) {
     await trackStorageWrite(
       (async () => {
+        const prevRefs = lastSavedOverlayRefs.get(payload.docHash);
+        const hasPrevPages = lastSavedPageSnapshots.has(payload.docHash);
+        if (hasPrevPages && !hasSidecarOverlayChanges(prevRefs, payload)) {
+          // Header-only fast path (scroll/zoom/bookmark/page order): skip full page re-serialization
+          const header: SidecarViewHeader = {
+            version: 1,
+            docHash: payload.docHash,
+            currentPage: payload.currentPage,
+            scrollPageOffset: payload.scrollPageOffset ?? 0,
+            zoom: payload.zoom,
+            bookmarks: payload.bookmarks,
+            pageOrder: payload.pageOrder,
+            insertedPages: payload.insertedPages,
+            formulaPeeks: payload.formulaPeeks.map((fp) => ({
+              ...fp,
+              dataUrl: dehydrateAssetRefSync(fp.dataUrl),
+            })),
+            scratchpadTemplate: payload.scratchpadTemplate,
+            updatedAt: payload.updatedAt,
+          };
+          await invokeTauri('save_sidecar_delta_sql', {
+            docHash: payload.docHash,
+            headerJson: JSON.stringify(header),
+            upsertedPages: [],
+            deletedPageIds: [],
+            updatedAt: payload.updatedAt,
+          });
+          return;
+        }
+
         const cleaned = await externalizeSidecarAssets(payload);
         const { headerJson, pages } = partitionSidecarByPage(cleaned);
         const prevMap = lastSavedPageSnapshots.get(cleaned.docHash);
@@ -899,6 +975,7 @@ export async function saveSidecar(sidecar: DocumentSidecar): Promise<void> {
           updatedAt: cleaned.updatedAt,
         });
         lastSavedPageSnapshots.set(cleaned.docHash, pages);
+        lastSavedOverlayRefs.set(cleaned.docHash, captureSidecarOverlayRefs(payload));
       })()
     );
     return;
