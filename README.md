@@ -1,6 +1,6 @@
 # Folio — Warm Tactile Academic PDF Reader, Study & Homework Studio
 
-Folio (**v1.8.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
+Folio (**v1.9.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
 
 ---
 
@@ -124,8 +124,8 @@ bun run tauri android build -- --apk
 - **CI (`.github/workflows/ci.yml`):** Runs `audit:paths`, `bun test`, `bun run build` (`tsc --noEmit && vite build`), and `cargo test` across Ubuntu (`ubuntu-22.04`), Windows (`windows-latest`), and macOS (`macos-latest`) on every push and PR to `main`.
 - **Desktop Release Installers (`.github/workflows/release.yml`):** Builds Windows (`.msi`, `-setup.exe`), macOS Universal Apple Silicon + Intel (`.dmg`, `.app.tar.gz`), and Linux (`.deb`, `.rpm`, `.AppImage`), and publishes them to GitHub Releases on `v*` tags (supporting optional Apple/Tauri signing secrets when present):
   ```bash
-  git tag -a v1.8.0 -m "Folio v1.8.0"
-  git push origin v1.8.0
+  git tag -a v1.9.0 -m "Folio v1.9.0"
+  git push origin v1.9.0
   ```
   Or run **Release Desktop Installers -> Run workflow** manually to build and upload installer workflow artifacts.
 
@@ -133,7 +133,7 @@ bun run tauri android build -- --apk
 
 ## Release Notes
 
-### Unreleased
+### v1.9.0
 
 **Added**
 - **Deep PDF security scan:** New Rust `pdf_security.rs` streams each opened PDF for JavaScript, auto-launch / URI / submit actions, embedded files, encryption anomalies, and malformed structure, with an in-reader `PdfSecurityBanner`. The scan runs asynchronously so opening stays instant.
