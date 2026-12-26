@@ -151,6 +151,55 @@ export async function exportWorkspaceBackupZip(): Promise<{ docCount: number; as
   return { docCount, assetCount };
 }
 
+const SENSITIVE_HOST_PREF_KEYS = new Set<keyof AppPreferences>([
+  'ocrCustomRuntimePath',
+  'ocrCustomModelPath',
+  'ocrLocalEndpointUrl',
+]);
+
+const SAFE_DOC_HASH_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i;
+
+export function isSafeDocHash(hash: unknown): hash is string {
+  return typeof hash === 'string' && SAFE_DOC_HASH_RE.test(hash);
+}
+
+export function isSafeRestoredAssetUrl(val: unknown): val is string {
+  if (typeof val !== 'string' || !val) return false;
+  if (val.startsWith(ASSET_URI_PREFIX)) {
+    const id = val.slice(ASSET_URI_PREFIX.length);
+    return /^[a-f0-9]{64}\.(png|jpg|webp|bin)$/i.test(id);
+  }
+  return SAFE_DATA_IMAGE_RE.test(val);
+}
+
+export function sanitizeRestoredPreferences(
+  parsed: unknown,
+  existing: AppPreferences = DEFAULT_PREFERENCES
+): AppPreferences {
+  const result: AppPreferences = { ...DEFAULT_PREFERENCES };
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const rec = parsed as Record<string, unknown>;
+    const defaults = DEFAULT_PREFERENCES as unknown as Record<string, unknown>;
+    const out = result as unknown as Record<string, unknown>;
+    for (const key of Object.keys(defaults)) {
+      if (SENSITIVE_HOST_PREF_KEYS.has(key as keyof AppPreferences)) continue;
+      if (!Object.prototype.hasOwnProperty.call(rec, key)) continue;
+      const incoming = rec[key];
+      const expectedType = typeof defaults[key];
+      if (typeof incoming === expectedType) {
+        if (expectedType === 'number' && !Number.isFinite(incoming as number)) continue;
+        out[key] = incoming;
+      }
+    }
+  }
+  // Always preserve host-local OCR paths and network endpoints from local settings
+  result.ocrCustomRuntimePath = existing.ocrCustomRuntimePath;
+  result.ocrCustomModelPath = existing.ocrCustomModelPath;
+  result.ocrLocalEndpointUrl = existing.ocrLocalEndpointUrl;
+  return result;
+}
+
 export async function restoreWorkspaceBackupBytes(zipBytes: Uint8Array): Promise<{
   importedDocs: number;
   importedSidecars: number;
@@ -194,15 +243,17 @@ export async function restoreWorkspaceBackupBytes(zipBytes: Uint8Array): Promise
   }
 
   const resolveRestoredUrl = (val?: string): string | undefined => {
-    if (!val) return val;
-    return rehydratedAssetRefs.get(val) ?? webAssetDataUrls.get(val) ?? val;
+    if (!val) return undefined;
+    const mapped = rehydratedAssetRefs.get(val) ?? webAssetDataUrls.get(val) ?? val;
+    return isSafeRestoredAssetUrl(mapped) ? mapped : undefined;
   };
 
   let preferencesUpdated = false;
   const prefsRaw = byName.get('preferences.json');
   if (prefsRaw) {
-    const parsedPrefs = JSON.parse(decoder.decode(prefsRaw)) as Partial<AppPreferences>;
-    await savePreferences({ ...DEFAULT_PREFERENCES, ...parsedPrefs });
+    const parsedPrefs = JSON.parse(decoder.decode(prefsRaw)) as unknown;
+    const existingPrefs = await loadPreferences();
+    await savePreferences(sanitizeRestoredPreferences(parsedPrefs, existingPrefs));
     preferencesUpdated = true;
   }
 
@@ -221,10 +272,11 @@ export async function restoreWorkspaceBackupBytes(zipBytes: Uint8Array): Promise
   let importedDocs = 0;
   const libRaw = byName.get('library.json');
   if (libRaw) {
-    const incomingDocs = JSON.parse(decoder.decode(libRaw)) as FolioDocumentMeta[];
+    const parsedDocs = JSON.parse(decoder.decode(libRaw)) as unknown;
+    const incomingDocs = Array.isArray(parsedDocs) ? (parsedDocs as FolioDocumentMeta[]) : [];
     const existingByHash = new Map((await loadAllDocumentMetas()).map((d) => [d.docHash, d]));
     for (const doc of incomingDocs) {
-      if (!doc?.docHash) continue;
+      if (!doc || !isSafeDocHash(doc.docHash)) continue;
       const existing = existingByHash.get(doc.docHash);
       if (!existing || (doc.lastOpenedAt ?? 0) >= (existing.lastOpenedAt ?? 0)) {
         const cleaned: FolioDocumentMeta = {
@@ -241,20 +293,24 @@ export async function restoreWorkspaceBackupBytes(zipBytes: Uint8Array): Promise
   for (const [name, bytes] of byName.entries()) {
     if (!name.startsWith('sidecars/') || !name.endsWith('.notes.json')) continue;
     const docHash = name.slice('sidecars/'.length, -'.notes.json'.length);
-    if (!docHash) continue;
+    if (!isSafeDocHash(docHash)) continue;
 
     const rawObj = JSON.parse(decoder.decode(bytes)) as Partial<DocumentSidecar>;
     const normalized = normalizeSidecar(docHash, rawObj);
     const resolvedSidecar: DocumentSidecar = {
       ...normalized,
-      images: normalized.images.map((im) => ({
-        ...im,
-        dataUrl: resolveRestoredUrl(im.dataUrl) ?? im.dataUrl,
-      })),
-      formulaPeeks: normalized.formulaPeeks.map((fp) => ({
-        ...fp,
-        dataUrl: resolveRestoredUrl(fp.dataUrl) ?? fp.dataUrl,
-      })),
+      images: normalized.images
+        .map((im) => {
+          const safeUrl = resolveRestoredUrl(im.dataUrl);
+          return safeUrl ? { ...im, dataUrl: safeUrl } : null;
+        })
+        .filter((im): im is NonNullable<typeof im> => im !== null),
+      formulaPeeks: normalized.formulaPeeks
+        .map((fp) => {
+          const safeUrl = resolveRestoredUrl(fp.dataUrl);
+          return safeUrl ? { ...fp, dataUrl: safeUrl } : null;
+        })
+        .filter((fp): fp is NonNullable<typeof fp> => fp !== null),
     };
 
     const existing = await loadSidecar(docHash);

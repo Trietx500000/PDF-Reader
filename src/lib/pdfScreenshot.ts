@@ -118,23 +118,33 @@ export async function capturePageRegionScreenshot(params: {
     scale
   );
 
-  const { sx, sy, sw, sh } = computeClippedViewportParams(
-    fullCanvas.width,
-    fullCanvas.height,
-    clamped,
-    1
-  );
-
+  let sx: number;
+  let sy: number;
+  let sw: number;
+  let sh: number;
   const cropCanvas = document.createElement('canvas');
-  cropCanvas.width = sw;
-  cropCanvas.height = sh;
-  const ctx = cropCanvas.getContext('2d');
-  if (!ctx) {
-    throw new Error('Could not create screenshot canvas context.');
+  try {
+    ({ sx, sy, sw, sh } = computeClippedViewportParams(
+      fullCanvas.width,
+      fullCanvas.height,
+      clamped,
+      1
+    ));
+    cropCanvas.width = sw;
+    cropCanvas.height = sh;
+    const ctx = cropCanvas.getContext('2d');
+    if (!ctx) {
+      cropCanvas.width = 0;
+      cropCanvas.height = 0;
+      throw new Error('Could not create screenshot canvas context.');
+    }
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(fullCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+  } finally {
+    fullCanvas.width = 0;
+    fullCanvas.height = 0;
   }
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(fullCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
 
   const mimeType = format === 'jpg' ? 'image/jpeg' : 'image/png';
   const quality = format === 'jpg' ? 0.94 : undefined;

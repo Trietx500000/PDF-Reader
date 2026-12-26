@@ -1,5 +1,6 @@
 # Dependencies
-node_modules/
+node_modules
+.agents/
 .pnp
 .pnp.*
 
@@ -14,6 +15,10 @@ dist-ssr/
 src-tauri/target/
 src-tauri/WixTools/
 src-tauri/gen/
+src-tauri/resources/*.dll
+src-tauri/resources/*.so
+src-tauri/resources/*.dylib
+src-tauri/resources/*.tgz
 *.pdb
 
 # Desktop Installers & Packaged Artifacts

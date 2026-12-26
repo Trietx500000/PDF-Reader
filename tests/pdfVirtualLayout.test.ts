@@ -179,18 +179,19 @@ describe('10,000+ page virtual layout', () => {
     expect(Math.abs(beforeFrac - afterFrac)).toBeLessThan(0.01);
   });
 
-  test('computeFullRenderOverscan drops neighbor pre-render at high zoom', () => {
-    expect(computeFullRenderOverscan(1.0)).toBe(1);
-    expect(computeFullRenderOverscan(1.5)).toBe(1);
-    expect(computeFullRenderOverscan(1.51)).toBe(0);
-    expect(computeFullRenderOverscan(2.5)).toBe(0);
+  test('computeFullRenderOverscan drops neighbor pre-render at high zoom or high DPR', () => {
+    expect(computeFullRenderOverscan(1.0, 1)).toBe(1);
+    expect(computeFullRenderOverscan(1.35, 1)).toBe(1);
+    expect(computeFullRenderOverscan(1.36, 1)).toBe(0);
+    expect(computeFullRenderOverscan(1.0, 1.5)).toBe(0);
+    expect(computeFullRenderOverscan(2.5, 1)).toBe(0);
   });
 
   test('shouldUseTiledRender activates only when zoomed past threshold on large canvases', () => {
     expect(shouldUseTiledRender(1.0, 800, 1040, 2)).toBe(false);
-    expect(shouldUseTiledRender(1.75, 1400, 1820, 2)).toBe(false);
-    // Zoomed past 1.75 on a normal desktop page at 2x DPR => tiled
-    expect(shouldUseTiledRender(2.0, 1600, 2080, 2)).toBe(true);
+    expect(shouldUseTiledRender(1.35, 1400, 1820, 2)).toBe(false);
+    // Zoomed past 1.35 on a normal desktop page at 2x DPR => tiled
+    expect(shouldUseTiledRender(1.5, 1600, 2080, 2)).toBe(true);
     // Very small page stays untiled even at 2x zoom
     expect(shouldUseTiledRender(2.0, 400, 500, 1)).toBe(false);
   });

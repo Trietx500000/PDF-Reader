@@ -6,7 +6,7 @@ import { computeFixedGridWindow } from '@/lib/pdfVirtualLayout';
 import { useFolioStore } from '@/store/useFolioStore';
 
 const SIDEBAR_ROW_HEIGHT_PX = 136;
-const MAX_SIDEBAR_THUMBS = 36;
+const MAX_SIDEBAR_THUMBS = 20;
 
 function putBoundedThumb(
   prev: Record<number, string>,

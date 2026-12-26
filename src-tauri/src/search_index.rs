@@ -1,10 +1,16 @@
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-use std::sync::Mutex;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 static WRITE_GUARD: Mutex<()> = Mutex::new(());
+static INITIALIZED_DBS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn initialized_dbs() -> &'static Mutex<HashSet<PathBuf>> {
+    INITIALIZED_DBS.get_or_init(|| Mutex::new(HashSet::new()))
+}
 
 #[derive(Debug, Deserialize)]
 pub struct PageTextInput {
@@ -31,6 +37,12 @@ fn open_conn(db_path: &Path) -> Result<Connection, String> {
 }
 
 pub fn init_db(db_path: &Path) -> Result<(), String> {
+    if db_path.exists() {
+        let cache = initialized_dbs().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.contains(db_path) {
+            return Ok(());
+        }
+    }
     let _guard = WRITE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let conn = open_conn(db_path)?;
     conn.execute_batch(
@@ -45,6 +57,8 @@ pub fn init_db(db_path: &Path) -> Result<(), String> {
         );",
     )
     .map_err(|e| e.to_string())?;
+    let mut cache = initialized_dbs().lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(db_path.to_path_buf());
     Ok(())
 }
 
@@ -120,7 +134,7 @@ pub fn search_fts(db_path: &Path, query: &str, limit: usize) -> Result<Vec<Searc
             "SELECT doc_hash, title, page_num, snippet(pages_fts, 3, '[[', ']]', '…', 20)
              FROM pages_fts
              WHERE pages_fts MATCH ?1
-             ORDER BY rank
+             ORDER BY bm25(pages_fts, 0.0, 0.0, 10.0, 1.0)
              LIMIT ?2",
         )
         .map_err(|e| e.to_string())?;
@@ -307,6 +321,41 @@ mod tests {
 
         assert_eq!(search_fts(&db, "Fourier", 10).unwrap().len(), 1);
         assert_eq!(search_fts(&db, "Laplace", 10).unwrap().len(), 1);
+
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(format!("{}-wal", db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db.display()));
+    }
+
+    #[test]
+    fn title_matches_outrank_body_mentions() {
+        let db = temp_db("bm25");
+        index_pages(
+            &db,
+            "doc_body",
+            "Lecture Notes",
+            vec![PageTextInput {
+                page_num: 1,
+                body: "Brief note about Maxwell equations here.".to_string(),
+            }],
+            true,
+        )
+        .unwrap();
+        index_pages(
+            &db,
+            "doc_title",
+            "Maxwell Electrodynamics",
+            vec![PageTextInput {
+                page_num: 1,
+                body: "Chapter 1 overview.".to_string(),
+            }],
+            true,
+        )
+        .unwrap();
+
+        let hits = search_fts(&db, "Maxwell", 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].doc_hash, "doc_title");
 
         let _ = std::fs::remove_file(&db);
         let _ = std::fs::remove_file(format!("{}-wal", db.display()));

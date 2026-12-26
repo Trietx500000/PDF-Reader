@@ -1,5 +1,12 @@
 import { describe, expect, test } from 'bun:test';
+import { deflateRawSync } from 'node:zlib';
 import { buildZipArchive, parseZipArchive } from '@/lib/zipBuilder';
+import {
+  isSafeDocHash,
+  isSafeRestoredAssetUrl,
+  sanitizeRestoredPreferences,
+} from '@/lib/workspaceBackup';
+import { DEFAULT_PREFERENCES } from '@/lib/themes';
 
 describe('ZIP parser & workspace archive security', () => {
   test('round-trips buildZipArchive -> parseZipArchive with UTF-8 names and binary payloads', async () => {
@@ -35,5 +42,78 @@ describe('ZIP parser & workspace archive security', () => {
       { name: 'sub\\evil.txt', bytes: encoder.encode('hack') },
     ]);
     await expect(parseZipArchive(backslash)).rejects.toThrow(/Unsafe ZIP entry/);
+  });
+
+  test('rejects STORED size mismatch and streaming Deflate ZIP bomb cleanly', async () => {
+    const encoder = new TextEncoder();
+    const valid = buildZipArchive([{ name: 'a.txt', bytes: encoder.encode('hello world') }]);
+    const storedMismatch = new Uint8Array(valid);
+    const dv = new DataView(storedMismatch.buffer);
+    // Find Central Directory signature 0x02014b50 and tamper uncompressedSize (offset +24)
+    let cdPos = -1;
+    for (let i = 0; i <= storedMismatch.length - 4; i++) {
+      if (dv.getUint32(i, true) === 0x02014b50) {
+        cdPos = i;
+        break;
+      }
+    }
+    expect(cdPos).toBeGreaterThan(0);
+    dv.setUint32(cdPos + 24, 2, true);
+    await expect(parseZipArchive(storedMismatch)).rejects.toThrow(/size mismatch/);
+
+    // Craft a real Deflate entry (method=8) whose header lies about uncompressedSize=16
+    // while inflating to 64 KiB of zeros
+    const bigPayload = new Uint8Array(64 * 1024);
+    const compressed = new Uint8Array(deflateRawSync(bigPayload));
+    const bombZip = buildZipArchive([{ name: 'bomb.bin', bytes: compressed }]);
+    const bombView = new DataView(bombZip.buffer);
+    // Patch local header method to 8 and uncompressedSize to 16
+    bombView.setUint16(8, 8, true);
+    bombView.setUint32(22, 16, true);
+    let bombCd = -1;
+    for (let i = 0; i <= bombZip.length - 4; i++) {
+      if (bombView.getUint32(i, true) === 0x02014b50) {
+        bombCd = i;
+        break;
+      }
+    }
+    expect(bombCd).toBeGreaterThan(0);
+    bombView.setUint16(bombCd + 10, 8, true);
+    bombView.setUint32(bombCd + 24, 16, true);
+    await expect(parseZipArchive(bombZip)).rejects.toThrow(/expanded beyond maximum/);
+  });
+
+  test('sanitizes restored backup preferences, doc hashes, and asset URLs', () => {
+    const existing = {
+      ...DEFAULT_PREFERENCES,
+      ocrCustomRuntimePath: '/local/safe/onnxruntime.dll',
+      ocrCustomModelPath: '/local/models',
+      ocrLocalEndpointUrl: 'http://127.0.0.1:8765/ocr',
+    };
+    const malicious = {
+      themeId: 'tokyo-midnight',
+      readMarginsPx: 'not-a-number',
+      ocrCustomRuntimePath: '/opt/untrusted/evil.dll',
+      ocrCustomModelPath: '/opt/system/dir',
+      ocrLocalEndpointUrl: 'https://evil.example/steal',
+      __proto__: { polluted: true },
+    };
+    const sanitized = sanitizeRestoredPreferences(malicious, existing);
+    expect(sanitized.themeId).toBe('tokyo-midnight');
+    expect(sanitized.readMarginsPx).toBe(DEFAULT_PREFERENCES.readMarginsPx);
+    expect(sanitized.ocrCustomRuntimePath).toBe(existing.ocrCustomRuntimePath);
+    expect(sanitized.ocrCustomModelPath).toBe(existing.ocrCustomModelPath);
+    expect(sanitized.ocrLocalEndpointUrl).toBe(existing.ocrLocalEndpointUrl);
+    expect(sanitizeRestoredPreferences('not-an-object', existing)).toEqual(existing);
+
+    expect(isSafeDocHash('abc_123-XYZ')).toBe(true);
+    expect(isSafeDocHash('sub/evil')).toBe(false);
+    expect(isSafeDocHash('../evil')).toBe(false);
+
+    expect(isSafeRestoredAssetUrl(`folio-asset://${'a'.repeat(64)}.png`)).toBe(true);
+    expect(isSafeRestoredAssetUrl('data:image/png;base64,iVBORw0KGgo=')).toBe(true);
+    expect(isSafeRestoredAssetUrl('https://attacker.example/track.png')).toBe(false);
+    expect(isSafeRestoredAssetUrl('data:text/html;base64,PHNjcmlwdD4=')).toBe(false);
+    expect(isSafeRestoredAssetUrl('javascript:alert(1)')).toBe(false);
   });
 });

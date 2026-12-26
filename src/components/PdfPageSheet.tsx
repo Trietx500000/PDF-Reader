@@ -20,7 +20,7 @@ import type {
   TextBoxItem,
   WhiteoutItem,
 } from '@/types/folio';
-import { pdfEngine, type TextLayerSpan } from '@/lib/pdfEngine';
+import { pdfEngine, supportsCanvasFilter, type TextLayerSpan } from '@/lib/pdfEngine';
 import {
   computeVisibleTileRect,
   shouldUseTiledRender,
@@ -71,6 +71,7 @@ interface PdfPageSheetProps {
   shouldRenderFull: boolean;
   pinPeekMode: boolean;
   defaultAspectRatio?: number;
+  preloadedAspect?: number;
   overlays?: PageOverlaySlice;
   searchHighlightQuery?: string;
   onPageAspectRatio?: (pageKey: string, aspectRatio: number) => void;
@@ -195,6 +196,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
   shouldRenderFull,
   pinPeekMode,
   defaultAspectRatio,
+  preloadedAspect,
   overlays,
   searchHighlightQuery,
   onPageAspectRatio,
@@ -252,7 +254,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
     };
   }, [shouldRenderFull]);
   const [aspectRatio, setAspectRatio] = useState<number>(
-    entry.insertedPage?.aspectRatio ?? defaultAspectRatio ?? 0.77
+    entry.insertedPage?.aspectRatio ?? preloadedAspect ?? defaultAspectRatio ?? 0.77
   );
   const [textSpans, setTextSpans] = useState<TextLayerSpan[]>([]);
   const [isPointerInPage, setIsPointerInPage] = useState(false);
@@ -280,6 +282,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
     () => opticalStyleProp ?? computePageFilterStyle(useFolioStore.getState().preferences),
     [opticalStyleProp]
   );
+  const bakeOpticalInCanvas = supportsCanvasFilter();
 
   const isSelectMode =
     (mode === 'edit' && editTool === 'select') ||
@@ -296,6 +299,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
     }
   }, [mode, editTool, editingTextId, discardIfEmptyTextBox, docHash]);
 
+  const isSafeMode = useFolioStore((s) => Boolean(s.safeModeDocs[docHash]));
   const entryKind = entry.kind;
   const entryPdfPageIndex = entry.pdfPageIndex ?? 0;
   const entryRotation = entry.rotation;
@@ -304,6 +308,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
   const safeDpr =
     typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
   const useTiledRender =
+    !isSafeMode &&
     entryKind === 'pdf' &&
     shouldRenderFull &&
     shouldUseTiledRender(effectiveZoom, pageWidthPx, pageHeightPx, safeDpr);
@@ -335,37 +340,40 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
       setLoadError(msg || 'Unable to load PDF page.');
     };
 
-    void pdfEngine
-      .getPageMeta(docHash, pdfPageNum)
-      .then((meta) => {
-        if (cancelled) return;
-        const rotated = entryRotation === 90 || entryRotation === 270;
-        const resolvedRatio = rotated ? 1 / meta.aspectRatio : meta.aspectRatio;
-        setAspectRatio(resolvedRatio);
-        onPageAspectRatio?.(entry.key, resolvedRatio);
-      })
-      .catch(handlePdfError);
+    if (typeof preloadedAspect === 'number' && preloadedAspect > 0) {
+      setAspectRatio(preloadedAspect);
+    } else {
+      void pdfEngine
+        .getPageMeta(docHash, pdfPageNum)
+        .then((meta) => {
+          if (cancelled) return;
+          const rotated = entryRotation === 90 || entryRotation === 270;
+          const resolvedRatio = rotated ? 1 / meta.aspectRatio : meta.aspectRatio;
+          setAspectRatio(resolvedRatio);
+          onPageAspectRatio?.(entry.key, resolvedRatio);
+        })
+        .catch(handlePdfError);
+    }
 
     if (!shouldRenderFull) {
+      setTextSpans((prev) => (prev.length === 0 ? prev : []));
       return () => {
         cancelled = true;
       };
     }
 
-    let textTimer: ReturnType<typeof setTimeout> | null = null;
-    let textIdleId: number | null = null;
     let renderTimer: ReturnType<typeof setTimeout> | null = null;
     const identityKey = `${docHash}:${entry.key}:${entryRotation}`;
     const isInitialPaintForPage = renderedIdentityRef.current !== identityKey;
-    const baseDebounceMs = isInitialPaintForPage ? 0 : 90;
+    const baseDebounceMs = isInitialPaintForPage ? 0 : 45;
 
     const runRender = () => {
       if (cancelled || !canvasRef.current) return;
-      // Defer new PDF.js raster paints briefly during high-velocity scroll flings
+      // Defer raster paints briefly only during very fast scroll flings
       const lastScrollMs = lastScrollTimeRef?.current ?? 0;
       const scrollVel = scrollVelocityRef?.current ?? 0;
-      if (lastScrollMs > 0 && scrollVel > 2200 && performance.now() - lastScrollMs < 80) {
-        renderTimer = setTimeout(runRender, 80);
+      if (lastScrollMs > 0 && scrollVel > 3200 && performance.now() - lastScrollMs < 50) {
+        renderTimer = setTimeout(runRender, 45);
         return;
       }
       void pdfEngine
@@ -375,42 +383,24 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
           canvasRef.current,
           pageWidthPx,
           entryRotation,
-          useTiledRender ? TILED_BASE_MAX_PIXELS : undefined
+          useTiledRender ? TILED_BASE_MAX_PIXELS : undefined,
+          {
+            // Render visible viewport pages sharp on first frame (avoids blurry->sharp flash
+            // and stops isCurrentPage flips from re-rendering exiting pages at DPR 1.0)
+            isBackgroundNeighbor: false,
+            safeMode: isSafeMode,
+            opticalPaint: bakeOpticalInCanvas
+              ? {
+                  filter: opticalStyle.filter,
+                  tintOverlay: opticalStyle.tintOverlay,
+                  tintBlend: opticalStyle.tintBlend,
+                }
+              : undefined,
+          }
         )
         .then(() => {
           if (cancelled) return;
           renderedIdentityRef.current = identityKey;
-          const loadText = () => {
-            if (cancelled) return;
-            void pdfEngine
-              .getTextItems(docHash, pdfPageNum)
-              .then(async (spans) => {
-                if (cancelled) return;
-                if (spans.length > 0) {
-                  setTextSpans(spans);
-                  return;
-                }
-                const cachedOcr = await loadOcrPage(docHash, pdfPageNum).catch(() => null);
-                if (cancelled) return;
-                if (cachedOcr && cachedOcr.spans.length > 0) {
-                  setTextSpans(ocrSpansToTextLayerSpans(cachedOcr.spans));
-                } else {
-                  setTextSpans([]);
-                }
-              })
-              .catch(() => {
-                if (!cancelled) setTextSpans([]);
-              });
-          };
-          if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
-            textIdleId = (
-              window as Window & {
-                requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number;
-              }
-            ).requestIdleCallback(loadText, { timeout: 150 });
-          } else {
-            textTimer = setTimeout(loadText, 40);
-          }
         })
         .catch(handlePdfError);
     };
@@ -419,9 +409,9 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
     const startLastScroll = lastScrollTimeRef?.current ?? 0;
     const flingActive =
       startLastScroll > 0 &&
-      startVelocity > 2200 &&
-      performance.now() - startLastScroll < 80;
-    const debounceMs = flingActive ? 80 : baseDebounceMs;
+      startVelocity > 3200 &&
+      performance.now() - startLastScroll < 50;
+    const debounceMs = flingActive ? 45 : baseDebounceMs;
 
     if (debounceMs === 0) {
       runRender();
@@ -431,16 +421,6 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
 
     return () => {
       cancelled = true;
-      if (textTimer) clearTimeout(textTimer);
-      if (
-        textIdleId !== null &&
-        typeof window !== 'undefined' &&
-        'cancelIdleCallback' in window
-      ) {
-        (
-          window as Window & { cancelIdleCallback: (id: number) => void }
-        ).cancelIdleCallback(textIdleId);
-      }
       if (renderTimer) clearTimeout(renderTimer);
     };
   }, [
@@ -453,10 +433,90 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
     pageWidthPx,
     shouldRenderFull,
     useTiledRender,
+    isSafeMode,
+    bakeOpticalInCanvas,
+    opticalStyle.filter,
+    opticalStyle.tintOverlay,
+    opticalStyle.tintBlend,
     lastScrollTimeRef,
     scrollVelocityRef,
     onPageAspectRatio,
+    preloadedAspect,
   ]);
+
+  // Lazy text-layer fetch: only runs when the text layer is actually mounted
+  // (current, hovered, or searched page) and after scroll settles so fast scrolling
+  // never competes with foreground page rendering on the PDFium worker.
+  const needsTextLayer =
+    entryKind === 'pdf' &&
+    shouldRenderFull &&
+    (Boolean(isCurrentPage) || isPointerInPage || Boolean(searchHighlightQuery));
+
+  useEffect(() => {
+    if (!shouldRenderFull || entryKind !== 'pdf') {
+      setTextSpans((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    if (!needsTextLayer) return;
+
+    let cancelled = false;
+    const pdfPageNum = entryPdfPageIndex + 1;
+    const delayMs = searchHighlightQuery ? 0 : 180;
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      void pdfEngine
+        .getTextItems(docHash, pdfPageNum, entryRotation)
+        .then(async (spans) => {
+          if (cancelled) return;
+          if (spans.length > 0) {
+            setTextSpans(spans);
+            return;
+          }
+          const cachedOcr = await loadOcrPage(docHash, pdfPageNum).catch(() => null);
+          if (cancelled) return;
+          if (cachedOcr && cachedOcr.spans.length > 0) {
+            setTextSpans(ocrSpansToTextLayerSpans(cachedOcr.spans));
+          } else {
+            setTextSpans([]);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setTextSpans([]);
+        });
+    }, delayMs);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    docHash,
+    entryKind,
+    entryPdfPageIndex,
+    entryRotation,
+    shouldRenderFull,
+    needsTextLayer,
+    searchHighlightQuery,
+  ]);
+
+  // Release GPU textures when app is hidden/minimized
+  useEffect(() => {
+    const onReleaseGpu = () => {
+      lastTileKeyRef.current = '';
+      if (tileCanvasRef.current) {
+        tileCanvasRef.current.width = 0;
+        tileCanvasRef.current.height = 0;
+        tileCanvasRef.current.style.visibility = 'hidden';
+      }
+      if (!isCurrentPage && canvasRef.current) {
+        renderedIdentityRef.current = '';
+        canvasRef.current.width = 0;
+        canvasRef.current.height = 0;
+      }
+    };
+    window.addEventListener('folio://release-gpu-surfaces', onReleaseGpu);
+    return () => window.removeEventListener('folio://release-gpu-surfaces', onReleaseGpu);
+  }, [isCurrentPage]);
 
   // High-zoom viewport-clipped tile rendering (<= 4 MP / 16 MB RGBA cap)
   useEffect(() => {
@@ -519,7 +579,14 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
               target.style.width = `${committed.widthCss}px`;
               target.style.height = `${committed.heightCss}px`;
               target.style.visibility = 'visible';
-            }
+            },
+            bakeOpticalInCanvas
+              ? {
+                  filter: opticalStyle.filter,
+                  tintOverlay: opticalStyle.tintOverlay,
+                  tintBlend: opticalStyle.tintBlend,
+                }
+              : undefined
           )
           .catch(() => {
             if (lastTileKeyRef.current === tileKey) {
@@ -529,9 +596,9 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
       }, delayMs);
     };
 
-    scheduleTileRender(90);
+    scheduleTileRender(35);
 
-    const onScrollOrResize = () => scheduleTileRender(90);
+    const onScrollOrResize = () => scheduleTileRender(45);
     if (containerEl) {
       containerEl.addEventListener('scroll', onScrollOrResize, { passive: true });
     }
@@ -553,6 +620,10 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
     entryRotation,
     pageWidthPx,
     pageHeightPx,
+    bakeOpticalInCanvas,
+    opticalStyle.filter,
+    opticalStyle.tintOverlay,
+    opticalStyle.tintBlend,
     scrollContainerRef,
   ]);
 
@@ -1122,7 +1193,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
           <div
             className="absolute inset-0 w-full h-full overflow-hidden"
             style={
-              opticalStyle.filter && opticalStyle.filter !== 'none'
+              !bakeOpticalInCanvas && opticalStyle.filter && opticalStyle.filter !== 'none'
                 ? { filter: opticalStyle.filter }
                 : undefined
             }
@@ -1168,7 +1239,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
               </div>
             )}
 
-            {opticalStyle.tintOverlay && (
+            {!bakeOpticalInCanvas && opticalStyle.tintOverlay && (
               <div
                 className="pointer-events-none absolute inset-0"
                 style={{

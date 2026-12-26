@@ -64,6 +64,9 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
   const [aspectOverrides, setAspectOverrides] = useState<Map<string, number>>(
     () => new Map()
   );
+  const [preloadedPdfAspects, setPreloadedPdfAspects] = useState<Float32Array | null>(
+    () => pdfEngine.getPreloadedPageAspects?.(docHash) ?? null
+  );
   const [selectionInfo, setSelectionInfo] = useState<{
     x: number;
     y: number;
@@ -111,6 +114,22 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
 
   useEffect(() => {
     setAspectOverrides(new Map());
+    let cancelled = false;
+    const immediate = pdfEngine.getPreloadedPageAspects?.(docHash) ?? null;
+    setPreloadedPdfAspects(immediate);
+    if (!immediate) {
+      void pdfEngine
+        .loadDocument(docHash)
+        .then(() => {
+          if (!cancelled) {
+            setPreloadedPdfAspects(pdfEngine.getPreloadedPageAspects?.(docHash) ?? null);
+          }
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
   }, [docHash]);
 
   // Measure viewport dimensions continuously
@@ -161,6 +180,21 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     return map;
   }, [pageEntries]);
 
+  const entryAspects = useMemo(() => {
+    if (!preloadedPdfAspects || preloadedPdfAspects.length === 0) return null;
+    const out = new Float32Array(pageEntries.length);
+    for (let i = 0; i < pageEntries.length; i++) {
+      const e = pageEntries[i];
+      if (e.kind === 'pdf') {
+        const raw = preloadedPdfAspects[e.pdfPageIndex ?? 0];
+        if (raw > 0) {
+          out[i] = e.rotation === 90 || e.rotation === 270 ? 1 / raw : raw;
+        }
+      }
+    }
+    return out;
+  }, [pageEntries, preloadedPdfAspects]);
+
   const stackLayout = useMemo(
     () =>
       buildVirtualStackLayout({
@@ -170,8 +204,9 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
         gapPx: 24,
         aspectOverrides,
         insertedAspects,
+        entryAspects,
       }),
-    [entryKeys, defaultAspectRatio, basePageWidth, aspectOverrides, insertedAspects]
+    [entryKeys, defaultAspectRatio, basePageWidth, aspectOverrides, insertedAspects, entryAspects]
   );
 
   const stackLayoutRef = useRef(stackLayout);
@@ -199,12 +234,14 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
   const virtualWindow = useMemo(
     () =>
       isContinuous
-        ? findVisibleWindow(stackLayout, effectiveScrollTop, containerHeight, paddingTopPx, 2)
+        ? findVisibleWindow(stackLayout, effectiveScrollTop, containerHeight, paddingTopPx, 1)
         : null,
     [isContinuous, stackLayout, effectiveScrollTop, containerHeight, paddingTopPx]
   );
 
-  const fullRenderOverscan = computeFullRenderOverscan(zoom);
+  const safeDpr =
+    typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+  const fullRenderOverscan = computeFullRenderOverscan(zoom, safeDpr);
 
   const coreRenderWindow = useMemo(
     () =>
@@ -815,6 +852,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
                 shouldRenderFull={shouldRenderFull}
                 pinPeekMode={pinPeekMode}
                 defaultAspectRatio={defaultAspectRatio}
+                preloadedAspect={entryAspects && entryAspects[idx] > 0 ? entryAspects[idx] : undefined}
                 overlays={overlaysByPageId.get(entry.key)}
                 searchHighlightQuery={searchHighlightQuery}
                 onPageAspectRatio={handlePageAspectRatio}

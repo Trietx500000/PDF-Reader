@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'bun:test';
-import { createEmptySidecar } from '@/lib/storage';
+import {
+  createEmptySidecar,
+  dehydrateAssetRefSync,
+  pruneUnusedBlobUrls,
+  registerCachedBlobUrl,
+} from '@/lib/storage';
 import { useFolioStore } from '@/store/useFolioStore';
 
 describe('tab close memory cleanup', () => {
@@ -44,6 +49,8 @@ describe('tab close memory cleanup', () => {
       expect(after.history[docA]).toBeUndefined();
       expect(after.sidecars[docA]).toBeUndefined();
       expect(after.securityReports[docA]).toBeUndefined();
+      expect(after.quarantinedDocs[docA]).toBeUndefined();
+      expect(after.safeModeDocs[docA]).toBeUndefined();
       expect(after.history[docB]).toBeDefined();
       expect(after.sidecars[docB]).toBeDefined();
       expect(after.securityReports[docB]).toBeDefined();
@@ -56,6 +63,39 @@ describe('tab close memory cleanup', () => {
         history: prev.history,
         securityReports: prev.securityReports,
       });
+    }
+  });
+
+  test('pruneUnusedBlobUrls revokes unreferenced blobs while keeping shared and history-referenced assets', () => {
+    const revoked: string[] = [];
+    const origRevoke = URL.revokeObjectURL;
+    URL.revokeObjectURL = (url: string) => {
+      revoked.push(url);
+    };
+
+    try {
+      const idShared = 'a'.repeat(64) + '.png';
+      const idHistory = 'b'.repeat(64) + '.png';
+      const idOrphan = 'c'.repeat(64) + '.png';
+      const blobShared = 'blob:http://localhost/shared';
+      const blobHistory = 'blob:http://localhost/history';
+      const blobOrphan = 'blob:http://localhost/orphan';
+
+      registerCachedBlobUrl(idShared, blobShared);
+      registerCachedBlobUrl(idHistory, blobHistory);
+      registerCachedBlobUrl(idOrphan, blobOrphan);
+
+      const count = pruneUnusedBlobUrls([blobShared, `folio-asset://${idHistory}`]);
+      expect(count).toBe(1);
+      expect(revoked).toEqual([blobOrphan]);
+      expect(dehydrateAssetRefSync(blobShared)).toBe(`folio-asset://${idShared}`);
+      expect(dehydrateAssetRefSync(blobHistory)).toBe(`folio-asset://${idHistory}`);
+      expect(dehydrateAssetRefSync(blobOrphan)).toBe(blobOrphan);
+
+      // Clean up remaining test entries
+      expect(pruneUnusedBlobUrls([])).toBe(2);
+    } finally {
+      URL.revokeObjectURL = origRevoke;
     }
   });
 });

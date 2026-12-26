@@ -25,14 +25,24 @@ export function computeInkCoordHeight(widthPx: number, heightPx: number): number
   return Math.max(1, Math.round(INK_COORD_WIDTH * (safeH / safeW)));
 }
 
-export function hitTestStrokeNormalized(
-  stroke: InkStroke,
-  nx: number,
-  ny: number,
-  radius: number
-): boolean {
+interface NormalizedBounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+const strokeBoundsCache = new WeakMap<InkStroke, NormalizedBounds | null>();
+
+function getCachedStrokeBounds(stroke: InkStroke): NormalizedBounds | null {
+  if (strokeBoundsCache.has(stroke)) {
+    return strokeBoundsCache.get(stroke) ?? null;
+  }
   const pts = stroke.points;
-  if (pts.length === 0) return false;
+  if (pts.length === 0) {
+    strokeBoundsCache.set(stroke, null);
+    return null;
+  }
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
@@ -45,35 +55,145 @@ export function hitTestStrokeNormalized(
     if (px > maxX) maxX = px;
     if (py > maxY) maxY = py;
   }
-  if (nx < minX - radius || nx > maxX + radius || ny < minY - radius || ny > maxY + radius) {
+  const bounds: NormalizedBounds = { minX, minY, maxX, maxY };
+  strokeBoundsCache.set(stroke, bounds);
+  return bounds;
+}
+
+function pointToSegmentDistSq(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const abx = bx - ax;
+  const aby = by - ay;
+  const lenSq = abx * abx + aby * aby;
+  if (lenSq <= 1e-12) {
+    const dx = px - ax;
+    const dy = py - ay;
+    return dx * dx + dy * dy;
+  }
+  const t = Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / lenSq));
+  const cx = ax + t * abx;
+  const cy = ay + t * aby;
+  const dx = px - cx;
+  const dy = py - cy;
+  return dx * dx + dy * dy;
+}
+
+/**
+ * Iterative Ramer-Douglas-Peucker simplification for normalized freehand strokes.
+ * Preserves endpoints and original stylus pressure while removing redundant samples.
+ */
+export function simplifyStrokePointsRdp(
+  points: [number, number, number][],
+  epsilon = 0.0005
+): [number, number, number][] {
+  const n = points.length;
+  if (n <= 4 || epsilon <= 0) {
+    return points.slice();
+  }
+  const epsSq = epsilon * epsilon;
+  const keep = new Uint8Array(n);
+  keep[0] = 1;
+  keep[n - 1] = 1;
+
+  const stack: [number, number][] = [[0, n - 1]];
+  while (stack.length > 0) {
+    const [start, end] = stack.pop()!;
+    if (end - start <= 1) continue;
+
+    const ax = points[start][0];
+    const ay = points[start][1];
+    const bx = points[end][0];
+    const by = points[end][1];
+    let maxDistSq = -1;
+    let splitIdx = -1;
+
+    for (let i = start + 1; i < end; i++) {
+      const distSq = pointToSegmentDistSq(points[i][0], points[i][1], ax, ay, bx, by);
+      if (distSq > maxDistSq) {
+        maxDistSq = distSq;
+        splitIdx = i;
+      }
+    }
+
+    if (splitIdx !== -1 && maxDistSq > epsSq) {
+      keep[splitIdx] = 1;
+      stack.push([start, splitIdx], [splitIdx, end]);
+    }
+  }
+
+  const out: [number, number, number][] = [];
+  for (let i = 0; i < n; i++) {
+    if (keep[i]) out.push(points[i]);
+  }
+  return out;
+}
+
+export function hitTestStrokeNormalized(
+  stroke: InkStroke,
+  nx: number,
+  ny: number,
+  radius: number
+): boolean {
+  const bounds = getCachedStrokeBounds(stroke);
+  if (!bounds) return false;
+  if (
+    nx < bounds.minX - radius ||
+    nx > bounds.maxX + radius ||
+    ny < bounds.minY - radius ||
+    ny > bounds.maxY + radius
+  ) {
     return false;
   }
+  const pts = stroke.points;
   const r2 = radius * radius;
-  for (let i = 0; i < pts.length; i++) {
-    const dx = pts[i][0] - nx;
-    const dy = pts[i][1] - ny;
-    if (dx * dx + dy * dy < r2) return true;
+  if (pts.length === 1) {
+    const dx = pts[0][0] - nx;
+    const dy = pts[0][1] - ny;
+    return dx * dx + dy * dy < r2;
+  }
+  for (let i = 0; i < pts.length - 1; i++) {
+    if (
+      pointToSegmentDistSq(nx, ny, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]) < r2
+    ) {
+      return true;
+    }
   }
   return false;
 }
 
-const strokePathCache = new WeakMap<
-  InkStroke,
-  { coordH: number; smoothing: number; d: string }
->();
+const MAX_INK_DPR = 1.5;
+const MAX_INK_CANVAS_PIXELS = 2_500_000;
 
-function getCachedStrokeSvgPath(
+interface CachedStrokeGeometry {
+  coordH: number;
+  smoothing: number;
+  d: string;
+  path2d: Path2D | null;
+}
+
+const strokePathCache = new WeakMap<InkStroke, CachedStrokeGeometry>();
+
+function getCachedStrokeGeometry(
   stroke: InkStroke,
   coordH: number,
   smoothing: number
-): string {
+): CachedStrokeGeometry {
   const cached = strokePathCache.get(stroke);
   if (cached && cached.coordH === coordH && cached.smoothing === smoothing) {
-    return cached.d;
+    return cached;
   }
   const d = renderStrokeSvgPath(stroke, INK_COORD_WIDTH, coordH, smoothing);
-  strokePathCache.set(stroke, { coordH, smoothing, d });
-  return d;
+  const path2d =
+    d && typeof Path2D !== 'undefined' ? new Path2D(d) : null;
+  const entry: CachedStrokeGeometry = { coordH, smoothing, d, path2d };
+  strokePathCache.set(stroke, entry);
+  return entry;
 }
 
 export function renderStrokeSvgPath(
@@ -163,6 +283,8 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
   const penSmoothing = useFolioStore((s) => s.preferences.penSmoothing);
 
   const svgRef = useRef<SVGSVGElement>(null);
+  const highlighterCanvasRef = useRef<HTMLCanvasElement>(null);
+  const penCanvasRef = useRef<HTMLCanvasElement>(null);
   const svgRectRef = useRef<DOMRect | null>(null);
   const draftPathRef = useRef<SVGPathElement>(null);
   const draftPointsRef = useRef<[number, number, number][] | null>(null);
@@ -170,6 +292,10 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
   const activePointerId = useRef<number | null>(null);
   const isErasing = useRef(false);
   const eraserRecordedRef = useRef(false);
+  const currentPageStrokesRef = useRef<InkStroke[]>(strokes);
+  useEffect(() => {
+    currentPageStrokesRef.current = strokes;
+  }, [strokes]);
   const dragStrokeRef = useRef<{
     id: string;
     lastNx: number;
@@ -250,9 +376,7 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
 
   const eraseAt = (nx: number, ny: number) => {
     const hitRadius = 0.024;
-    const currentPageStrokes = (
-      useFolioStore.getState().sidecars[docHash]?.strokes ?? strokes
-    ).filter((s) => s.pageId === pageId);
+    const currentPageStrokes = currentPageStrokesRef.current;
 
     if (eraserMode === 'whole') {
       const hitIds: string[] = [];
@@ -262,6 +386,8 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
         }
       }
       if (hitIds.length > 0) {
+        const hitSet = new Set(hitIds);
+        currentPageStrokesRef.current = currentPageStrokes.filter((s) => !hitSet.has(s.id));
         ensureEraserRecorded();
         removeStrokes(docHash, hitIds, false);
       }
@@ -304,6 +430,7 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
         }
       }
       if (changed) {
+        currentPageStrokesRef.current = nextPageStrokes;
         ensureEraserRecorded();
         replacePageStrokes(docHash, pageId, nextPageStrokes, false);
       }
@@ -409,126 +536,252 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
       points:
         pts.length === 1
           ? [pts[0], [pts[0][0] + 0.001, pts[0][1] + 0.001, pts[0][2]]]
-          : pts.slice(),
+          : simplifyStrokePointsRdp(pts),
       createdAt: Date.now(),
     };
     clearDraftPath();
     addStroke(docHash, newStroke);
   };
 
-  const strokePaths = useMemo(
+  const strokeGeometries = useMemo(
     () =>
       strokes.map((st) => ({
         st,
-        d: getCachedStrokeSvgPath(st, coordH, penSmoothing),
+        geom: getCachedStrokeGeometry(st, coordH, penSmoothing),
       })),
     [strokes, coordH, penSmoothing]
   );
 
-  const selectedStroke = selectedStrokeId
-    ? strokes.find((s) => s.id === selectedStrokeId) ?? null
+  const hasCommittedHighlighters = useMemo(
+    () => strokes.some((s) => s.multiply && s.id !== selectedStrokeId),
+    [strokes, selectedStrokeId]
+  );
+  const hasCommittedPens = useMemo(
+    () => strokes.some((s) => !s.multiply && s.id !== selectedStrokeId),
+    [strokes, selectedStrokeId]
+  );
+
+  // Bake unselected committed strokes onto 1-2 static GPU canvases (0 canvases when
+  // page has no ink) so scrolling/zooming 500+ stroke pages composites flat textures
+  // at 120-300Hz instead of hundreds of live mix-blend-mode SVG DOM nodes.
+  useEffect(() => {
+    const paintLayer = (
+      canvas: HTMLCanvasElement | null,
+      active: boolean,
+      multiplyLayer: boolean
+    ) => {
+      if (!canvas) return;
+      if (!active || widthPx <= 0 || heightPx <= 0) {
+        if (canvas.width !== 0 || canvas.height !== 0) {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+        return;
+      }
+      const rawDpr =
+        typeof window !== 'undefined'
+          ? Math.min(window.devicePixelRatio || 1, MAX_INK_DPR)
+          : 1;
+      let targetW = Math.max(1, Math.round(widthPx * rawDpr));
+      let targetH = Math.max(1, Math.round(heightPx * rawDpr));
+      if (targetW * targetH > MAX_INK_CANVAS_PIXELS) {
+        const s = Math.sqrt(MAX_INK_CANVAS_PIXELS / (targetW * targetH));
+        targetW = Math.max(1, Math.round(targetW * s));
+        targetH = Math.max(1, Math.round(targetH * s));
+      }
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, targetW, targetH);
+      ctx.setTransform(targetW / coordW, 0, 0, targetH / coordH, 0, 0);
+
+      for (const { st, geom } of strokeGeometries) {
+        if (Boolean(st.multiply) !== multiplyLayer || st.id === selectedStrokeId) {
+          continue;
+        }
+        if (!geom.path2d) continue;
+        ctx.globalAlpha = st.opacity;
+        ctx.fillStyle = st.color;
+        ctx.fill(geom.path2d);
+      }
+      ctx.globalAlpha = 1;
+    };
+
+    paintLayer(highlighterCanvasRef.current, hasCommittedHighlighters, true);
+    paintLayer(penCanvasRef.current, hasCommittedPens, false);
+  }, [
+    strokeGeometries,
+    hasCommittedHighlighters,
+    hasCommittedPens,
+    selectedStrokeId,
+    widthPx,
+    heightPx,
+    coordW,
+    coordH,
+  ]);
+
+  useEffect(() => {
+    const hi = highlighterCanvasRef.current;
+    const pen = penCanvasRef.current;
+    return () => {
+      if (hi) {
+        hi.width = 0;
+        hi.height = 0;
+      }
+      if (pen) {
+        pen.width = 0;
+        pen.height = 0;
+      }
+    };
+  }, []);
+
+  const selectedEntry = selectedStrokeId
+    ? strokeGeometries.find((e) => e.st.id === selectedStrokeId) ?? null
     : null;
+  const selectedStroke = selectedEntry?.st ?? null;
   const selectedBounds = selectedStroke
     ? getStrokeBoundsPx(selectedStroke, coordW, coordH)
     : null;
+  const interactiveHitMode = selectMode && !canDraw;
 
   return (
-    <svg
-      ref={svgRef}
-      viewBox={`0 0 ${coordW} ${coordH}`}
-      className="absolute inset-0 w-full h-full z-15"
-      style={{
-        pointerEvents: canDraw ? 'auto' : 'none',
-        touchAction: canDraw && !stylusOnly ? 'none' : 'pan-y',
-        cursor:
-          activeTool === 'eraser'
-            ? 'cell'
-            : canDraw
-            ? 'crosshair'
-            : 'default',
-      }}
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={finishStroke}
-      onPointerCancel={finishStroke}
-    >
-      {strokePaths.map(({ st, d }) => {
-        return (
+    <>
+      {hasCommittedHighlighters && (
+        <canvas
+          ref={highlighterCanvasRef}
+          aria-hidden
+          className="pointer-events-none absolute inset-0 w-full h-full z-15"
+          style={{ mixBlendMode: isDarkPage ? 'screen' : 'multiply' }}
+        />
+      )}
+      {hasCommittedPens && (
+        <canvas
+          ref={penCanvasRef}
+          aria-hidden
+          className="pointer-events-none absolute inset-0 w-full h-full z-15"
+        />
+      )}
+      <svg
+        ref={svgRef}
+        viewBox={`0 0 ${coordW} ${coordH}`}
+        className="absolute inset-0 w-full h-full z-15"
+        style={{
+          pointerEvents: canDraw ? 'auto' : 'none',
+          touchAction: canDraw && !stylusOnly ? 'none' : 'pan-y',
+          cursor:
+            activeTool === 'eraser'
+              ? 'cell'
+              : canDraw
+              ? 'crosshair'
+              : 'default',
+        }}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={finishStroke}
+        onPointerCancel={finishStroke}
+      >
+        {/* Mount invisible hit-only paths strictly in Select mode; 0 committed DOM nodes during Read/Draw */}
+        {interactiveHitMode &&
+          strokeGeometries.map(({ st, geom }) => {
+            const isSelected = st.id === selectedStrokeId;
+            return (
+              <path
+                key={st.id}
+                d={geom.d}
+                fill={isSelected ? st.color : '#000000'}
+                fillOpacity={isSelected ? st.opacity : 0}
+                style={{
+                  pointerEvents: 'fill',
+                  cursor: 'move',
+                  mixBlendMode: isSelected && st.multiply
+                    ? isDarkPage
+                      ? 'screen'
+                      : 'multiply'
+                    : 'normal',
+                }}
+                onPointerDown={(e) => {
+                  if (!selectMode || canDraw || e.button !== 0) return;
+                  e.stopPropagation();
+                  onSelectStroke?.(st.id);
+                  const pt = toNormalized(e);
+                  svgRectRef.current = svgRef.current?.getBoundingClientRect() ?? null;
+                  dragStrokeRef.current = {
+                    id: st.id,
+                    lastNx: pt[0],
+                    lastNy: pt[1],
+                    recorded: false,
+                  };
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                }}
+                onPointerMove={(e) => {
+                  if (!dragStrokeRef.current || dragStrokeRef.current.id !== st.id) return;
+                  e.stopPropagation();
+                  const pt = toNormalized(e);
+                  const dx = pt[0] - dragStrokeRef.current.lastNx;
+                  const dy = pt[1] - dragStrokeRef.current.lastNy;
+                  if (Math.abs(dx) > 0.0005 || Math.abs(dy) > 0.0005) {
+                    if (!dragStrokeRef.current.recorded) {
+                      recordHistorySnapshot(docHash);
+                      dragStrokeRef.current.recorded = true;
+                    }
+                    translateStroke(docHash, st.id, dx, dy, false);
+                    dragStrokeRef.current.lastNx = pt[0];
+                    dragStrokeRef.current.lastNy = pt[1];
+                  }
+                }}
+                onPointerUp={() => {
+                  svgRectRef.current = null;
+                  dragStrokeRef.current = null;
+                }}
+                onContextMenu={(e) => {
+                  if (!selectMode && canDraw) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onSelectStroke?.(st.id);
+                  onContextMenuStroke?.(st.id, e.clientX, e.clientY);
+                }}
+              />
+            );
+          })}
+
+        {!interactiveHitMode && selectedEntry && (
           <path
-            key={st.id}
-            d={d}
-            fill={st.color}
-            fillOpacity={st.opacity}
+            key={selectedEntry.st.id}
+            d={selectedEntry.geom.d}
+            fill={selectedEntry.st.color}
+            fillOpacity={selectedEntry.st.opacity}
+            pointerEvents="none"
             style={{
-              pointerEvents: selectMode && !canDraw ? 'visiblePainted' : 'none',
-              cursor: selectMode && !canDraw ? 'move' : undefined,
-              mixBlendMode: st.multiply
+              mixBlendMode: selectedEntry.st.multiply
                 ? isDarkPage
                   ? 'screen'
                   : 'multiply'
                 : 'normal',
             }}
-            onPointerDown={(e) => {
-              if (!selectMode || canDraw || e.button !== 0) return;
-              e.stopPropagation();
-              onSelectStroke?.(st.id);
-              const pt = toNormalized(e);
-              svgRectRef.current = svgRef.current?.getBoundingClientRect() ?? null;
-              dragStrokeRef.current = {
-                id: st.id,
-                lastNx: pt[0],
-                lastNy: pt[1],
-                recorded: false,
-              };
-              e.currentTarget.setPointerCapture(e.pointerId);
-            }}
-            onPointerMove={(e) => {
-              if (!dragStrokeRef.current || dragStrokeRef.current.id !== st.id) return;
-              e.stopPropagation();
-              const pt = toNormalized(e);
-              const dx = pt[0] - dragStrokeRef.current.lastNx;
-              const dy = pt[1] - dragStrokeRef.current.lastNy;
-              if (Math.abs(dx) > 0.0005 || Math.abs(dy) > 0.0005) {
-                if (!dragStrokeRef.current.recorded) {
-                  recordHistorySnapshot(docHash);
-                  dragStrokeRef.current.recorded = true;
-                }
-                translateStroke(docHash, st.id, dx, dy, false);
-                dragStrokeRef.current.lastNx = pt[0];
-                dragStrokeRef.current.lastNy = pt[1];
-              }
-            }}
-            onPointerUp={() => {
-              svgRectRef.current = null;
-              dragStrokeRef.current = null;
-            }}
-            onContextMenu={(e) => {
-              if (!selectMode && canDraw) return;
-              e.preventDefault();
-              e.stopPropagation();
-              onSelectStroke?.(st.id);
-              onContextMenuStroke?.(st.id, e.clientX, e.clientY);
-            }}
           />
-        );
-      })}
+        )}
 
-      {/* 1px Warm-Accent Selection Bounding Box for Selected Ink Stroke */}
-      {selectedBounds && (
-        <rect
-          x={selectedBounds.x}
-          y={selectedBounds.y}
-          width={selectedBounds.w}
-          height={selectedBounds.h}
-          fill="none"
-          stroke="var(--accent)"
-          strokeWidth={1}
-          strokeDasharray="4 2"
-          pointerEvents="none"
-        />
-      )}
+        {/* 1px Warm-Accent Selection Bounding Box for Selected Ink Stroke */}
+        {selectedBounds && (
+          <rect
+            x={selectedBounds.x}
+            y={selectedBounds.y}
+            width={selectedBounds.w}
+            height={selectedBounds.h}
+            fill="none"
+            stroke="var(--accent)"
+            strokeWidth={1}
+            strokeDasharray="4 2"
+            pointerEvents="none"
+          />
+        )}
 
-      <path ref={draftPathRef} d="" pointerEvents="none" />
-    </svg>
+        <path ref={draftPathRef} d="" pointerEvents="none" />
+      </svg>
+    </>
   );
 };

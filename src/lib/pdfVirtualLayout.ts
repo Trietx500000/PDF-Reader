@@ -30,6 +30,7 @@ export function buildVirtualStackLayout(params: {
   gapPx?: number;
   aspectOverrides?: ReadonlyMap<string, number>;
   insertedAspects?: ReadonlyMap<string, number>;
+  entryAspects?: Float32Array | readonly number[] | null;
 }): VirtualStackLayout {
   const count = params.keys.length;
   const gapPx = params.gapPx ?? 24;
@@ -42,9 +43,11 @@ export function buildVirtualStackLayout(params: {
   let y = 0;
   for (let i = 0; i < count; i++) {
     const key = params.keys[i];
+    const pre = params.entryAspects?.[i];
     const ratio =
       params.insertedAspects?.get(key) ??
       params.aspectOverrides?.get(key) ??
+      (typeof pre === 'number' && pre > 0 ? pre : undefined) ??
       fallbackRatio;
     const h = Math.max(80, Math.round(width / Math.max(0.35, ratio)));
     heights[i] = h;
@@ -326,18 +329,18 @@ export function computeFixedGridWindow(params: {
   return { startIdx, endIdx, topSpacerPx, bottomSpacerPx };
 }
 
-export const FULL_RENDER_HIGH_ZOOM_THRESHOLD = 1.5;
-export const TILE_RENDER_ZOOM_THRESHOLD = 1.75;
+export const FULL_RENDER_HIGH_ZOOM_THRESHOLD = 1.35;
+export const TILE_RENDER_ZOOM_THRESHOLD = 1.35;
 export const TILE_MAX_SIDE_PX = 2048;
-export const TILE_MAX_PIXELS = 4_000_000;
-export const TILED_BASE_MAX_PIXELS = 1_000_000;
+export const TILE_MAX_PIXELS = 2_500_000;
+export const TILED_BASE_MAX_PIXELS = 750_000;
 
 /**
- * Adaptive full-page overscan: keep 1 neighbor page warm at normal reading
- * zooms, and drop to 0 when zoomed in so off-screen pages free GPU textures.
+ * Adaptive full-page overscan: keep 1 neighbor page warm only on standard-DPR
+ * normal reading zooms, and drop to 0 at high DPR or zoomed-in views.
  */
-export function computeFullRenderOverscan(zoom: number): number {
-  return zoom > FULL_RENDER_HIGH_ZOOM_THRESHOLD ? 0 : 1;
+export function computeFullRenderOverscan(zoom: number, dpr = 1): number {
+  return zoom > FULL_RENDER_HIGH_ZOOM_THRESHOLD || dpr >= 1.5 ? 0 : 1;
 }
 
 export interface PdfTileRect {

@@ -86,7 +86,17 @@ pub fn stream_hash_only_local_pdf(
     if is_unsafe_unc_or_network_path(src_path) {
         return Err("Network/UNC PDF paths are not permitted".to_string());
     }
-    let mut src = File::open(src_path).map_err(|e| format!("Failed to open PDF file: {}", e))?;
+    let sym_meta = fs::symlink_metadata(src_path)
+        .map_err(|e| format!("Failed to inspect PDF file: {}", e))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err("Symlink PDF paths are not permitted".to_string());
+    }
+    let canonical = fs::canonicalize(src_path)
+        .map_err(|e| format!("Failed to resolve PDF path: {}", e))?;
+    if is_unsafe_unc_or_network_path(&canonical) {
+        return Err("Network/UNC PDF paths are not permitted".to_string());
+    }
+    let mut src = File::open(&canonical).map_err(|e| format!("Failed to open PDF file: {}", e))?;
     let meta = src
         .metadata()
         .map_err(|e| format!("Failed to inspect PDF file: {}", e))?;
@@ -167,9 +177,22 @@ pub fn stream_copy_and_hash_to_store(
     pdfs_dir: &Path,
     max_bytes: u64,
 ) -> Result<IngestedPdfInfo, String> {
+    if is_unsafe_unc_or_network_path(src_path) {
+        return Err("Network/UNC PDF paths are not permitted".to_string());
+    }
+    let sym_meta = fs::symlink_metadata(src_path)
+        .map_err(|e| format!("Failed to inspect PDF file: {}", e))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err("Symlink PDF paths are not permitted".to_string());
+    }
+    let canonical = fs::canonicalize(src_path)
+        .map_err(|e| format!("Failed to resolve PDF path: {}", e))?;
+    if is_unsafe_unc_or_network_path(&canonical) {
+        return Err("Network/UNC PDF paths are not permitted".to_string());
+    }
     fs::create_dir_all(pdfs_dir).map_err(|e| format!("Failed to prepare pdf store: {}", e))?;
 
-    let mut src = File::open(src_path).map_err(|e| format!("Failed to open PDF file: {}", e))?;
+    let mut src = File::open(&canonical).map_err(|e| format!("Failed to open PDF file: {}", e))?;
     let meta = src
         .metadata()
         .map_err(|e| format!("Failed to inspect PDF file: {}", e))?;
@@ -616,8 +639,8 @@ pub async fn pick_and_ingest_desktop_pdfs(
 pub(crate) fn resolve_pdf_source_path(app: &AppHandle, doc_hash: &str) -> Result<Option<(PathBuf, u64)>, String> {
     let dir = pdf_store_dir(app)?;
     let managed = pdf_disk_path_in(&dir, doc_hash)?;
-    if let Ok(meta) = fs::metadata(&managed) {
-        if meta.is_file() && meta.len() > 0 {
+    if let Ok(meta) = fs::symlink_metadata(&managed) {
+        if !meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0 {
             return Ok(Some((managed, meta.len())));
         }
     }

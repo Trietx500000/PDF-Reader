@@ -55,9 +55,28 @@ export const ScreenshotModal: React.FC = () => {
     ? `${draft.docHash}:${draft.pageId}:${draft.rectNorm.x.toFixed(4)}:${draft.rectNorm.y.toFixed(4)}:${draft.rectNorm.width.toFixed(4)}:${draft.rectNorm.height.toFixed(4)}`
     : null;
 
+  const releaseCaptureCanvas = (item: CaptureScreenshotResult | null) => {
+    if (item?.canvas) {
+      item.canvas.width = 0;
+      item.canvas.height = 0;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      setCapture((prev) => {
+        releaseCaptureCanvas(prev);
+        return null;
+      });
+    };
+  }, []);
+
   useEffect(() => {
     if (!draft) {
-      setCapture(null);
+      setCapture((prev) => {
+        releaseCaptureCanvas(prev);
+        return null;
+      });
       setErrorMsg(null);
       setCopied(false);
       autoCopiedDraftKeyRef.current = null;
@@ -85,8 +104,14 @@ export const ScreenshotModal: React.FC = () => {
       format: 'png',
     })
       .then((res) => {
-        if (cancelled) return;
-        setCapture(res);
+        if (cancelled) {
+          releaseCaptureCanvas(res);
+          return;
+        }
+        setCapture((prev) => {
+          if (prev && prev !== res) releaseCaptureCanvas(prev);
+          return res;
+        });
         if (draftKey && autoCopiedDraftKeyRef.current !== draftKey) {
           autoCopiedDraftKeyRef.current = draftKey;
           void copyPngBlobToClipboard(res.blob)

@@ -117,52 +117,57 @@ export const BatchOcrModal: React.FC<BatchOcrModalProps> = ({
       const offscreen = document.createElement('canvas');
       const collectedSections: string[] = [];
 
-      for (let i = 0; i < targetPages.length; i += 1) {
-        if (cancelRef.current) break;
-        const pageNum = targetPages[i];
-        setActivePageNum(pageNum);
+      try {
+        for (let i = 0; i < targetPages.length; i += 1) {
+          if (cancelRef.current) break;
+          const pageNum = targetPages[i];
+          setActivePageNum(pageNum);
 
-        await pdfEngine.renderPageToCanvas(docHash, pageNum, offscreen, 1280, 0);
-        const prepared = preparePageTextImagePayload(offscreen, 1280);
-        const res = await recognizePageText({
-          prepared,
-          modelId: activeModelId,
-          customModelDir: preferences.ocrCustomModelPath,
-          customRuntimePath: preferences.ocrCustomRuntimePath,
-          endpointUrl: preferences.ocrLocalEndpointUrl,
-        });
+          await pdfEngine.renderPageToCanvas(docHash, pageNum, offscreen, 1280, 0);
+          const prepared = preparePageTextImagePayload(offscreen, 1280);
+          const res = await recognizePageText({
+            prepared,
+            modelId: activeModelId,
+            customModelDir: preferences.ocrCustomModelPath,
+            customRuntimePath: preferences.ocrCustomRuntimePath,
+            endpointUrl: preferences.ocrLocalEndpointUrl,
+          });
 
-        await saveOcrPage(docHash, pageNum, res.spans, res.plainText);
-        if (res.plainText.trim()) {
-          await saveSearchPages(
-            docHash,
-            docTitle,
-            [
-              {
-                docHash,
-                title: docTitle,
-                collection,
-                pageNum,
-                body: res.plainText,
-              },
-            ],
-            { replaceExisting: false }
-          );
-          collectedSections.push(
-            targetPages.length > 1 ? `--- Page ${pageNum} ---\n${res.plainText}` : res.plainText
-          );
-          setExtractedText(collectedSections.join('\n\n'));
+          await saveOcrPage(docHash, pageNum, res.spans, res.plainText);
+          if (res.plainText.trim()) {
+            await saveSearchPages(
+              docHash,
+              docTitle,
+              [
+                {
+                  docHash,
+                  title: docTitle,
+                  collection,
+                  pageNum,
+                  body: res.plainText,
+                },
+              ],
+              { replaceExisting: false }
+            );
+            collectedSections.push(
+              targetPages.length > 1 ? `--- Page ${pageNum} ---\n${res.plainText}` : res.plainText
+            );
+            setExtractedText(collectedSections.join('\n\n'));
+          }
+
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('folio://ocr-page-updated', {
+                detail: { docHash, pageNum },
+              })
+            );
+          }
+
+          setProgressDone(i + 1);
         }
-
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(
-            new CustomEvent('folio://ocr-page-updated', {
-              detail: { docHash, pageNum },
-            })
-          );
-        }
-
-        setProgressDone(i + 1);
+      } finally {
+        offscreen.width = 0;
+        offscreen.height = 0;
       }
 
       if (cancelRef.current) {

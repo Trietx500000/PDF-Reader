@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ChevronDown, ChevronUp, ShieldAlert, ShieldCheck, X } from 'lucide-react';
+import { getPdfSandboxStatus, type PdfSandboxStatus } from '@/lib/pdfSecurityScan';
 import { useFolioStore } from '@/store/useFolioStore';
 
 interface PdfSecurityBannerProps {
@@ -8,10 +9,22 @@ interface PdfSecurityBannerProps {
 
 export const PdfSecurityBanner: React.FC<PdfSecurityBannerProps> = ({ docHash }) => {
   const report = useFolioStore((s) => s.securityReports[docHash]);
+  const isSafeMode = useFolioStore((s) => Boolean(s.safeModeDocs[docHash]));
   const dismissed = useFolioStore((s) => Boolean(s.dismissedSecurityBanners[docHash]));
   const dismissSecurityBanner = useFolioStore((s) => s.dismissSecurityBanner);
   const closeTab = useFolioStore((s) => s.closeTab);
   const [expanded, setExpanded] = useState(false);
+  const [sandboxStatus, setSandboxStatus] = useState<PdfSandboxStatus | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getPdfSandboxStatus().then((st) => {
+      if (!cancelled) setSandboxStatus(st);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   if (!report || dismissed || report.riskLevel === 'safe') {
     return null;
@@ -46,7 +59,10 @@ export const PdfSecurityBanner: React.FC<PdfSecurityBannerProps> = ({ docHash })
           </span>
           <span className="truncate" style={{ color: 'var(--text-ink)' }}>
             {notableFindings.length} item{notableFindings.length === 1 ? '' : 's'} flagged
-            {topTitles ? ` (${topTitles})` : ''} — active scripts &amp; XFA are disabled.
+            {topTitles ? ` (${topTitles})` : ''} —{' '}
+            {isSafeMode
+              ? 'Safe View active: forms, annotations, scripts & indexing are disabled.'
+              : 'active scripts & XFA are disabled.'}
           </span>
         </div>
 
@@ -104,6 +120,11 @@ export const PdfSecurityBanner: React.FC<PdfSecurityBannerProps> = ({ docHash })
             {report.trailingBytes > 0 && <span>Trailing bytes: {report.trailingBytes} B</span>}
             {report.obfuscatedNames > 0 && <span>Hex-escaped keys: {report.obfuscatedNames}</span>}
             <span>Scanned in {report.elapsedMs}ms</span>
+            {sandboxStatus && (
+              <span style={{ color: sandboxStatus.active ? '#15803d' : 'var(--text-muted)' }}>
+                Sandbox: {sandboxStatus.active ? 'OS-Isolated' : sandboxStatus.mode}
+              </span>
+            )}
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2">

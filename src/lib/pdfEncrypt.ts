@@ -63,10 +63,7 @@ function randomBytes(length: number): Uint8Array {
     crypto.getRandomValues(out);
     return out;
   }
-  for (let i = 0; i < length; i++) {
-    out[i] = Math.floor(Math.random() * 256);
-  }
-  return out;
+  throw new Error('Cryptographically secure random generator unavailable; refusing to encrypt PDF.');
 }
 
 function bytesToHex(bytes: Uint8Array): string {

@@ -128,20 +128,63 @@ function isSafeZipEntryName(name: string): boolean {
   return !name.split('/').some((seg) => seg === '..' || seg === '.');
 }
 
-async function inflateRawBytes(compressed: Uint8Array, expectedSize: number): Promise<Uint8Array> {
+async function inflateRawBytes(
+  compressed: Uint8Array,
+  expectedSize: number,
+  maxAllowedBytes: number
+): Promise<Uint8Array> {
   if (typeof DecompressionStream === 'undefined') {
     throw new Error('Deflate-compressed ZIP entries are not supported in this runtime');
   }
+  const limit =
+    expectedSize > 0 ? Math.min(expectedSize, maxAllowedBytes) : maxAllowedBytes;
   const slice = compressed.buffer.slice(
     compressed.byteOffset,
     compressed.byteOffset + compressed.byteLength
   ) as ArrayBuffer;
   const ds = new DecompressionStream('deflate-raw');
   const writer = ds.writable.getWriter();
-  void writer.write(slice).then(() => writer.close());
-  const out = new Uint8Array(await new Response(ds.readable).arrayBuffer());
-  if (expectedSize > 0 && out.byteLength !== expectedSize) {
+  const reader = ds.readable.getReader();
+
+  // Write and read concurrently so backpressure cannot deadlock, and catch abort rejections
+  const writePromise = writer
+    .write(slice)
+    .then(() => writer.close())
+    .catch(() => {});
+
+  const chunks: Uint8Array[] = [];
+  let actualTotal = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      actualTotal += value.byteLength;
+      if (actualTotal > limit) {
+        void reader.cancel().catch(() => {});
+        void writer.abort().catch(() => {});
+        throw new Error('ZIP entry expanded beyond maximum allowed size');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore if stream already closed/cancelled
+    }
+    await writePromise;
+  }
+
+  if (expectedSize > 0 && actualTotal !== expectedSize) {
     throw new Error('Deflate output size mismatch in ZIP archive');
+  }
+
+  const out = new Uint8Array(actualTotal);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
   }
   return out;
 }
@@ -200,8 +243,7 @@ export async function parseZipArchive(zipBytes: Uint8Array): Promise<ZipEntryInp
       throw new Error(`Unsafe ZIP entry path rejected: ${name}`);
     }
 
-    totalExtracted += uncompressedSize;
-    if (totalExtracted > MAX_ZIP_TOTAL_BYTES) {
+    if (totalExtracted + uncompressedSize > MAX_ZIP_TOTAL_BYTES) {
       throw new Error('ZIP archive exceeds maximum supported extracted size (128 MB)');
     }
 
@@ -220,13 +262,25 @@ export async function parseZipArchive(zipBytes: Uint8Array): Promise<ZipEntryInp
     }
 
     const rawSlice = zipBytes.subarray(dataStart, dataEnd);
+    const remainingBudget = MAX_ZIP_TOTAL_BYTES - totalExtracted;
     let extracted: Uint8Array;
     if (method === 0) {
+      if (compressedSize !== uncompressedSize) {
+        throw new Error(`Stored ZIP entry size mismatch for ${name}`);
+      }
+      if (compressedSize > remainingBudget) {
+        throw new Error('ZIP archive exceeds maximum supported extracted size (128 MB)');
+      }
       extracted = new Uint8Array(rawSlice);
     } else if (method === 8) {
-      extracted = await inflateRawBytes(rawSlice, uncompressedSize);
+      extracted = await inflateRawBytes(rawSlice, uncompressedSize, remainingBudget);
     } else {
       throw new Error(`Unsupported ZIP compression method (${method}) for ${name}`);
+    }
+
+    totalExtracted += extracted.byteLength;
+    if (totalExtracted > MAX_ZIP_TOTAL_BYTES) {
+      throw new Error('ZIP archive exceeds maximum supported extracted size (128 MB)');
     }
 
     if (crc32(extracted) !== expectedCrc) {

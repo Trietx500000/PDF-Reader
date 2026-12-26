@@ -660,10 +660,7 @@ export const ReadingDesk: React.FC = () => {
                           boxShadow: 'var(--shadow-cover)',
                         }}
                       >
-                        <div
-                          className="relative w-full h-full flex items-center justify-center"
-                          style={{ filter: opticalStyle.filter }}
-                        >
+                        <div className="relative w-full h-full flex items-center justify-center">
                           {doc.thumbnailDataUrl ? (
                             <img
                               src={doc.thumbnailDataUrl}
@@ -685,7 +682,7 @@ export const ReadingDesk: React.FC = () => {
                               className="pointer-events-none absolute inset-0"
                               style={{
                                 backgroundColor: opticalStyle.tintOverlay,
-                                mixBlendMode: opticalStyle.tintBlend,
+                                opacity: 0.45,
                               }}
                             />
                           )}

@@ -15,7 +15,7 @@ import { useFolioStore } from '@/store/useFolioStore';
 
 const ORGANIZER_CARD_HEIGHT_PX = 208;
 const ORGANIZER_ROW_HEIGHT_PX = 224; // 208 + gap-4 (16px)
-const MAX_ORGANIZER_THUMBS = 36;
+const MAX_ORGANIZER_THUMBS = 20;
 
 function putBoundedOrganizerThumb(
   prev: Record<number, string>,

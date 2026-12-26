@@ -175,10 +175,45 @@ export function App() {
   useEffect(() => {
     let unlistenClose: (() => void) | null = null;
     let disposed = false;
+    let hiddenTrimTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const hasTauri =
+      typeof window !== 'undefined' &&
+      Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+
+    const setNativeMemoryLevel = (low: boolean) => {
+      if (!hasTauri) return;
+      void import('@tauri-apps/api/core')
+        .then(({ invoke }) => invoke('set_webview_memory_level', { low }))
+        .catch(() => {});
+    };
 
     const handleVisibility = () => {
       if (document.visibilityState === 'hidden') {
         void flushPendingSaves();
+        if (hiddenTrimTimer) clearTimeout(hiddenTrimTimer);
+        hiddenTrimTimer = setTimeout(() => {
+          hiddenTrimTimer = null;
+          if (document.visibilityState !== 'hidden') return;
+          window.dispatchEvent(new CustomEvent('folio://release-gpu-surfaces'));
+          const active = useFolioStore.getState().activeDocHash;
+          if (active) {
+            void import('@/lib/pdfEngine')
+              .then(({ pdfEngine }) => {
+                if (pdfEngine.hasLoadedDocument(active)) {
+                  pdfEngine.cleanupDocument(active, false);
+                }
+              })
+              .catch(() => {});
+          }
+          setNativeMemoryLevel(true);
+        }, 5_000);
+      } else {
+        if (hiddenTrimTimer) {
+          clearTimeout(hiddenTrimTimer);
+          hiddenTrimTimer = null;
+        }
+        setNativeMemoryLevel(false);
       }
     };
     const handlePageHide = () => {
@@ -188,10 +223,6 @@ export function App() {
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('pagehide', handlePageHide);
     window.addEventListener('beforeunload', handlePageHide);
-
-    const hasTauri =
-      typeof window !== 'undefined' &&
-      Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
 
     if (hasTauri) {
       void (async () => {
@@ -215,12 +246,34 @@ export function App() {
 
     return () => {
       disposed = true;
+      if (hiddenTrimTimer) clearTimeout(hiddenTrimTimer);
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('beforeunload', handlePageHide);
       unlistenClose?.();
     };
   }, []);
+
+  // Lower WebView2 memory target while idling on Desk; restore immediately in Reader
+  useEffect(() => {
+    const hasTauri =
+      typeof window !== 'undefined' &&
+      Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+    if (!hasTauri) return;
+
+    const invokeLevel = (low: boolean) => {
+      void import('@tauri-apps/api/core')
+        .then(({ invoke }) => invoke('set_webview_memory_level', { low }))
+        .catch(() => {});
+    };
+
+    if (screen === 'desk') {
+      const timer = setTimeout(() => invokeLevel(true), 15_000);
+      return () => clearTimeout(timer);
+    }
+    invokeLevel(false);
+    return undefined;
+  }, [screen]);
 
   useKeyboardShortcuts({
     onNextPage: () => {

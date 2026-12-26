@@ -2,10 +2,14 @@ mod ocr_engine;
 mod ocr_models;
 mod ocr_text;
 mod pdf_native;
+mod pdf_sandbox;
 mod pdf_security;
 mod pdf_store;
 mod search_index;
+mod simd_pixels;
 mod workspace_db;
+
+pub use pdf_sandbox::maybe_run_pdf_sandbox_worker;
 
 use ocr_engine::{
     download_onnx_runtime, get_ocr_runtime_status, recognize_formula_latex, test_ocr_endpoint,
@@ -29,7 +33,11 @@ use workspace_db::{
     write_bytes_atomic,
 };
 
-use pdf_native::{parse_pdfpage_uri, NativePdfRenderer, StubNativeRenderer};
+use pdf_native::{
+    pdf_native_doc_info, pdf_native_evict, pdf_native_extract_pages_range,
+    pdf_native_index_search, pdf_native_outline, pdf_native_page_meta, pdf_native_prune,
+    pdf_native_render_rgba, pdf_native_status, pdf_native_text_spans, pdf_sandbox_status,
+};
 use pdf_security::scan_pdf_security;
 use search_index::{clear_all, delete_doc, index_pages, init_db, search_fts, PageTextInput, SearchHit};
 use serde::{Deserialize, Serialize};
@@ -461,11 +469,15 @@ fn sidecar_path(app: &AppHandle, doc_hash: &str) -> Result<PathBuf, String> {
     Ok(dir.join(format!("{}.notes.json", doc_hash)))
 }
 
-fn search_db_path(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn search_db_path(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.join("search.db"))
 }
+
+const MAX_SIDECAR_FILE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_INDEX_PAGES_PER_CALL: usize = 2_000;
+const MAX_INDEX_PAGE_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 #[tauri::command]
 fn read_sidecar(app: AppHandle, doc_hash: String) -> Result<Option<String>, String> {
@@ -473,12 +485,19 @@ fn read_sidecar(app: AppHandle, doc_hash: String) -> Result<Option<String>, Stri
     if !path.exists() {
         return Ok(None);
     }
+    let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_SIDECAR_FILE_BYTES as u64 {
+        return Err("Sidecar file exceeds maximum allowed size".to_string());
+    }
     let content = fs::read_to_string(path).map_err(|e| e.to_string())?;
     Ok(Some(content))
 }
 
 #[tauri::command]
 fn write_sidecar(app: AppHandle, doc_hash: String, payload: String) -> Result<(), String> {
+    if payload.len() > MAX_SIDECAR_FILE_BYTES {
+        return Err("Sidecar payload exceeds maximum allowed size".to_string());
+    }
     let path = sidecar_path(&app, &doc_hash)?;
     write_bytes_atomic(&path, payload.as_bytes())
 }
@@ -501,6 +520,12 @@ fn index_document_pages(
     replace_existing: Option<bool>,
 ) -> Result<(), String> {
     validate_doc_hash(&doc_hash)?;
+    if pages.len() > MAX_INDEX_PAGES_PER_CALL {
+        return Err("Search index batch exceeds maximum page limit".to_string());
+    }
+    if pages.iter().any(|p| p.body.len() > MAX_INDEX_PAGE_BODY_BYTES) {
+        return Err("Search index page body exceeds maximum size".to_string());
+    }
     let db = search_db_path(&app)?;
     index_pages(&db, &doc_hash, &title, pages, replace_existing.unwrap_or(true))
 }
@@ -597,6 +622,36 @@ async fn read_launch_pdf_bytes(
     Ok(tauri::ipc::Response::new(bytes))
 }
 
+#[cfg(target_os = "windows")]
+fn apply_webview_memory_level(window: &tauri::WebviewWindow, low: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use windows_core::Interface;
+
+    let _ = window.with_webview(move |wv| unsafe {
+        if let Ok(core) = wv.controller().CoreWebView2() {
+            if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                let level = if low {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                };
+                let _ = wv19.SetMemoryUsageTargetLevel(level);
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_webview_memory_level(_window: &tauri::WebviewWindow, _low: bool) {}
+
+#[tauri::command]
+fn set_webview_memory_level(window: tauri::WebviewWindow, low: bool) {
+    apply_webview_memory_level(&window, low);
+}
+
 #[tauri::command]
 fn confirm_window_close(window: tauri::WebviewWindow) {
     let _ = window.destroy();
@@ -623,46 +678,6 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_os::init())
-        .register_uri_scheme_protocol("pdfpage", |_ctx, request| {
-            let path = request.uri().path();
-            let renderer = StubNativeRenderer;
-            let allowed_origin = request
-                .headers()
-                .get("origin")
-                .and_then(|v| v.to_str().ok())
-                .filter(|orig| {
-                    matches!(
-                        *orig,
-                        "http://tauri.localhost" | "https://tauri.localhost" | "tauri://localhost"
-                    )
-                });
-            let mut resp = if let Some(parsed) = parse_pdfpage_uri(path) {
-                match renderer.render_page_rgba(&parsed.doc_hash, parsed.page_num, 1200) {
-                    Ok(bytes) => tauri::http::Response::builder()
-                        .status(200)
-                        .header("Content-Type", "application/octet-stream")
-                        .body(bytes)
-                        .unwrap(),
-                    Err(msg) => tauri::http::Response::builder()
-                        .status(404)
-                        .header("Content-Type", "text/plain")
-                        .body(msg.into_bytes())
-                        .unwrap(),
-                }
-            } else {
-                tauri::http::Response::builder()
-                    .status(400)
-                    .header("Content-Type", "text/plain")
-                    .body(b"Invalid pdfpage URI".to_vec())
-                    .unwrap()
-            };
-            if let Some(orig) = allowed_origin {
-                if let Ok(val) = tauri::http::HeaderValue::from_str(orig) {
-                    resp.headers_mut().insert("Access-Control-Allow-Origin", val);
-                }
-            }
-            resp
-        })
         .setup(move |app| {
             #[cfg(desktop)]
             {
@@ -706,20 +721,35 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             #[cfg(desktop)]
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let state = window.state::<CloseFlushState>();
-                if state
-                    .0
-                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-                {
-                    api.prevent_close();
-                    let _ = window.emit("folio://flush-before-close", ());
-                    let win_clone = window.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_millis(450));
-                        let _ = win_clone.destroy();
-                    });
+            {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    let state = window.state::<CloseFlushState>();
+                    if state
+                        .0
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        api.prevent_close();
+                        let _ = window.emit("folio://flush-before-close", ());
+                        let win_clone = window.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(450));
+                            let _ = win_clone.destroy();
+                        });
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                if let tauri::WindowEvent::Focused(true) = event {
+                    if let Some(wv_win) = window.app_handle().get_webview_window(window.label()) {
+                        apply_webview_memory_level(&wv_win, false);
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                if let tauri::WindowEvent::Resized(_) = event {
+                    if let Some(wv_win) = window.app_handle().get_webview_window(window.label()) {
+                        let minimized = wv_win.is_minimized().unwrap_or(false);
+                        apply_webview_memory_level(&wv_win, minimized);
+                    }
                 }
             }
             let _ = (window, event);
@@ -735,6 +765,18 @@ pub fn run() {
             take_launch_pdf_paths,
             read_launch_pdf_bytes,
             confirm_window_close,
+            set_webview_memory_level,
+            pdf_native_status,
+            pdf_sandbox_status,
+            pdf_native_doc_info,
+            pdf_native_page_meta,
+            pdf_native_render_rgba,
+            pdf_native_text_spans,
+            pdf_native_outline,
+            pdf_native_extract_pages_range,
+            pdf_native_index_search,
+            pdf_native_evict,
+            pdf_native_prune,
             get_ocr_model_catalog,
             inspect_ocr_model,
             delete_ocr_model,

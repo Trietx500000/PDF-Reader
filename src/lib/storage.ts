@@ -237,6 +237,52 @@ export function dehydrateAssetRefSync(url: string): string {
   return assetId ? `${ASSET_URI_PREFIX}${assetId}` : url;
 }
 
+export function registerCachedBlobUrl(assetId: string, blobUrl: string): void {
+  assetIdToBlobUrl.set(assetId, blobUrl);
+  blobUrlToAssetId.set(blobUrl, assetId);
+}
+
+/**
+ * Revokes and removes any cached blob URLs that are no longer referenced by
+ * any active library cover, open sidecar, or open-tab undo/redo snapshot.
+ * Content-addressed assets shared across tabs remain intact.
+ */
+export function pruneUnusedBlobUrls(keepRefs: Iterable<string>): number {
+  const keepIds = new Set<string>();
+  for (const ref of keepRefs) {
+    if (!ref) continue;
+    if (ref.startsWith(ASSET_URI_PREFIX)) {
+      keepIds.add(ref.slice(ASSET_URI_PREFIX.length));
+    } else {
+      const mapped = blobUrlToAssetId.get(ref);
+      if (mapped) keepIds.add(mapped);
+    }
+  }
+
+  let revoked = 0;
+  for (const [assetId, blobUrl] of Array.from(assetIdToBlobUrl.entries())) {
+    if (keepIds.has(assetId) || pendingAssetHydrations.has(assetId)) {
+      continue;
+    }
+    assetIdToBlobUrl.delete(assetId);
+    blobUrlToAssetId.delete(blobUrl);
+    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      try {
+        URL.revokeObjectURL(blobUrl);
+      } catch {
+        // ignore already-revoked blob URLs
+      }
+    }
+    revoked += 1;
+  }
+  return revoked;
+}
+
+export function evictSidecarSnapshotCache(docHash: string): void {
+  lastSavedPageSnapshots.delete(docHash);
+  lastSavedOverlayRefs.delete(docHash);
+}
+
 export async function externalizeDataUrlToAsset(url: string): Promise<string> {
   if (!url) return url;
   if (url.startsWith(ASSET_URI_PREFIX)) return url;
@@ -818,6 +864,19 @@ export async function loadAllDocumentMetas(): Promise<FolioDocumentMeta[]> {
 
 // ---------- Sidecar Normalization & Delta Sync ----------
 
+const SAFE_SIDECAR_DOC_HASH_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const SAFE_SIDECAR_ASSET_RE = /^[a-f0-9]{64}\.(png|jpg|webp|bin)$/i;
+const SAFE_SIDECAR_DATA_IMAGE_RE = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i;
+
+function isSafeSidecarMediaUrl(val: unknown): val is string {
+  if (typeof val !== 'string' || !val) return false;
+  if (val.startsWith(ASSET_URI_PREFIX)) {
+    return SAFE_SIDECAR_ASSET_RE.test(val.slice(ASSET_URI_PREFIX.length));
+  }
+  if (val.startsWith('blob:')) return true;
+  return SAFE_SIDECAR_DATA_IMAGE_RE.test(val);
+}
+
 export function normalizeSidecar(docHash: string, raw: unknown): DocumentSidecar {
   const base = createEmptySidecar(docHash);
   if (!raw || typeof raw !== 'object') return base;
@@ -829,7 +888,10 @@ export function normalizeSidecar(docHash: string, raw: unknown): DocumentSidecar
 
   return {
     version: 1,
-    docHash: typeof r.docHash === 'string' && r.docHash.trim() ? r.docHash : docHash,
+    docHash:
+      typeof r.docHash === 'string' && SAFE_SIDECAR_DOC_HASH_RE.test(r.docHash)
+        ? r.docHash
+        : docHash,
     currentPage: Math.round(safeNum(r.currentPage, 1, 1, 100_000)),
     scrollPageOffset: Number(safeNum(r.scrollPageOffset, 0, 0, 1).toFixed(3)),
     zoom: Number(safeNum(r.zoom, 1, 0.5, 4).toFixed(2)),
@@ -845,8 +907,19 @@ export function normalizeSidecar(docHash: string, raw: unknown): DocumentSidecar
     noteBoxes: Array.isArray(r.noteBoxes) ? r.noteBoxes : [],
     stamps: Array.isArray(r.stamps) ? r.stamps : [],
     whiteouts: Array.isArray(r.whiteouts) ? r.whiteouts : [],
-    images: Array.isArray(r.images) ? r.images : [],
-    formulaPeeks: Array.isArray(r.formulaPeeks) ? r.formulaPeeks : [],
+    images: Array.isArray(r.images)
+      ? r.images.filter(
+          (im) => Boolean(im) && typeof im === 'object' && isSafeSidecarMediaUrl(im.dataUrl)
+        )
+      : [],
+    formulaPeeks: Array.isArray(r.formulaPeeks)
+      ? r.formulaPeeks.filter(
+          (fp) =>
+            Boolean(fp) &&
+            typeof fp === 'object' &&
+            (fp.dataUrl === undefined || isSafeSidecarMediaUrl(fp.dataUrl))
+        )
+      : [],
     scratchpadTemplate:
       r.scratchpadTemplate === 'dot' ||
       r.scratchpadTemplate === 'grid' ||

@@ -76,7 +76,14 @@ export const TopBar: React.FC<TopBarProps> = ({
   const currentPage = activeSidecar?.currentPage ?? 1;
   const isBookmarked = activeSidecar?.bookmarks.includes(currentPage) ?? false;
 
-  const autoRetract = mode === 'read' && preferences.autoHideTopBarInRead && !hudVisible;
+  const hasVisibleSecurityBanner = useFolioStore((s) => {
+    if (!s.activeDocHash || s.dismissedSecurityBanners[s.activeDocHash]) return false;
+    const report = s.securityReports[s.activeDocHash];
+    return Boolean(report && report.riskLevel !== 'safe');
+  });
+  // Keep TopBar in normal flex flow while a security banner is visible so it never covers the warning
+  const useFixedOverlay = mode === 'read' && !hasVisibleSecurityBanner;
+  const autoRetract = useFixedOverlay && preferences.autoHideTopBarInRead && !hudVisible;
 
   return (
     <>
@@ -102,7 +109,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           minHeight: 'calc(40px + var(--safe-top))',
           transform: autoRetract ? 'translateY(-100%)' : 'translateY(0)',
           opacity: autoRetract ? 0 : 1,
-          position: mode === 'read' ? 'fixed' : 'relative',
+          position: useFixedOverlay ? 'fixed' : 'relative',
           top: 0,
           left: 0,
           right: 0,

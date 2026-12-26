@@ -1,18 +1,19 @@
 use crate::ocr_models::{get_model_spec, resolve_model_dir};
-use crate::workspace_db::write_bytes_atomic;
 use flate2::read::GzDecoder;
 use ort::session::Session;
 use ort::value::Tensor;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::{Cursor, Read};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, ToSocketAddrs};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tar::Archive;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, Url};
 use zip::ZipArchive;
 
 // Swin-tiny (patch_size=4, window_size=7, 4 stages -> stride=32) requires
@@ -20,8 +21,10 @@ use zip::ZipArchive;
 pub const MIXTEX_INPUT_HEIGHT: usize = 448;
 pub const MIXTEX_INPUT_WIDTH: usize = 448;
 const SWIN_ALIGNMENT: usize = 224;
-const ORT_RELEASE_VERSION: &str = "1.20.1";
+const ORT_RELEASE_VERSION: &str = "1.23.0";
 const MAX_LOCAL_MAX_TOKENS: usize = 296;
+const MAX_ENDPOINT_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
+const OCR_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +65,13 @@ struct LoadedMixTex {
 #[derive(Default)]
 struct OcrEngineInner {
     loaded: Option<LoadedMixTex>,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct IdleWatcherState {
+    generation: u64,
+    watcher_running: bool,
 }
 
 static SHARED_ORT_ENV: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
@@ -86,10 +96,15 @@ pub fn build_ort_session(
     env: &ort::environment::Environment,
     model_path: &Path,
 ) -> Result<Session, String> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(4, 8))
+        .unwrap_or(4);
     let mut builder = Session::builder(env)
         .map_err(|e| format!("Failed creating ONNX session builder: {}", e))?;
     builder = builder
-        .with_intra_threads(4)
+        .with_optimization_level(ort::session::builder::GraphOptimizationLevel::All)
+        .map_err(|e| format!("Failed configuring ONNX graph optimization level: {}", e))?
+        .with_intra_threads(threads)
         .map_err(|e| format!("Failed configuring ONNX intra threads: {}", e))?;
     builder
         .commit_from_file(model_path)
@@ -97,7 +112,62 @@ pub fn build_ort_session(
 }
 
 #[derive(Clone, Default)]
-pub struct OcrEngineState(Arc<Mutex<OcrEngineInner>>);
+pub struct OcrEngineState {
+    inner: Arc<Mutex<OcrEngineInner>>,
+    idle: Arc<(Mutex<IdleWatcherState>, Condvar)>,
+}
+
+impl OcrEngineState {
+    fn schedule_idle_unload(&self, generation: u64) {
+        let (lock, cvar) = &*self.idle;
+        let should_spawn = {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.generation = generation;
+            if st.watcher_running {
+                cvar.notify_one();
+                false
+            } else {
+                st.watcher_running = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        let idle = Arc::clone(&self.idle);
+        std::thread::spawn(move || {
+            let (lock, cvar) = &*idle;
+            loop {
+                let target_gen = {
+                    let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.generation
+                };
+                let timed_out = {
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let (guard, wait_res) = cvar
+                        .wait_timeout_while(guard, OCR_SESSION_IDLE_TIMEOUT, |st| {
+                            st.generation == target_gen
+                        })
+                        .unwrap_or_else(|e| e.into_inner());
+                    wait_res.timed_out() && guard.generation == target_gen
+                };
+                if timed_out {
+                    if let Ok(mut eng) = inner.try_lock() {
+                        if eng.generation == target_gen {
+                            eng.loaded = None;
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if st.generation == target_gen {
+                                st.watcher_running = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
 
 pub struct MixTexTokenizer {
     id_to_token: HashMap<u32, String>,
@@ -329,26 +399,30 @@ fn runtime_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .join("runtime"))
 }
 
-fn runtime_download_spec() -> Option<(&'static str, bool)> {
+fn runtime_download_spec() -> Option<(&'static str, bool, &'static str)> {
     if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         Some((
-            "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-win-x64-1.20.1.zip",
+            "https://github.com/microsoft/onnxruntime/releases/download/v1.23.0/onnxruntime-win-x64-1.23.0.zip",
             true,
+            "72c23470310ec79a7d42d27fe9d257e6c98540c73fa5a1db1f67f538c6c16f2f",
         ))
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         Some((
-            "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-linux-x64-1.20.1.tgz",
+            "https://github.com/microsoft/onnxruntime/releases/download/v1.23.0/onnxruntime-linux-x64-1.23.0.tgz",
             false,
+            "b6deea7f2e22c10c043019f294a0ea4d2a6c0ae52a009c34847640db75ec5580",
         ))
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         Some((
-            "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-osx-arm64-1.20.1.tgz",
+            "https://github.com/microsoft/onnxruntime/releases/download/v1.23.0/onnxruntime-osx-arm64-1.23.0.tgz",
             false,
+            "8182db0ebb5caa21036a3c78178f17fabb98a7916bdab454467c8f4cf34bcfdf",
         ))
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
         Some((
-            "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-osx-x86_64-1.20.1.tgz",
+            "https://github.com/microsoft/onnxruntime/releases/download/v1.23.0/onnxruntime-osx-x86_64-1.23.0.tgz",
             false,
+            "a8e43edcaa349cbfc51578a7fc61ea2b88793ccf077b4bc65aca58999d20cf0f",
         ))
     } else {
         None
@@ -359,7 +433,8 @@ pub fn resolve_runtime_library(app: &AppHandle, custom_runtime: Option<&str>) ->
     if let Some(raw) = custom_runtime.map(str::trim).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(raw);
         let lossy = p.to_string_lossy();
-        if !lossy.starts_with("\\\\") && !lossy.starts_with("//") && p.is_file() {
+        let has_parent_dir = p.components().any(|c| matches!(c, Component::ParentDir));
+        if !lossy.starts_with("\\\\") && !lossy.starts_with("//") && !has_parent_dir && p.is_file() {
             return Some(p);
         }
     }
@@ -406,19 +481,69 @@ fn model_files_ready(dir: &Path) -> bool {
         && dir.join("tokenizer.json").is_file()
 }
 
-fn validate_endpoint_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-        return Err("Endpoint URL must start with http:// or https://".to_string());
-    }
-    if trimmed.contains('@') {
-        let after_scheme = trimmed.split("://").nth(1).unwrap_or("");
-        let authority = after_scheme.split('/').next().unwrap_or("");
-        if authority.contains('@') {
-            return Err("Endpoint URL cannot contain embedded credentials".to_string());
+fn is_blocked_endpoint_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_unspecified() || v4.is_link_local() || v4.is_multicast(),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return mapped.is_unspecified()
+                    || mapped.is_link_local()
+                    || mapped.is_multicast();
+            }
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_unspecified() || v6.is_multicast() || is_link_local
         }
     }
-    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+pub(crate) fn validate_endpoint_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).map_err(|_| "Invalid OCR endpoint URL".to_string())?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err("Endpoint URL must start with http:// or https://".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Endpoint URL cannot contain embedded credentials".to_string());
+    }
+    let Some(host_raw) = parsed.host_str() else {
+        return Err("Endpoint URL must include a host".to_string());
+    };
+    let host_lower = host_raw.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host_lower.is_empty()
+        || host_lower == "metadata.google.internal"
+        || host_lower == "metadata.goog"
+        || host_lower.ends_with(".metadata.google.internal")
+    {
+        return Err("Endpoint host is blocked for security".to_string());
+    }
+    if let Ok(ip) = host_lower.parse::<IpAddr>() {
+        if is_blocked_endpoint_ip(ip) {
+            return Err("Endpoint IP address is blocked (link-local/unspecified/multicast)".to_string());
+        }
+    } else if let Some(port) = parsed.port_or_known_default() {
+        if let Ok(addrs) = (host_lower.as_str(), port).to_socket_addrs() {
+            for addr in addrs {
+                if is_blocked_endpoint_ip(addr.ip()) {
+                    return Err("Endpoint resolves to a blocked IP address".to_string());
+                }
+            }
+        }
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+pub(crate) fn read_bounded_response_string(resp: ureq::Response) -> Result<String, String> {
+    let mut limited = resp.into_reader().take(MAX_ENDPOINT_RESPONSE_BYTES + 1);
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed reading endpoint response: {}", e))?;
+    if bytes.len() as u64 > MAX_ENDPOINT_RESPONSE_BYTES {
+        return Err("OCR endpoint response exceeded 2 MB safety limit".to_string());
+    }
+    String::from_utf8(bytes).map_err(|_| "OCR endpoint returned non-UTF-8 response".to_string())
 }
 
 fn extract_latex_from_endpoint_body(body: &str) -> String {
@@ -445,6 +570,7 @@ fn run_endpoint_ocr(endpoint_url: &str, png_base64: &str, max_tokens: usize) -> 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(30))
+        .redirects(0)
         .build();
     let payload = serde_json::json!({
         "image": image_data_url,
@@ -458,9 +584,7 @@ fn run_endpoint_ocr(endpoint_url: &str, png_base64: &str, max_tokens: usize) -> 
         .set("Content-Type", "application/json")
         .send_string(&body_json)
         .map_err(|e| format!("Local OCR endpoint error: {}", e))?;
-    let body = resp
-        .into_string()
-        .map_err(|e| format!("Failed reading endpoint response: {}", e))?;
+    let body = read_bounded_response_string(resp)?;
     let latex = extract_latex_from_endpoint_body(&body);
     if latex.is_empty() {
         return Err("Endpoint returned an empty formula".to_string());
@@ -477,7 +601,9 @@ fn run_mixtex_inference(
     width: usize,
     max_tokens: usize,
 ) -> Result<(String, usize), String> {
-    let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    guard.generation = guard.generation.wrapping_add(1);
+    let current_gen = guard.generation;
     let needs_reload = match guard.loaded.as_ref() {
         Some(loaded) => loaded.model_dir != model_dir || loaded.runtime_path != runtime_path,
         None => true,
@@ -602,6 +728,8 @@ fn run_mixtex_inference(
     }
 
     let decoded = loaded.tokenizer.decode_ids(&token_ids);
+    drop(guard);
+    state.schedule_idle_unload(current_gen);
     Ok((decoded, token_ids.len().saturating_sub(1)))
 }
 
@@ -627,7 +755,7 @@ pub fn get_ocr_runtime_status(
 
 #[tauri::command]
 pub async fn download_onnx_runtime(app: AppHandle) -> Result<String, String> {
-    let Some((url, is_zip)) = runtime_download_spec() else {
+    let Some((url, is_zip, expected_sha256)) = runtime_download_spec() else {
         return Err("Automatic ONNX Runtime download is not available for this OS/architecture; set a custom library path or local endpoint.".to_string());
     };
     let target_dir = runtime_dir(&app)?;
@@ -636,116 +764,163 @@ pub async fn download_onnx_runtime(app: AppHandle) -> Result<String, String> {
     let app_clone = app.clone();
     let final_path = tauri::async_runtime::spawn_blocking(move || -> Result<PathBuf, String> {
         fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(20))
-            .timeout_read(Duration::from_secs(120))
-            .build();
-        let resp = agent
-            .get(url)
-            .set("User-Agent", "Folio-PDF-Reader/1.5")
-            .call()
-            .map_err(|e| format!("Failed downloading ONNX Runtime v{}: {}", ORT_RELEASE_VERSION, e))?;
-
-        let total_bytes = resp
-            .header("Content-Length")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-
-        let mut reader = resp.into_reader();
-        let mut archive_bytes = Vec::with_capacity(16 * 1024 * 1024);
-        let mut buf = [0u8; 65_536];
-        let mut last_emit = Instant::now();
-        loop {
-            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            archive_bytes.extend_from_slice(&buf[..n]);
-            if archive_bytes.len() > 256 * 1024 * 1024 {
-                return Err("ONNX Runtime archive exceeded safety size cap".to_string());
-            }
-            if last_emit.elapsed() >= Duration::from_millis(120) {
-                let _ = app_clone.emit(
-                    "folio://ocr-runtime-progress",
-                    OcrRuntimeDownloadProgress {
-                        phase: "downloading".to_string(),
-                        downloaded_bytes: archive_bytes.len() as u64,
-                        total_bytes,
-                        message: None,
-                    },
-                );
-                last_emit = Instant::now();
-            }
-        }
-
-        let _ = app_clone.emit(
-            "folio://ocr-runtime-progress",
-            OcrRuntimeDownloadProgress {
-                phase: "extracting".to_string(),
-                downloaded_bytes: archive_bytes.len() as u64,
-                total_bytes: archive_bytes.len() as u64,
-                message: Some("Extracting ONNX Runtime shared library".to_string()),
-            },
-        );
-
+        let part_path = target_dir.join("runtime.download.part");
+        let tmp_lib_path = target_dir.join(format!("{}.tmp", lib_name));
         let dest_path = target_dir.join(lib_name);
-        let mut extracted_lib: Option<Vec<u8>> = None;
 
-        if is_zip {
-            let mut zip = ZipArchive::new(Cursor::new(&archive_bytes))
-                .map_err(|e| format!("Invalid runtime ZIP archive: {}", e))?;
-            for i in 0..zip.len() {
-                let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
-                if entry.is_dir() {
-                    continue;
-                }
-                let entry_name = entry.name().to_string();
-                if entry_name.ends_with(&format!("/lib/{}", lib_name))
-                    || entry_name.ends_with(&format!("/{}", lib_name))
-                {
-                    let mut bytes = Vec::new();
-                    entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-                    extracted_lib = Some(bytes);
+        let result: Result<PathBuf, String> = (|| {
+            if !url.starts_with("https://") {
+                return Err("Refusing non-HTTPS ONNX Runtime download URL".to_string());
+            }
+            let agent = ureq::AgentBuilder::new()
+                .redirects(5)
+                .timeout_connect(Duration::from_secs(20))
+                .timeout_read(Duration::from_secs(120))
+                .build();
+            let resp = agent
+                .get(url)
+                .set("User-Agent", "Folio-PDF-Reader/1.9")
+                .call()
+                .map_err(|e| {
+                    format!("Failed downloading ONNX Runtime v{}: {}", ORT_RELEASE_VERSION, e)
+                })?;
+
+            if !resp.get_url().starts_with("https://") {
+                return Err("Refusing redirected non-HTTPS ONNX Runtime URL".to_string());
+            }
+
+            let total_bytes = resp
+                .header("Content-Length")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+
+            let mut reader = resp.into_reader();
+            let mut part_file = File::create(&part_path).map_err(|e| e.to_string())?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 65_536];
+            let mut downloaded: u64 = 0;
+            let mut last_emit = Instant::now();
+            loop {
+                let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
                     break;
                 }
-            }
-        } else {
-            let gz = GzDecoder::new(Cursor::new(&archive_bytes));
-            let mut tar = Archive::new(gz);
-            let entries = tar.entries().map_err(|e| format!("Invalid runtime tar archive: {}", e))?;
-            for entry_res in entries {
-                let mut entry = entry_res.map_err(|e| e.to_string())?;
-                let path_str = entry
-                    .path()
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if entry.header().entry_type().is_file()
-                    && (path_str.ends_with(&format!("/lib/{}", lib_name))
-                        || path_str.contains(&format!("/lib/{}.", lib_name)))
-                {
-                    let mut bytes = Vec::new();
-                    entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-                    extracted_lib = Some(bytes);
-                    break;
+                downloaded = downloaded.saturating_add(n as u64);
+                if downloaded > 256 * 1024 * 1024 {
+                    return Err("ONNX Runtime archive exceeded safety size cap".to_string());
+                }
+                part_file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                hasher.update(&buf[..n]);
+                if last_emit.elapsed() >= Duration::from_millis(120) {
+                    let _ = app_clone.emit(
+                        "folio://ocr-runtime-progress",
+                        OcrRuntimeDownloadProgress {
+                            phase: "downloading".to_string(),
+                            downloaded_bytes: downloaded,
+                            total_bytes,
+                            message: None,
+                        },
+                    );
+                    last_emit = Instant::now();
                 }
             }
+            part_file.flush().map_err(|e| e.to_string())?;
+            drop(part_file);
+
+            let actual_sha256: String = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect();
+            if actual_sha256 != expected_sha256 {
+                return Err(format!(
+                    "ONNX Runtime SHA-256 checksum mismatch (expected {}, got {})",
+                    expected_sha256, actual_sha256
+                ));
+            }
+
+            let _ = app_clone.emit(
+                "folio://ocr-runtime-progress",
+                OcrRuntimeDownloadProgress {
+                    phase: "extracting".to_string(),
+                    downloaded_bytes: downloaded,
+                    total_bytes: downloaded,
+                    message: Some("Extracting verified ONNX Runtime library".to_string()),
+                },
+            );
+
+            let mut extracted_bytes: Option<u64> = None;
+            if is_zip {
+                let archive_file = File::open(&part_path).map_err(|e| e.to_string())?;
+                let mut zip = ZipArchive::new(archive_file)
+                    .map_err(|e| format!("Invalid runtime ZIP archive: {}", e))?;
+                for i in 0..zip.len() {
+                    let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+                    if entry.is_dir() {
+                        continue;
+                    }
+                    let entry_name = entry.name().to_string();
+                    if entry_name.ends_with(&format!("/lib/{}", lib_name))
+                        || entry_name.ends_with(&format!("/{}", lib_name))
+                    {
+                        let mut out = File::create(&tmp_lib_path).map_err(|e| e.to_string())?;
+                        let written = io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+                        out.sync_all().map_err(|e| e.to_string())?;
+                        extracted_bytes = Some(written);
+                        break;
+                    }
+                }
+            } else {
+                let archive_file = File::open(&part_path).map_err(|e| e.to_string())?;
+                let gz = GzDecoder::new(archive_file);
+                let mut tar = Archive::new(gz);
+                let entries = tar
+                    .entries()
+                    .map_err(|e| format!("Invalid runtime tar archive: {}", e))?;
+                for entry_res in entries {
+                    let mut entry = entry_res.map_err(|e| e.to_string())?;
+                    let path_str = entry
+                        .path()
+                        .ok()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    if entry.header().entry_type().is_file()
+                        && (path_str.ends_with(&format!("/lib/{}", lib_name))
+                            || path_str.contains(&format!("/lib/{}.", lib_name)))
+                    {
+                        let mut out = File::create(&tmp_lib_path).map_err(|e| e.to_string())?;
+                        let written = io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+                        out.sync_all().map_err(|e| e.to_string())?;
+                        extracted_bytes = Some(written);
+                        break;
+                    }
+                }
+            }
+
+            let written_bytes = extracted_bytes
+                .ok_or_else(|| format!("Could not locate {} inside runtime archive", lib_name))?;
+            if dest_path.exists() {
+                let _ = fs::remove_file(&dest_path);
+            }
+            fs::rename(&tmp_lib_path, &dest_path).map_err(|e| e.to_string())?;
+
+            let _ = app_clone.emit(
+                "folio://ocr-runtime-progress",
+                OcrRuntimeDownloadProgress {
+                    phase: "done".to_string(),
+                    downloaded_bytes: written_bytes,
+                    total_bytes: written_bytes,
+                    message: Some("ONNX Runtime engine ready".to_string()),
+                },
+            );
+            Ok(dest_path)
+        })();
+
+        let _ = fs::remove_file(&part_path);
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp_lib_path);
         }
-
-        let lib_bytes = extracted_lib
-            .ok_or_else(|| format!("Could not locate {} inside runtime archive", lib_name))?;
-        write_bytes_atomic(&dest_path, &lib_bytes)?;
-
-        let _ = app_clone.emit(
-            "folio://ocr-runtime-progress",
-            OcrRuntimeDownloadProgress {
-                phase: "done".to_string(),
-                downloaded_bytes: lib_bytes.len() as u64,
-                total_bytes: lib_bytes.len() as u64,
-                message: Some("ONNX Runtime engine ready".to_string()),
-            },
-        );
-        Ok(dest_path)
+        result
     })
     .await
     .map_err(|e| format!("Runtime installer task failed: {}", e))??;
@@ -760,6 +935,7 @@ pub async fn test_ocr_endpoint(endpoint_url: String) -> Result<u16, String> {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(4))
             .timeout_read(Duration::from_secs(5))
+            .redirects(0)
             .build();
         match agent.get(&url).call() {
             Ok(resp) => Ok(resp.status()),
@@ -952,5 +1128,21 @@ mod tests {
         assert_eq!(clean_mixtex_latex("\\[ \\alpha \\]"), "\\alpha");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_endpoint_url_blocks_ssrf_targets_and_allows_loopback_and_lan() {
+        assert!(validate_endpoint_url("http://127.0.0.1:8765/ocr").is_ok());
+        assert!(validate_endpoint_url("http://192.168.1.50:8765/ocr").is_ok());
+        assert!(validate_endpoint_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_endpoint_url("http://[::ffff:169.254.169.254]/").is_err());
+        assert!(validate_endpoint_url("http://2852039166/").is_err());
+        assert!(validate_endpoint_url("http://0xa9fea9fe/").is_err());
+        assert!(validate_endpoint_url("http://[fe80::1]:8080/").is_err());
+        assert!(validate_endpoint_url("http://0.0.0.0:8080/").is_err());
+        assert!(validate_endpoint_url("http://metadata.google.internal/").is_err());
+        assert!(validate_endpoint_url("http://user:pass@127.0.0.1:8765/ocr").is_err());
+        assert!(validate_endpoint_url("ftp://example.com/model").is_err());
+        assert!(validate_endpoint_url(concat!("file", ":///etc/passwd")).is_err());
     }
 }

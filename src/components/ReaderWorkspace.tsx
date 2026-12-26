@@ -3,6 +3,7 @@ import type { PageEntry } from '@/types/folio';
 import { useFolioStore } from '@/store/useFolioStore';
 import { TopBar } from '@/components/TopBar';
 import { PdfSecurityBanner } from '@/components/PdfSecurityBanner';
+import { PdfQuarantineGate } from '@/components/PdfQuarantineGate';
 import { TocSidebar } from '@/components/TocSidebar';
 import { PdfViewport } from '@/components/PdfViewport';
 import type { PageOverlaySlice } from '@/components/PdfPageSheet';
@@ -66,6 +67,25 @@ interface ReaderWorkspaceProps {
   onJumpPageRef: React.MutableRefObject<(pageNum: number) => void>;
 }
 
+const overlayGroupCache = new WeakMap<readonly unknown[], Map<string, unknown[]>>();
+
+function groupByPageIdCached<T extends { pageId: string }>(
+  items: readonly T[] | undefined
+): Map<string, T[]> | null {
+  if (!items || items.length === 0) return null;
+  const cached = overlayGroupCache.get(items);
+  if (cached) return cached as Map<string, T[]>;
+  const map = new Map<string, T[]>();
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const bucket = map.get(item.pageId);
+    if (bucket) bucket.push(item);
+    else map.set(item.pageId, [item]);
+  }
+  overlayGroupCache.set(items, map as Map<string, unknown[]>);
+  return map;
+}
+
 export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
   scrollContainerRef,
   onExportRef,
@@ -73,6 +93,9 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
   onJumpPageRef,
 }) => {
   const activeDocHash = useFolioStore((s) => s.activeDocHash);
+  const isQuarantined = useFolioStore((s) =>
+    Boolean(s.activeDocHash && s.quarantinedDocs[s.activeDocHash])
+  );
   const library = useFolioStore((s) => s.library);
   const sidecars = useFolioStore((s) => s.sidecars);
   const mode = useFolioStore((s) => s.mode);
@@ -114,59 +137,79 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
 
   const overlaysByPageId = useMemo(() => {
     const map = new Map<string, PageOverlaySlice>();
-    if (!highlights && !strokes && !textBoxes && !mathNodes && !noteBoxes && !stamps && !whiteouts && !images) {
+    const byHighlights = groupByPageIdCached(highlights);
+    const byStrokes = groupByPageIdCached(strokes);
+    const byTextBoxes = groupByPageIdCached(textBoxes);
+    const byMathNodes = groupByPageIdCached(mathNodes);
+    const byNoteBoxes = groupByPageIdCached(noteBoxes);
+    const byStamps = groupByPageIdCached(stamps);
+    const byWhiteouts = groupByPageIdCached(whiteouts);
+    const byImages = groupByPageIdCached(images);
+
+    const pageIds = new Set<string>();
+    const groups = [
+      byHighlights,
+      byStrokes,
+      byTextBoxes,
+      byMathNodes,
+      byNoteBoxes,
+      byStamps,
+      byWhiteouts,
+      byImages,
+    ];
+    for (const g of groups) {
+      if (!g) continue;
+      for (const id of g.keys()) pageIds.add(id);
+    }
+    if (pageIds.size === 0) {
       prevOverlayBucketsRef.current = map;
       return map;
     }
-    const ensure = (pageId: string): PageOverlaySlice => {
-      let bucket = map.get(pageId);
-      if (!bucket) {
-        bucket = {
-          highlights: [],
-          strokes: [],
-          textBoxes: [],
-          mathNodes: [],
-          noteBoxes: [],
-          stamps: [],
-          whiteouts: [],
-          images: [],
-        };
-        map.set(pageId, bucket);
-      }
-      return bucket;
-    };
-    if (highlights) for (const item of highlights) ensure(item.pageId).highlights.push(item);
-    if (strokes) for (const item of strokes) ensure(item.pageId).strokes.push(item);
-    if (textBoxes) for (const item of textBoxes) ensure(item.pageId).textBoxes.push(item);
-    if (mathNodes) for (const item of mathNodes) ensure(item.pageId).mathNodes.push(item);
-    if (noteBoxes) for (const item of noteBoxes) ensure(item.pageId).noteBoxes.push(item);
-    if (stamps) for (const item of stamps) ensure(item.pageId).stamps.push(item);
-    if (whiteouts) for (const item of whiteouts) ensure(item.pageId).whiteouts.push(item);
-    if (images) for (const item of images) ensure(item.pageId).images.push(item);
 
-    // Reuse unchanged page bucket references so React.memo(PdfPageSheet) skips unrelated pages
     const prevBuckets = prevOverlayBucketsRef.current;
-    const sameArray = <T,>(a: T[], b: T[]): boolean => {
-      if (a.length !== b.length) return false;
-      for (let i = 0; i < a.length; i++) {
-        if (a[i] !== b[i]) return false;
-      }
-      return true;
-    };
-    for (const [pageId, nextBucket] of map.entries()) {
+    const emptyArr = [] as never[];
+    for (const pageId of pageIds) {
+      const nextHighlights = byHighlights?.get(pageId) ?? emptyArr;
+      const nextStrokes = byStrokes?.get(pageId) ?? emptyArr;
+      const nextTextBoxes = byTextBoxes?.get(pageId) ?? emptyArr;
+      const nextMathNodes = byMathNodes?.get(pageId) ?? emptyArr;
+      const nextNoteBoxes = byNoteBoxes?.get(pageId) ?? emptyArr;
+      const nextStamps = byStamps?.get(pageId) ?? emptyArr;
+      const nextWhiteouts = byWhiteouts?.get(pageId) ?? emptyArr;
+      const nextImages = byImages?.get(pageId) ?? emptyArr;
+
       const prevBucket = prevBuckets.get(pageId);
       if (
         prevBucket &&
-        sameArray(prevBucket.highlights, nextBucket.highlights) &&
-        sameArray(prevBucket.strokes, nextBucket.strokes) &&
-        sameArray(prevBucket.textBoxes, nextBucket.textBoxes) &&
-        sameArray(prevBucket.mathNodes, nextBucket.mathNodes) &&
-        sameArray(prevBucket.noteBoxes, nextBucket.noteBoxes) &&
-        sameArray(prevBucket.stamps, nextBucket.stamps) &&
-        sameArray(prevBucket.whiteouts, nextBucket.whiteouts) &&
-        sameArray(prevBucket.images, nextBucket.images)
+        prevBucket.highlights.length === nextHighlights.length &&
+        prevBucket.strokes.length === nextStrokes.length &&
+        prevBucket.textBoxes.length === nextTextBoxes.length &&
+        prevBucket.mathNodes.length === nextMathNodes.length &&
+        prevBucket.noteBoxes.length === nextNoteBoxes.length &&
+        prevBucket.stamps.length === nextStamps.length &&
+        prevBucket.whiteouts.length === nextWhiteouts.length &&
+        prevBucket.images.length === nextImages.length &&
+        prevBucket.highlights.every((v, i) => v === nextHighlights[i]) &&
+        prevBucket.strokes.every((v, i) => v === nextStrokes[i]) &&
+        prevBucket.textBoxes.every((v, i) => v === nextTextBoxes[i]) &&
+        prevBucket.mathNodes.every((v, i) => v === nextMathNodes[i]) &&
+        prevBucket.noteBoxes.every((v, i) => v === nextNoteBoxes[i]) &&
+        prevBucket.stamps.every((v, i) => v === nextStamps[i]) &&
+        prevBucket.whiteouts.every((v, i) => v === nextWhiteouts[i]) &&
+        prevBucket.images.every((v, i) => v === nextImages[i])
       ) {
         map.set(pageId, prevBucket);
+      } else {
+        map.set(pageId, {
+          highlights: nextHighlights,
+          strokes: nextStrokes,
+          textBoxes: nextTextBoxes,
+          mathNodes: nextMathNodes,
+          noteBoxes: nextNoteBoxes,
+          stamps: nextStamps,
+          whiteouts: nextWhiteouts,
+          images: nextImages,
+        });
       }
     }
     prevOverlayBucketsRef.current = map;
@@ -291,52 +334,62 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
         onOpenBatchOcr={() => setBatchOcrOpen(true)}
       />
 
-      <PdfSecurityBanner docHash={activeDocHash} />
+      {isQuarantined ? (
+        <PdfQuarantineGate docHash={activeDocHash} fileName={meta.fileName || meta.title} />
+      ) : (
+        <>
+          <PdfSecurityBanner docHash={activeDocHash} />
 
-      <div className="flex-1 flex min-h-0 overflow-hidden relative">
-        <TocSidebar
-          docHash={activeDocHash}
-          pageEntries={pageEntries}
-          currentPage={currentVisual}
-          onJumpToPage={jumpToPage}
-        />
+          <div className="flex-1 flex min-h-0 overflow-hidden relative">
+            <TocSidebar
+              docHash={activeDocHash}
+              pageEntries={pageEntries}
+              currentPage={currentVisual}
+              onJumpToPage={jumpToPage}
+            />
 
-        <PdfViewport
-          docHash={activeDocHash}
-          pageEntries={pageEntries}
-          defaultAspectRatio={meta.aspectRatio || 0.77}
-          overlaysByPageId={overlaysByPageId}
-          pinPeekMode={pinPeekMode}
-          onPinPeekCaptured={() => setPinPeekMode(false)}
-          scrollContainerRef={scrollContainerRef}
-          scrollToPageRef={viewportScrollToPageRef}
-        />
+            <PdfViewport
+              docHash={activeDocHash}
+              pageEntries={pageEntries}
+              defaultAspectRatio={meta.aspectRatio || 0.77}
+              overlaysByPageId={overlaysByPageId}
+              pinPeekMode={pinPeekMode}
+              onPinPeekCaptured={() => setPinPeekMode(false)}
+              scrollContainerRef={scrollContainerRef}
+              scrollToPageRef={viewportScrollToPageRef}
+            />
 
-        <ScratchpadDrawer docHash={activeDocHash} />
-      </div>
+            <ScratchpadDrawer docHash={activeDocHash} />
+          </div>
+        </>
+      )}
 
       {/* Floating Study & Edit Tool Trays */}
-      <StudyToolbar
-        onInsertPageBelow={handleInsertPageBelow}
-        onAddNoteOnCurrentPage={() => {
-          if (!currentEntry) return;
-          addNoteBox(activeDocHash, {
-            id: `note-${Date.now()}`,
-            pageId: currentEntry.key,
-            x: 0.12,
-            y: 0.16,
-            width: 0.36,
-            content: '$$\\text{OPT}(i,w) = \\max(\\text{OPT}(i-1,w),\\; v_i + \\text{OPT}(i-1, w-w_i))$$',
-            createdAt: Date.now(),
-          });
-        }}
-        pinPeekActive={pinPeekMode}
-        onTogglePinPeek={() => setPinPeekMode((v) => !v)}
-      />
+      {!isQuarantined && (
+        <>
+          <StudyToolbar
+            onInsertPageBelow={handleInsertPageBelow}
+            onAddNoteOnCurrentPage={() => {
+              if (!currentEntry) return;
+              addNoteBox(activeDocHash, {
+                id: `note-${Date.now()}`,
+                pageId: currentEntry.key,
+                x: 0.12,
+                y: 0.16,
+                width: 0.36,
+                content: '$$\\text{OPT}(i,w) = \\max(\\text{OPT}(i-1,w),\\; v_i + \\text{OPT}(i-1, w-w_i))$$',
+                createdAt: Date.now(),
+              });
+            }}
+            pinPeekActive={pinPeekMode}
+            onTogglePinPeek={() => setPinPeekMode((v) => !v)}
+          />
 
-      <EditToolbar onInsertImageFile={handleInsertImageFile} />
+          <EditToolbar onInsertImageFile={handleInsertImageFile} />
 
-      <MobileBottomBar onExportPdf={handleExportPdf} />
+          <MobileBottomBar onExportPdf={handleExportPdf} />
+        </>
+      )}
 
       {/* Pinned Reference Formula Peek Cards */}
       {(sidecar?.formulaPeeks ?? []).map((peek) => (

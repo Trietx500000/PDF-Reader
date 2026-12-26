@@ -35,7 +35,9 @@ describe('InkCanvas performance helpers', () => {
       ],
     };
     expect(hitTestStrokeNormalized(stroke, 0.21, 0.31, 0.024)).toBe(true);
-    expect(hitTestStrokeNormalized(stroke, 0.3, 0.4, 0.024)).toBe(false);
+    // Exact midpoint along the connecting segment hits with point-to-segment testing
+    expect(hitTestStrokeNormalized(stroke, 0.3, 0.4, 0.024)).toBe(true);
+    expect(hitTestStrokeNormalized(stroke, 0.3, 0.2, 0.024)).toBe(false);
     expect(hitTestStrokeNormalized(stroke, 0.9, 0.9, 0.024)).toBe(false);
   });
 });

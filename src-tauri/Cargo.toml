@@ -1,6 +1,6 @@
 [package]
 name = "folio"
-version = "1.9.1"
+version = "2.0.0"
 description = "Folio — Warm Tactile Academic PDF Reader, Study & Homework Editor"
 authors = ["Folio Contributors"]
 edition = "2021"
@@ -22,19 +22,25 @@ serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 getrandom = "0.3"
 sha2 = "0.11"
+memchr = "2.7"
 ureq = { version = "2.10", default-features = false, features = ["tls"] }
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-17"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tar = "0.4"
+pdfium-render = { version = "0.9", default-features = false, features = ["pdfium_latest", "thread_safe"], optional = true }
 
 [features]
 default = []
-pdfium = []
+pdfium = ["dep:pdfium-render"]
 
-# Size-optimized release builds (applies to desktop + Android APK native library)
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.39.1"
+windows-core = "0.62.2"
+
+# Speed + size balanced release builds (enables LLVM loop unrolling & vectorization)
 [profile.release]
-opt-level = "s"
+opt-level = 2
 lto = "fat"
 codegen-units = 1
 panic = "abort"

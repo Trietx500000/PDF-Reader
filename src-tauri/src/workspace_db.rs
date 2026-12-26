@@ -11,6 +11,11 @@ use tauri::{AppHandle, Manager};
 
 static DB_GUARD: Mutex<()> = Mutex::new(());
 const MAX_ASSET_BYTES: usize = 24 * 1024 * 1024;
+const MAX_SIDECAR_HEADER_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SIDECAR_DELTA_PAGES: usize = 2_000;
+const MAX_SIDECAR_DELTA_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_OCR_SPANS_JSON_BYTES: usize = 4 * 1024 * 1024;
+const MAX_OCR_PLAIN_TEXT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -356,6 +361,18 @@ pub fn save_sidecar_delta_in(
     updated_at: i64,
 ) -> Result<(), String> {
     validate_doc_hash(doc_hash)?;
+    if header_json.len() > MAX_SIDECAR_HEADER_BYTES {
+        return Err("Sidecar header exceeds maximum allowed size".to_string());
+    }
+    if upserted_pages.len() > MAX_SIDECAR_DELTA_PAGES
+        || deleted_page_ids.len() > MAX_SIDECAR_DELTA_PAGES
+    {
+        return Err("Sidecar delta page count exceeds safety limit".to_string());
+    }
+    let total_page_bytes: usize = upserted_pages.iter().map(|p| p.page_json.len()).sum();
+    if total_page_bytes > MAX_SIDECAR_DELTA_TOTAL_BYTES {
+        return Err("Sidecar delta payload exceeds maximum allowed size".to_string());
+    }
     init_workspace_db(db_path)?;
     let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let mut conn = open_conn(db_path)?;
@@ -441,29 +458,62 @@ pub fn resolve_linked_pdf_in(db_path: &Path, doc_hash: &str) -> Result<Option<(P
     let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let conn = open_conn(db_path)?;
 
-    let row: Option<(String, i64)> = conn
+    let row: Option<(String, i64, i64)> = conn
         .query_row(
-            "SELECT source_path, file_size FROM pdf_links WHERE doc_hash = ?1",
+            "SELECT source_path, file_size, mtime_ms FROM pdf_links WHERE doc_hash = ?1",
             params![doc_hash],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(|e| e.to_string())?;
 
-    let Some((raw_path, expected_size)) = row else {
+    let Some((raw_path, expected_size, expected_mtime)) = row else {
         return Ok(None);
     };
     let path = PathBuf::from(&raw_path);
     if is_unsafe_unc_or_network_path(&path) {
         return Ok(None);
     }
-    let Ok(meta) = fs::metadata(&path) else {
+    let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+        return Ok(None);
+    };
+    if sym_meta.file_type().is_symlink() {
+        return Ok(None);
+    }
+    // Re-canonicalize at open time so post-import symlink/junction swaps to UNC/network shares are rejected
+    let Ok(canonical) = fs::canonicalize(&path) else {
+        return Ok(None);
+    };
+    if is_unsafe_unc_or_network_path(&canonical) {
+        return Ok(None);
+    }
+    let Ok(meta) = fs::metadata(&canonical) else {
         return Ok(None);
     };
     if !meta.is_file() || meta.len() == 0 || meta.len() != expected_size.max(0) as u64 {
         return Ok(None);
     }
-    Ok(Some((path, meta.len())))
+    if expected_mtime > 1_000_000_000_000 {
+        let actual_mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if (actual_mtime - expected_mtime).abs() > 2_000 {
+            return Ok(None);
+        }
+    }
+    // Verify %PDF- header within first 1 KB so equal-sized non-PDF file swaps are rejected
+    let Ok(mut f) = fs::File::open(&canonical) else {
+        return Ok(None);
+    };
+    let mut probe = [0u8; 1024];
+    let n = std::io::Read::read(&mut f, &mut probe).unwrap_or(0);
+    if n < 5 || !probe[..n].windows(5).any(|w| w == b"%PDF-") {
+        return Ok(None);
+    }
+    Ok(Some((canonical, meta.len())))
 }
 
 pub fn store_binary_asset_in(dir: &Path, bytes: &[u8], ext: &str) -> Result<String, String> {
@@ -692,6 +742,14 @@ pub fn read_binary_asset(app: AppHandle, asset_id: String) -> Result<tauri::ipc:
     validate_asset_id(&asset_id)?;
     let dir = assets_dir(&app)?;
     let path = dir.join(&asset_id);
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|e| format!("Failed inspecting asset: {}", e))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("Asset path must be a regular file".to_string());
+    }
+    if meta.len() > MAX_ASSET_BYTES as u64 {
+        return Err("Asset exceeds maximum allowed size".to_string());
+    }
     let bytes = fs::read(path).map_err(|e| format!("Failed reading asset: {}", e))?;
     Ok(tauri::ipc::Response::new(bytes))
 }
@@ -721,6 +779,9 @@ pub fn save_ocr_page_in(
     validate_doc_hash(doc_hash)?;
     if page_num == 0 {
         return Err("Page number must be >= 1".to_string());
+    }
+    if spans_json.len() > MAX_OCR_SPANS_JSON_BYTES || plain_text.len() > MAX_OCR_PLAIN_TEXT_BYTES {
+        return Err("OCR page payload exceeds maximum allowed size".to_string());
     }
     init_workspace_db(db_path)?;
     let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
@@ -946,12 +1007,30 @@ mod tests {
         let resolved = resolve_linked_pdf_in(&db, "linkedhash").unwrap().unwrap();
         assert_eq!(resolved.1, 16);
 
+        // Post-import same-size tampering (drifted real mtime) must be rejected
+        register_pdf_link_in(&db, "tamperhash", &ext_pdf, 16, 1_700_000_000_000).unwrap();
+        assert!(resolve_linked_pdf_in(&db, "tamperhash").unwrap().is_none());
+
         save_ocr_page_in(&db, "linkedhash", 3, r#"[{"text":"Chapter 1"}]"#, "Chapter 1").unwrap();
         let ocr = load_ocr_page_in(&db, "linkedhash", 3).unwrap().unwrap();
         assert_eq!(ocr.plain_text, "Chapter 1");
         assert_eq!(list_ocr_page_nums_in(&db, "linkedhash").unwrap(), vec![3]);
         delete_doc_ocr_in(&db, "linkedhash").unwrap();
         assert!(load_ocr_page_in(&db, "linkedhash", 3).unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ipc_payload_caps_reject_oversized_sidecar_and_ocr_records() {
+        let root = temp_dir("ipc_caps");
+        let db = root.join("workspace.db");
+
+        let huge_header = "a".repeat(MAX_SIDECAR_HEADER_BYTES + 1);
+        assert!(save_sidecar_delta_in(&db, "doc_cap_1", &huge_header, &[], &[], 1).is_err());
+
+        let huge_ocr = "x".repeat(MAX_OCR_PLAIN_TEXT_BYTES + 1);
+        assert!(save_ocr_page_in(&db, "doc_cap_1", 1, "[]", &huge_ocr).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -4,9 +4,14 @@ import {
   computeDocumentFingerprint,
   computeLegacyDocumentFingerprint,
 } from '@/lib/fingerprint';
-import { pdfEngine, PDF_MAX_WEB_INDEX_PAGES } from '@/lib/pdfEngine';
+const loadPdfEngine = () => import('@/lib/pdfEngine');
 import type { ImportedPdfPayload } from '@/lib/fileBridge';
 import { hasOpfsSupport, writeBlobToOpfs } from '@/lib/opfsStore';
+import {
+  scanDocumentSecurity,
+  scanPdfBytesSecurityAsync,
+  setCachedSecurityReport,
+} from '@/lib/pdfSecurityScan';
 import {
   createEmptySidecar,
   deleteDocumentCompletely,
@@ -458,8 +463,17 @@ async function indexDocumentSearchPages(
   docHash: string,
   meta: FolioDocumentMeta
 ): Promise<void> {
-  const extracted = await pdfEngine.extractAllPagesText(docHash);
+  const { pdfEngine, PDF_MAX_INDEX_PAGES } = await loadPdfEngine();
   const searchableTitle = formatSearchableTitle(meta);
+  if (pdfEngine.indexDocumentSearchNative) {
+    const handled = await pdfEngine.indexDocumentSearchNative(
+      docHash,
+      searchableTitle,
+      isTauriRuntime() ? Math.max(1, meta.pageCount) : PDF_MAX_INDEX_PAGES
+    );
+    if (handled) return;
+  }
+  const extracted = await pdfEngine.extractAllPagesText(docHash);
   const indexed: IndexedPageText[] = extracted.map((p) => ({
     docHash,
     title: meta.title,
@@ -475,10 +489,19 @@ async function indexDocumentSearchPagesCooperative(
   meta: FolioDocumentMeta,
   totalPages: number
 ): Promise<void> {
+  const { pdfEngine, PDF_MAX_WEB_INDEX_PAGES } = await loadPdfEngine();
   const searchableTitle = formatSearchableTitle(meta);
   const maxPages = isTauriRuntime()
     ? totalPages
     : Math.min(totalPages, PDF_MAX_WEB_INDEX_PAGES);
+  if (pdfEngine.indexDocumentSearchNative) {
+    const handled = await pdfEngine.indexDocumentSearchNative(
+      docHash,
+      searchableTitle,
+      maxPages
+    );
+    if (handled) return;
+  }
   const phase1End = Math.min(250, maxPages);
 
   const runBatch = async (start: number, end: number, delayMs: number): Promise<boolean> => {
@@ -575,18 +598,14 @@ export async function importPdfBytes(
   );
   if (migratedMeta) {
     opts.onMigrated?.(legacyHash, migratedMeta);
-    void pdfEngine
-      .loadDocument(docHash, bytes)
-      .then(() => indexDocumentSearchPages(docHash, migratedMeta))
+    void loadPdfEngine()
+      .then(async ({ pdfEngine, isNativeEngineAvailable }) => {
+        const useNative = await isNativeEngineAvailable();
+        await pdfEngine.loadDocument(docHash, useNative ? undefined : bytes);
+        await indexDocumentSearchPages(docHash, migratedMeta);
+      })
       .catch(() => {});
     return migratedMeta;
-  }
-
-  // Validate PDF structure BEFORE writing to persistent storage so corrupt files don't pollute IndexedDB
-  const doc = await pdfEngine.loadDocument(docHash, bytes);
-  if (!doc || doc.numPages < 1) {
-    pdfEngine.evictDocument(docHash);
-    throw new Error('PDF contains zero readable pages.');
   }
 
   const persistBinary = () => {
@@ -600,11 +619,73 @@ export async function importPdfBytes(
     return saveDocumentBinary(docHash, bytes);
   };
 
-  if (opts.deferIndexing) {
-    // Persist in background while page 1 paints immediately from pdfEngine's in-memory cache.
-    void persistBinary().catch(() => {});
-  } else {
+  // Pre-parse security gate: scan untrusted bytes BEFORE handing them to PDFium / PDF.js
+  if (!opts.isSample) {
+    const securityReport = await scanPdfBytesSecurityAsync(bytes);
+    setCachedSecurityReport(docHash, securityReport);
+    if (securityReport.riskLevel === 'high') {
+      await persistBinary();
+      const cleanTitle = cleanPdfTitle(opts.fileName, opts.title);
+      const quarantinedMeta: FolioDocumentMeta = {
+        docHash,
+        title: cleanTitle,
+        fileName: opts.fileName || 'Untitled.pdf',
+        collection: opts.collection ?? 'Books',
+        pageCount: 0,
+        aspectRatio: 0.77,
+        fileSize: bytes.byteLength,
+        lastOpenedAt: Date.now(),
+        addedAt: Date.now(),
+        currentPage: opts.initialPage ?? 1,
+        progress: 0,
+        thumbnailDataUrl: undefined,
+        isSample: false,
+      };
+      await saveDocumentMeta(quarantinedMeta);
+      if (!(await hasSidecar(docHash))) {
+        const emptySidecar = createEmptySidecar(docHash);
+        if (opts.initialPage) emptySidecar.currentPage = opts.initialPage;
+        await saveSidecar(emptySidecar);
+      }
+      return quarantinedMeta;
+    }
+  }
+
+  const { pdfEngine, isNativeEngineAvailable } = await loadPdfEngine();
+  const useNative = isTauriRuntime() && (await isNativeEngineAvailable());
+  let doc: { numPages: number } | null = null;
+  let alreadyPersisted = false;
+
+  if (useNative) {
+    // Persist first so PDFium opens straight from disk without booting PDF.js
     await persistBinary();
+    alreadyPersisted = true;
+    try {
+      doc = await pdfEngine.loadDocument(docHash);
+      if (!doc || doc.numPages < 1) {
+        throw new Error('PDF contains zero readable pages.');
+      }
+    } catch (err) {
+      pdfEngine.evictDocument(docHash);
+      await deleteDocumentCompletely(docHash).catch(() => {});
+      throw err;
+    }
+  } else {
+    // Validate PDF structure BEFORE writing to persistent storage so corrupt files don't pollute IndexedDB
+    doc = await pdfEngine.loadDocument(docHash, bytes);
+    if (!doc || doc.numPages < 1) {
+      pdfEngine.evictDocument(docHash);
+      throw new Error('PDF contains zero readable pages.');
+    }
+  }
+
+  if (!alreadyPersisted) {
+    if (opts.deferIndexing) {
+      // Persist in background while page 1 paints immediately from pdfEngine's in-memory cache.
+      void persistBinary().catch(() => {});
+    } else {
+      await persistBinary();
+    }
   }
   const firstPage = await pdfEngine.getPageMeta(docHash, 1);
 
@@ -684,6 +765,32 @@ export async function importDiskPdfRecord(opts: {
     return touched;
   }
 
+  // Pre-parse security gate: scan on-disk PDF BEFORE PDFium / PDF.js parses the file
+  const securityReport = await scanDocumentSecurity(opts.docHash);
+  if (securityReport && securityReport.riskLevel === 'high') {
+    const cleanTitle = cleanPdfTitle(opts.fileName, opts.title);
+    const quarantinedMeta: FolioDocumentMeta = {
+      docHash: opts.docHash,
+      title: cleanTitle,
+      fileName: opts.fileName || 'Untitled.pdf',
+      collection: opts.collection ?? 'Books',
+      pageCount: 0,
+      aspectRatio: 0.77,
+      fileSize: opts.byteLength,
+      lastOpenedAt: Date.now(),
+      addedAt: Date.now(),
+      currentPage: 1,
+      progress: 0,
+      thumbnailDataUrl: undefined,
+    };
+    await saveDocumentMeta(quarantinedMeta);
+    if (!(await hasSidecar(opts.docHash))) {
+      await saveSidecar(createEmptySidecar(opts.docHash));
+    }
+    return quarantinedMeta;
+  }
+
+  const { pdfEngine } = await loadPdfEngine();
   const doc = await pdfEngine.loadDocument(opts.docHash, undefined, opts.byteLength);
   if (!doc || doc.numPages < 1) {
     pdfEngine.evictDocument(opts.docHash);

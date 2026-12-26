@@ -379,6 +379,12 @@ function getRasterScaleForQuality(quality: PdfExportQuality): number {
   return 2.2;
 }
 
+function releaseCanvas(canvas: HTMLCanvasElement | null | undefined): void {
+  if (!canvas) return;
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
 async function rasterizePlainTextToPng(
   text: string,
   color: string,
@@ -395,54 +401,60 @@ async function rasterizePlainTextToPng(
     const lineHeight = Math.max(12, Math.round(fontSizePt * 1.32));
 
     const measureCanvas = document.createElement('canvas');
-    const mctx = measureCanvas.getContext('2d');
-    if (!mctx) return null;
-    mctx.font = `${fontSizePt}px ${fontFamily}`;
+    let canvas: HTMLCanvasElement | null = null;
+    try {
+      const mctx = measureCanvas.getContext('2d');
+      if (!mctx) return null;
+      mctx.font = `${fontSizePt}px ${fontFamily}`;
 
-    const wrappedLines: string[] = [];
-    for (const paragraph of text.split(/\r?\n/)) {
-      if (paragraph === '') {
-        wrappedLines.push('');
-        continue;
-      }
-      let current = '';
-      for (const ch of Array.from(paragraph)) {
-        const candidate = current + ch;
-        if (current && mctx.measureText(candidate).width > widthPx - 8) {
-          wrappedLines.push(current);
-          current = ch;
-        } else {
-          current = candidate;
+      const wrappedLines: string[] = [];
+      for (const paragraph of text.split(/\r?\n/)) {
+        if (paragraph === '') {
+          wrappedLines.push('');
+          continue;
         }
+        let current = '';
+        for (const ch of Array.from(paragraph)) {
+          const candidate = current + ch;
+          if (current && mctx.measureText(candidate).width > widthPx - 8) {
+            wrappedLines.push(current);
+            current = ch;
+          } else {
+            current = candidate;
+          }
+        }
+        if (current) wrappedLines.push(current);
       }
-      if (current) wrappedLines.push(current);
+
+      const lines = wrappedLines.length > 0 ? wrappedLines : [''];
+      const heightPx = Math.max(lineHeight + 8, lines.length * lineHeight + 8);
+
+      canvas = document.createElement('canvas');
+      canvas.width = widthPx * scale;
+      canvas.height = heightPx * scale;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.scale(scale, scale);
+      ctx.font = `${fontSizePt}px ${fontFamily}`;
+      ctx.fillStyle = color;
+      ctx.textBaseline = 'top';
+      lines.forEach((line, idx) => {
+        ctx.fillText(line, 0, 2 + idx * lineHeight);
+      });
+
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas!.toBlob((b) => resolve(b), 'image/png')
+      );
+      if (!blob) return null;
+      return {
+        png: new Uint8Array(await blob.arrayBuffer()),
+        widthPt: widthPx,
+        heightPt: heightPx,
+      };
+    } finally {
+      releaseCanvas(measureCanvas);
+      releaseCanvas(canvas);
     }
-
-    const lines = wrappedLines.length > 0 ? wrappedLines : [''];
-    const heightPx = Math.max(lineHeight + 8, lines.length * lineHeight + 8);
-
-    const canvas = document.createElement('canvas');
-    canvas.width = widthPx * scale;
-    canvas.height = heightPx * scale;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-    ctx.scale(scale, scale);
-    ctx.font = `${fontSizePt}px ${fontFamily}`;
-    ctx.fillStyle = color;
-    ctx.textBaseline = 'top';
-    lines.forEach((line, idx) => {
-      ctx.fillText(line, 0, 2 + idx * lineHeight);
-    });
-
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob((b) => resolve(b), 'image/png')
-    );
-    if (!blob) return null;
-    return {
-      png: new Uint8Array(await blob.arrayBuffer()),
-      widthPt: widthPx,
-      heightPt: heightPx,
-    };
   } catch {
     return null;
   }
@@ -667,28 +679,32 @@ async function rasterizeStrokesPng(
 ): Promise<Uint8Array | null> {
   if (strokes.length === 0 || typeof document === 'undefined') return null;
   const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(pageW * scale));
-  canvas.height = Math.max(1, Math.round(pageH * scale));
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
+  try {
+    canvas.width = Math.max(1, Math.round(pageW * scale));
+    canvas.height = Math.max(1, Math.round(pageH * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
 
-  for (const st of strokes) {
-    const pathStr = renderStrokeSvgPath(st, canvas.width, canvas.height, 65);
-    if (!pathStr) continue;
-    ctx.save();
-    ctx.globalAlpha = st.opacity;
-    if (st.multiply) ctx.globalCompositeOperation = 'multiply';
-    ctx.fillStyle = st.color;
-    const p2d = new Path2D(pathStr);
-    ctx.fill(p2d);
-    ctx.restore();
+    for (const st of strokes) {
+      const pathStr = renderStrokeSvgPath(st, canvas.width, canvas.height, 65);
+      if (!pathStr) continue;
+      ctx.save();
+      ctx.globalAlpha = st.opacity;
+      if (st.multiply) ctx.globalCompositeOperation = 'multiply';
+      ctx.fillStyle = st.color;
+      const p2d = new Path2D(pathStr);
+      ctx.fill(p2d);
+      ctx.restore();
+    }
+
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), 'image/png')
+    );
+    if (!blob) return null;
+    return new Uint8Array(await blob.arrayBuffer());
+  } finally {
+    releaseCanvas(canvas);
   }
-
-  const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob((b) => resolve(b), 'image/png')
-  );
-  if (!blob) return null;
-  return new Uint8Array(await blob.arrayBuffer());
 }
 
 function loadImageWithTimeout(src: string, timeoutMs = 2500): Promise<HTMLImageElement> {
@@ -729,22 +745,26 @@ async function renderHtmlSnippetToPng(
     const img = await loadImageWithTimeout(url);
 
     const canvas = document.createElement('canvas');
-    canvas.width = svgWidth * scale;
-    canvas.height = svgHeight * scale;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-    ctx.scale(scale, scale);
-    ctx.drawImage(img, 0, 0);
+    try {
+      canvas.width = svgWidth * scale;
+      canvas.height = svgHeight * scale;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.scale(scale, scale);
+      ctx.drawImage(img, 0, 0);
 
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob((b) => resolve(b), 'image/png')
-    );
-    if (!blob) return null;
-    return {
-      png: new Uint8Array(await blob.arrayBuffer()),
-      widthPx: svgWidth,
-      heightPx: svgHeight,
-    };
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/png')
+      );
+      if (!blob) return null;
+      return {
+        png: new Uint8Array(await blob.arrayBuffer()),
+        widthPx: svgWidth,
+        heightPx: svgHeight,
+      };
+    } finally {
+      releaseCanvas(canvas);
+    }
   } catch {
     return null;
   }
@@ -799,28 +819,32 @@ async function embedImageFromDataUrl(
   const maxDim = compactMode ? 1280 : 4096;
   const downScale = Math.min(1, maxDim / Math.max(natW, natH));
   const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(natW * downScale));
-  canvas.height = Math.max(1, Math.round(natH * downScale));
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
+  try {
+    canvas.width = Math.max(1, Math.round(natW * downScale));
+    canvas.height = Math.max(1, Math.round(natH * downScale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
 
-  if (compactMode) {
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    if (compactMode) {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.78)
+      );
+      if (!blob) return null;
+      return await outDoc.embedJpg(new Uint8Array(await blob.arrayBuffer()));
+    }
+
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
     const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.78)
+      canvas.toBlob((b) => resolve(b), 'image/png')
     );
     if (!blob) return null;
-    return await outDoc.embedJpg(new Uint8Array(await blob.arrayBuffer()));
+    return await outDoc.embedPng(new Uint8Array(await blob.arrayBuffer()));
+  } finally {
+    releaseCanvas(canvas);
   }
-
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-  const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob((b) => resolve(b), 'image/png')
-  );
-  if (!blob) return null;
-  return await outDoc.embedPng(new Uint8Array(await blob.arrayBuffer()));
 }
 
 function computeTargetDimensions(
@@ -859,22 +883,26 @@ async function renderFilteredPdfPagePng(
   scale: number
 ): Promise<Uint8Array | null> {
   if (typeof document === 'undefined') return null;
+  let rawCanvas: HTMLCanvasElement | null = null;
+  let outCanvas: HTMLCanvasElement | null = null;
   try {
     const { pdfEngine } = await import('@/lib/pdfEngine');
-    const doc = await pdfEngine.loadDocument(docHash);
-    const page = await doc.getPage(pageNum1);
-    const vp1 = page.getViewport({ scale: 1 });
-    const renderScale = Math.max(scale, (targetW * scale) / vp1.width);
-    const vp = page.getViewport({ scale: renderScale });
+    const meta = await pdfEngine.getPageMeta(docHash, pageNum1);
+    const renderCssW = Math.max(16, Math.round(Math.max(meta.widthPt, targetW) * scale));
+    rawCanvas = document.createElement('canvas');
+    // isBackgroundNeighbor=true fixes effective DPR to 1 so renderCssW matches exact export pixels
+    await pdfEngine.renderPageToCanvas(
+      docHash,
+      pageNum1,
+      rawCanvas,
+      renderCssW,
+      0,
+      16_000_000,
+      { isBackgroundNeighbor: true }
+    );
+    if (rawCanvas.width <= 0 || rawCanvas.height <= 0) return null;
 
-    const rawCanvas = document.createElement('canvas');
-    rawCanvas.width = Math.max(1, Math.round(vp.width));
-    rawCanvas.height = Math.max(1, Math.round(vp.height));
-    const rCtx = rawCanvas.getContext('2d');
-    if (!rCtx) return null;
-    await page.render({ canvasContext: rCtx, viewport: vp }).promise;
-
-    const outCanvas = document.createElement('canvas');
+    outCanvas = document.createElement('canvas');
     outCanvas.width = Math.max(1, Math.round(targetW * scale));
     outCanvas.height = Math.max(1, Math.round(targetH * scale));
     const oCtx = outCanvas.getContext('2d');
@@ -887,12 +915,15 @@ async function renderFilteredPdfPagePng(
     oCtx.drawImage(rawCanvas, 0, 0, outCanvas.width, outCanvas.height);
 
     const blob = await new Promise<Blob | null>((resolve) =>
-      outCanvas.toBlob((b) => resolve(b), 'image/png')
+      outCanvas!.toBlob((b) => resolve(b), 'image/png')
     );
     if (!blob) return null;
     return new Uint8Array(await blob.arrayBuffer());
   } catch {
     return null;
+  } finally {
+    releaseCanvas(rawCanvas);
+    releaseCanvas(outCanvas);
   }
 }
 
@@ -1571,39 +1602,35 @@ export async function renderEntryToCanvas(
 
   if (entry.kind === 'pdf' && entry.pdfPageIndex !== undefined) {
     const { pdfEngine } = await import('@/lib/pdfEngine');
-    const doc = await pdfEngine.loadDocument(docHash);
-    const page = await doc.getPage(entry.pdfPageIndex + 1);
-    try {
-      const rot = entry.rotation || 0;
-      const vp1 = page.getViewport({ scale: 1, rotation: rot });
-      baseW = vp1.width;
-      baseH = vp1.height;
+    const pageNum1 = entry.pdfPageIndex + 1;
+    const rot = entry.rotation || 0;
+    const meta = await pdfEngine.getPageMeta(docHash, pageNum1);
+    const rotated = Math.abs(rot % 180) === 90;
+    baseW = rotated ? meta.heightPt : meta.widthPt;
+    baseH = rotated ? meta.widthPt : meta.heightPt;
 
-      const { outW, outH } = computeTargetDimensions(
-        baseW,
-        baseH,
-        options.pageSize,
-        options.orientation
-      );
-      const fitScale = Math.min(outW / baseW, outH / baseH);
-      const renderVp = page.getViewport({ scale: fitScale * scale, rotation: rot });
+    const { outW, outH } = computeTargetDimensions(
+      baseW,
+      baseH,
+      options.pageSize,
+      options.orientation
+    );
+    const fitScale = Math.min(outW / Math.max(1, baseW), outH / Math.max(1, baseH));
+    const renderWidthPx = Math.max(16, Math.round(baseW * fitScale * scale));
 
-      pdfCanvas = document.createElement('canvas');
-      pdfCanvas.width = Math.max(1, Math.round(renderVp.width));
-      pdfCanvas.height = Math.max(1, Math.round(renderVp.height));
-      const pCtx = pdfCanvas.getContext('2d');
-      if (pCtx) {
-        await page.render({ canvasContext: pCtx, viewport: renderVp }).promise;
-      }
-      baseW = outW;
-      baseH = outH;
-    } finally {
-      try {
-        page.cleanup();
-      } catch {
-        // ignore cleanup errors
-      }
-    }
+    pdfCanvas = document.createElement('canvas');
+    // isBackgroundNeighbor=true fixes effective DPR to 1 so renderWidthPx matches exact export pixels
+    await pdfEngine.renderPageToCanvas(
+      docHash,
+      pageNum1,
+      pdfCanvas,
+      renderWidthPx,
+      rot,
+      16_000_000,
+      { isBackgroundNeighbor: true }
+    );
+    baseW = outW;
+    baseH = outH;
   } else {
     const rawW = 612;
     const rawH = Math.round(rawW / (entry.insertedPage?.aspectRatio || 0.772));
@@ -1630,6 +1657,8 @@ export async function renderEntryToCanvas(
     }
     ctx.drawImage(pdfCanvas, dx, dy);
     ctx.restore();
+    releaseCanvas(pdfCanvas);
+    pdfCanvas = null;
     if (options.paperLook === 'warm-cream') {
       ctx.save();
       ctx.globalCompositeOperation = 'multiply';
@@ -1890,11 +1919,15 @@ async function renderEntryToPngBytes(
     sidecar,
     options
   );
-  const blob = await new Promise<Blob | null>((resolve) =>
-    outCanvas.toBlob((b) => resolve(b), 'image/png')
-  );
-  if (!blob) throw new Error('Failed to encode PNG image');
-  return new Uint8Array(await blob.arrayBuffer());
+  try {
+    const blob = await new Promise<Blob | null>((resolve) =>
+      outCanvas.toBlob((b) => resolve(b), 'image/png')
+    );
+    if (!blob) throw new Error('Failed to encode PNG image');
+    return new Uint8Array(await blob.arrayBuffer());
+  } finally {
+    releaseCanvas(outCanvas);
+  }
 }
 
 export function buildSidecarBackupBytes(

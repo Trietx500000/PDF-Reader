@@ -1,5 +1,6 @@
 use crate::pdf_store::resolve_pdf_source_path;
 use crate::validate_doc_hash;
+use flate2::read::ZlibDecoder;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs::File;
@@ -14,6 +15,16 @@ const HEADER_PROBE_BYTES: usize = 1024;
 const TAIL_PROBE_BYTES: usize = 4096;
 /// Safety ceiling so multi-GB files still scan in bounded time (first + last sections scanned).
 const MAX_FULL_SCAN_BYTES: u64 = 128 * 1024 * 1024;
+/// Bounded inflation limits for PDF 1.5+ /ObjStm (/FlateDecode) object streams.
+const MAX_OBJSTM_RAW_BYTES: usize = 1024 * 1024;
+const MAX_OBJSTM_INFLATED_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TOTAL_OBJSTM_INFLATED_BYTES: usize = 16 * 1024 * 1024;
+const MAX_OBJSTM_STREAMS: usize = 128;
+/// Bounds for verifying embedded W3C MathML XML supplements (e.g. Word 365 equations).
+const MAX_MATHML_RAW_BYTES: usize = 64 * 1024;
+const MAX_MATHML_INFLATED_BYTES: usize = 256 * 1024;
+const MAX_EMBED_PROBE_BYTES: usize = 4096;
+const MAX_FILESPEC_NAME_BYTES: usize = 80;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -65,9 +76,18 @@ fn detect_polyglot_prefix(prefix: &[u8]) -> Option<&'static str> {
     if prefix.starts_with(b"PK\x03\x04") || prefix.starts_with(b"PK\x05\x06") {
         return Some("ZIP archive header (polyglot)");
     }
+    if prefix.starts_with(b"Rar!\x1a\x07") {
+        return Some("RAR archive header (polyglot)");
+    }
+    if prefix.starts_with(b"#!/") {
+        return Some("Shell script shebang before %PDF- header");
+    }
     let lower = String::from_utf8_lossy(prefix).to_ascii_lowercase();
     if lower.contains("<script") || lower.contains("<!doctype html") || lower.contains("<html") {
         return Some("HTML/script markup before %PDF- header");
+    }
+    if lower.contains("<?php") {
+        return Some("PHP script markup before %PDF- header");
     }
     if lower.starts_with("%!ps-") {
         return Some("PostScript header before %PDF-");
@@ -88,24 +108,892 @@ fn matches_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
 }
 
+const MAX_SENSITIVE_HEX_BYTES: usize = 512;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum StringContext {
+    #[default]
+    None,
+    Uri,
+    FileRef,
+}
+
+#[derive(Default)]
+struct TokenScanState {
+    in_stream: bool,
+    paren_depth: usize,
+    escaped_in_string: bool,
+    prev_byte: u8,
+    pending_string_ctx: StringContext,
+    active_string_ctx: StringContext,
+    string_offset: usize,
+    in_hex_string: bool,
+    hex_high_nibble: Option<u8>,
+    hex_overflowed: bool,
+    hex_buf: Vec<u8>,
+    is_objstm_dict: bool,
+    is_flate_dict: bool,
+    in_objstm_stream: bool,
+    objstm_overflowed: bool,
+    objstm_buf: Vec<u8>,
+    in_mathml_stream: bool,
+    mathml_stream_is_flate: bool,
+    mathml_overflowed: bool,
+    mathml_buf: Vec<u8>,
+    in_embed_probe: bool,
+    embed_probe_is_flate: bool,
+    embed_probe_buf: Vec<u8>,
+    in_filter_array: bool,
+    filter_chain_len: usize,
+    container_depth: usize,
+    obj_has_embedded_file: bool,
+    obj_has_mathml_subtype: bool,
+    obj_has_filespec: bool,
+    obj_has_supplement_rel: bool,
+    obj_has_unsafe_filespec_key: bool,
+    obj_filespec_name_count: usize,
+    obj_filespec_has_unsafe_name: bool,
+    expect_subtype_value: bool,
+    expect_af_rel_value: bool,
+    expect_filespec_name_str: bool,
+    capturing_filespec_name: bool,
+    filespec_name_overflowed: bool,
+    filespec_name_buf: Vec<u8>,
+    disable_objstm_inflate: bool,
+    total_objstm_inflated: usize,
+    objstm_streams_scanned: usize,
+}
+
+fn is_safe_mathml_xml_filename(name: &[u8]) -> bool {
+    if name.len() < 5 || name.len() > MAX_FILESPEC_NAME_BYTES {
+        return false;
+    }
+    if !name[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    if name.windows(2).any(|w| w == b"..") {
+        return false;
+    }
+    if !name
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'_' || *b == b'-')
+    {
+        return false;
+    }
+    let lower = String::from_utf8_lossy(name).to_ascii_lowercase();
+    if !lower.ends_with(".xml") {
+        return false;
+    }
+    const BAD_INNER_EXTS: &[&str] = &[
+        ".exe.", ".bat.", ".cmd.", ".ps1.", ".vbs.", ".hta.", ".scr.", ".msi.", ".dll.",
+    ];
+    !BAD_INNER_EXTS.iter().any(|ext| lower.contains(ext))
+}
+
+fn trim_ascii_start(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if b.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn is_safe_mathml_xml_bytes(bytes: &[u8]) -> bool {
+    let mut slice = bytes;
+    if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        slice = &slice[3..];
+    }
+    slice = trim_ascii_start(slice);
+    while slice.len() >= 5 && slice[..5].eq_ignore_ascii_case(b"<?xml") {
+        let Some(end) = slice.windows(2).position(|w| w == b"?>") else {
+            return false;
+        };
+        slice = trim_ascii_start(&slice[end + 2..]);
+    }
+    let starts_math = if slice.len() >= 6 && slice[..5].eq_ignore_ascii_case(b"<math") {
+        matches!(slice[5], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+    } else if slice.len() >= 8 && slice[..7].eq_ignore_ascii_case(b"<m:math") {
+        matches!(slice[7], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+    } else {
+        false
+    };
+    if !starts_math {
+        return false;
+    }
+    let lower = String::from_utf8_lossy(slice).to_ascii_lowercase();
+    if !lower.contains("</math>") && !lower.contains("</m:math>") {
+        return false;
+    }
+    const FORBIDDEN: &[&str] = &[
+        "<!entity",
+        "<!doctype",
+        "<script",
+        "javascript:",
+        "vbscript:",
+        "<iframe",
+        "<object",
+        "<embed",
+        "xlink:href",
+        "href=",
+    ];
+    !FORBIDDEN.iter().any(|tok| lower.contains(tok))
+}
+
+fn is_executable_or_script_payload(probe: &[u8]) -> bool {
+    if probe.len() < 4 {
+        return false;
+    }
+    // Windows PE / DOS MZ header (verify non-text header byte or PE\0\0 signature to avoid text collisions)
+    if &probe[..2] == b"MZ" {
+        let pe_sig = if probe.len() >= 0x40 {
+            let off =
+                u32::from_le_bytes([probe[0x3c], probe[0x3d], probe[0x3e], probe[0x3f]]) as usize;
+            off + 4 <= probe.len() && &probe[off..off + 4] == b"PE\0\0"
+        } else {
+            false
+        };
+        if pe_sig || probe[2] < 0x20 || probe[2] >= 0x7f || probe[3] == 0 {
+            return true;
+        }
+    }
+    // Linux ELF, macOS Mach-O (32/64/universal), Windows .lnk Shell Link CLSID, Windows .cab
+    if probe.starts_with(b"\x7fELF")
+        || matches!(
+            &probe[..4],
+            [0xFE, 0xED, 0xFA, 0xCE]
+                | [0xFE, 0xED, 0xFA, 0xCF]
+                | [0xCE, 0xFA, 0xED, 0xFE]
+                | [0xCF, 0xFA, 0xED, 0xFE]
+        )
+        || probe.starts_with(&[0x4C, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00])
+        || probe.starts_with(b"MSCF\0\0\0\0")
+    {
+        return true;
+    }
+    let mut slice = probe;
+    if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        slice = &slice[3..];
+    }
+    let trimmed = trim_ascii_start(slice);
+    trimmed.starts_with(b"#!/")
+        || matches_ascii_ci(trimmed, b"<script")
+        || matches_ascii_ci(trimmed, b"<?php")
+}
+
+fn inspect_embed_probe(raw: &[u8], is_flate: bool) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    if is_flate {
+        let mut decoder = ZlibDecoder::new(raw).take(MAX_EMBED_PROBE_BYTES as u64);
+        let mut inflated = Vec::new();
+        let _ = decoder.read_to_end(&mut inflated);
+        if !inflated.is_empty() {
+            return is_executable_or_script_payload(&inflated);
+        }
+    }
+    is_executable_or_script_payload(raw)
+}
+
+fn is_local_file_uri_rest(rest: &[u8]) -> bool {
+    if rest.is_empty() {
+        return true;
+    }
+    // Reject quadruple-slash or slash+backslash UNC forms after file:// (Windows SMB/NTLM bypasses)
+    if rest[0] == b'/' {
+        return rest.get(1).is_none_or(|&b| b != b'/' && b != b'\\');
+    }
+    if rest[0] == b'\\' {
+        return false;
+    }
+    if !rest[0].is_ascii_alphanumeric() {
+        return true;
+    }
+    // Require boundary after `localhost` so `file://localhost.attacker.com/x` is NOT treated as local
+    matches_ascii_ci(rest, b"localhost")
+        && rest
+            .get(9)
+            .is_none_or(|&b| b == b'/' || b == b'\\' || is_pdf_boundary(b))
+}
+
+fn is_dangerous_uri_scheme(trimmed: &[u8]) -> bool {
+    matches_ascii_ci(trimmed, b"javascript:")
+        || matches_ascii_ci(trimmed, b"vbscript:")
+        || matches_ascii_ci(trimmed, b"data:text/html")
+        || matches_ascii_ci(trimmed, b"mhtml:")
+        || matches_ascii_ci(trimmed, b"ms-msdt:")
+        || matches_ascii_ci(trimmed, b"search-ms:")
+        || matches_ascii_ci(trimmed, b"ms-officecmd:")
+        || matches_ascii_ci(trimmed, b"ms-word:")
+        || matches_ascii_ci(trimmed, b"ms-excel:")
+}
+
+fn is_valid_mathml_payload(raw: &[u8], is_flate: bool, overflowed: bool) -> bool {
+    if overflowed || raw.is_empty() {
+        return false;
+    }
+    if is_flate {
+        let mut decoder = ZlibDecoder::new(raw).take((MAX_MATHML_INFLATED_BYTES + 1) as u64);
+        let mut inflated = Vec::new();
+        if decoder.read_to_end(&mut inflated).is_err()
+            || inflated.is_empty()
+            || inflated.len() > MAX_MATHML_INFLATED_BYTES
+        {
+            return false;
+        }
+        is_safe_mathml_xml_bytes(&inflated)
+    } else {
+        is_safe_mathml_xml_bytes(raw)
+    }
+}
+
+fn finalize_filespec_obj(state: &mut TokenScanState, counts: &mut HashMap<&'static str, usize>) {
+    if !state.obj_has_filespec {
+        return;
+    }
+    if state.obj_has_supplement_rel
+        && state.obj_filespec_name_count > 0
+        && !state.obj_filespec_has_unsafe_name
+        && !state.obj_has_unsafe_filespec_key
+    {
+        *counts.entry("embedded_mathml").or_insert(0) += 1;
+    } else {
+        *counts.entry("embedded_file").or_insert(0) += 1;
+    }
+}
+
+fn reset_obj_tracking(state: &mut TokenScanState) {
+    state.pending_string_ctx = StringContext::None;
+    state.active_string_ctx = StringContext::None;
+    state.string_offset = 0;
+    state.in_hex_string = false;
+    state.hex_high_nibble = None;
+    state.hex_overflowed = false;
+    state.hex_buf.clear();
+    state.in_filter_array = false;
+    state.filter_chain_len = 0;
+    state.container_depth = 0;
+    state.is_objstm_dict = false;
+    state.is_flate_dict = false;
+    state.obj_has_embedded_file = false;
+    state.obj_has_mathml_subtype = false;
+    state.obj_has_filespec = false;
+    state.obj_has_supplement_rel = false;
+    state.obj_has_unsafe_filespec_key = false;
+    state.obj_filespec_name_count = 0;
+    state.obj_filespec_has_unsafe_name = false;
+    state.expect_subtype_value = false;
+    state.expect_af_rel_value = false;
+    state.expect_filespec_name_str = false;
+    state.capturing_filespec_name = false;
+    state.filespec_name_overflowed = false;
+    state.filespec_name_buf.clear();
+}
+
+fn finalize_current_obj(state: &mut TokenScanState, counts: &mut HashMap<&'static str, usize>) {
+    if state.in_mathml_stream {
+        state.in_mathml_stream = false;
+        state.mathml_overflowed = false;
+        state.mathml_buf.clear();
+        *counts.entry("embedded_file").or_insert(0) += 1;
+    }
+    if state.in_embed_probe {
+        state.in_embed_probe = false;
+        state.embed_probe_is_flate = false;
+        state.embed_probe_buf.clear();
+    }
+    if state.obj_has_embedded_file {
+        *counts.entry("embedded_file").or_insert(0) += 1;
+    }
+    finalize_filespec_obj(state, counts);
+    reset_obj_tracking(state);
+}
+
+fn is_pdf_ws(b: u8) -> bool {
+    matches!(b, 0 | 9 | 10 | 12 | 13 | 32)
+}
+
+fn is_pdf_delim(b: u8) -> bool {
+    matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+}
+
+fn is_pdf_boundary(b: u8) -> bool {
+    is_pdf_ws(b) || is_pdf_delim(b)
+}
+
+fn is_host_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_'
+}
+
+/// Checks if bytes at `start` (immediately after `\\` inside a PDF literal string)
+/// look like a real SMB/UNC path (`server\share` or `\\server\\share` after escaping)
+/// rather than random binary noise or prose like `AB \ CD`.
+fn matches_unc_path(bytes: &[u8]) -> bool {
+    let mut k = 0usize;
+    // Allow PDF-escaped double backslash (`\\\\server\\share`)
+    while k < bytes.len() && bytes[k] == b'\\' && k < 2 {
+        k += 1;
+    }
+    let host_start = k;
+    while k < bytes.len() && is_host_char(bytes[k]) && k - host_start < 64 {
+        k += 1;
+    }
+    let host_len = k - host_start;
+    if host_len < 2 || !bytes[host_start].is_ascii_alphanumeric() {
+        return false;
+    }
+    if k >= bytes.len() || bytes[k] != b'\\' {
+        return false;
+    }
+    k += 1;
+    if k < bytes.len() && bytes[k] == b'\\' {
+        k += 1;
+    }
+    k < bytes.len() && bytes[k].is_ascii_alphanumeric()
+}
+
+fn inspect_sensitive_string_bytes(
+    bytes: &[u8],
+    ctx: StringContext,
+    counts: &mut HashMap<&'static str, usize>,
+    risky_ext_hits: &mut usize,
+    unc_hits: &mut usize,
+) {
+    if ctx == StringContext::None || bytes.is_empty() {
+        return;
+    }
+    let trimmed = trim_ascii_start(bytes);
+    if ctx == StringContext::Uri && is_dangerous_uri_scheme(trimmed) {
+        *counts.entry("dangerous_uri_scheme").or_insert(0) += 1;
+    }
+    if matches_ascii_ci(trimmed, b"smb://")
+        || matches_ascii_ci(trimmed, b"dav://")
+        || matches_ascii_ci(trimmed, b"davs://")
+    {
+        *unc_hits += 1;
+    }
+    let mut k = 0usize;
+    while k < bytes.len() {
+        let b = bytes[k];
+        if b == b'\\' && k + 3 < bytes.len() && bytes[k + 1] == b'\\' {
+            let at_start = k == 0 || is_pdf_ws(bytes[k - 1]);
+            if at_start && matches_unc_path(&bytes[k + 2..]) {
+                *unc_hits += 1;
+                k += 2;
+                continue;
+            }
+        }
+        if (b == b'f' || b == b'F') && matches_ascii_ci(&bytes[k..], b"file://") {
+            let rest = &bytes[k + 7..(k + 32).min(bytes.len())];
+            if !is_local_file_uri_rest(rest) {
+                *unc_hits += 1;
+            }
+            k += 7;
+            continue;
+        }
+        if b == b'.' && k + 4 <= bytes.len() {
+            let cand: Option<&[u8]> = match bytes[k + 1].to_ascii_lowercase() {
+                b'e' => Some(b".exe"),
+                b'b' => Some(b".bat"),
+                b'c' => Some(b".cmd"),
+                b'p' => Some(b".ps1"),
+                b'v' => Some(b".vbs"),
+                b'h' => Some(b".hta"),
+                b's' => Some(b".scr"),
+                b'm' => Some(b".msi"),
+                b'd' => Some(b".dll"),
+                _ => None,
+            };
+            if let Some(ext) = cand {
+                if matches_ascii_ci(&bytes[k..], ext)
+                    && (k + ext.len() == bytes.len() || !bytes[k + ext.len()].is_ascii_alphanumeric())
+                {
+                    *risky_ext_hits += 1;
+                }
+            }
+        }
+        k += 1;
+    }
+}
+
+fn endstream_finder() -> &'static memchr::memmem::Finder<'static> {
+    static FINDER: std::sync::OnceLock<memchr::memmem::Finder<'static>> = std::sync::OnceLock::new();
+    FINDER.get_or_init(|| memchr::memmem::Finder::new(b"endstream"))
+}
+
+fn append_stream_slice(state: &mut TokenScanState, slice: &[u8]) {
+    if slice.is_empty() {
+        return;
+    }
+    if state.in_objstm_stream && !state.objstm_overflowed {
+        if state.objstm_buf.len() + slice.len() <= MAX_OBJSTM_RAW_BYTES {
+            state.objstm_buf.extend_from_slice(slice);
+        } else {
+            state.objstm_overflowed = true;
+            state.objstm_buf.clear();
+        }
+    }
+    if state.in_mathml_stream && !state.mathml_overflowed {
+        if state.mathml_buf.len() + slice.len() <= MAX_MATHML_RAW_BYTES {
+            state.mathml_buf.extend_from_slice(slice);
+        } else {
+            state.mathml_overflowed = true;
+            state.mathml_buf.clear();
+        }
+    }
+    if state.in_embed_probe && state.embed_probe_buf.len() < MAX_EMBED_PROBE_BYTES {
+        let take = (MAX_EMBED_PROBE_BYTES - state.embed_probe_buf.len()).min(slice.len());
+        state.embed_probe_buf.extend_from_slice(&slice[..take]);
+    }
+}
+
 /// Decodes ISO 32000-2 `#XX` hex escapes inside PDF `/Name` tokens using a stack
-/// buffer (zero heap allocations per token) so obfuscated keys like `/J#61vaScript`
-/// or `/L#61unch` cannot evade scanning.
+/// buffer (zero heap allocations per token) while respecting `stream ... endstream`
+/// blocks and `(...)` literal strings so compressed image/font bytes and benign
+/// prose/URLs do not trigger false positives.
+///
+/// Returns the number of bytes consumed so streaming callers advance cleanly
+/// without double-scanning overlapped bytes or breaking state across chunks.
 fn scan_window_tokens(
     chunk: &[u8],
-    skip_ending_before: usize,
+    process_until: usize,
+    state: &mut TokenScanState,
     counts: &mut HashMap<&'static str, usize>,
     obfuscated_names: &mut usize,
     risky_ext_hits: &mut usize,
     unc_hits: &mut usize,
-) {
-    let mut i = 0;
+) -> usize {
+    let mut i = 0usize;
     let len = chunk.len();
+    let limit = process_until.min(len);
     let mut name_buf = [0u8; 32];
 
-    while i < len {
+    'outer: while i < limit {
         let cur = chunk[i];
+
+        if state.in_stream {
+            // SIMD AVX2/NEON vector jump across binary image/font streams to next `endstream`
+            let finder = endstream_finder();
+            for rel in finder.find_iter(&chunk[i..]) {
+                let cand = i + rel;
+                if cand >= limit {
+                    break;
+                }
+                let prev = if cand == i {
+                    state.prev_byte
+                } else {
+                    chunk[cand - 1]
+                };
+                if (prev == 0 || is_pdf_ws(prev))
+                    && (cand + 9 == len || is_pdf_boundary(chunk[cand + 9]))
+                {
+                    append_stream_slice(state, &chunk[i..cand]);
+                    state.in_stream = false;
+                    if state.in_mathml_stream {
+                        let raw = std::mem::take(&mut state.mathml_buf);
+                        let is_flate = state.mathml_stream_is_flate;
+                        let overflowed = state.mathml_overflowed;
+                        state.in_mathml_stream = false;
+                        state.mathml_stream_is_flate = false;
+                        state.mathml_overflowed = false;
+                        if is_valid_mathml_payload(&raw, is_flate, overflowed) {
+                            *counts.entry("embedded_mathml").or_insert(0) += 1;
+                        } else {
+                            *counts.entry("embedded_file").or_insert(0) += 1;
+                            let probe_len = raw.len().min(MAX_EMBED_PROBE_BYTES);
+                            if inspect_embed_probe(&raw[..probe_len], is_flate) {
+                                *counts.entry("embedded_executable_payload").or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    if state.in_embed_probe {
+                        let raw = std::mem::take(&mut state.embed_probe_buf);
+                        let is_flate = state.embed_probe_is_flate;
+                        state.in_embed_probe = false;
+                        state.embed_probe_is_flate = false;
+                        if inspect_embed_probe(&raw, is_flate) {
+                            *counts.entry("embedded_executable_payload").or_insert(0) += 1;
+                        }
+                    }
+                    reset_obj_tracking(state);
+                    if state.in_objstm_stream {
+                        let raw = std::mem::take(&mut state.objstm_buf);
+                        let overflowed = state.objstm_overflowed;
+                        state.in_objstm_stream = false;
+                        state.objstm_overflowed = false;
+                        if overflowed {
+                            *counts.entry("objstm_overflow").or_insert(0) += 1;
+                        } else if !state.disable_objstm_inflate && !raw.is_empty() {
+                            if state.objstm_streams_scanned >= MAX_OBJSTM_STREAMS
+                                || state.total_objstm_inflated >= MAX_TOTAL_OBJSTM_INFLATED_BYTES
+                            {
+                                *counts.entry("objstm_budget_capped").or_insert(0) += 1;
+                            } else {
+                                let remaining_budget =
+                                    MAX_TOTAL_OBJSTM_INFLATED_BYTES - state.total_objstm_inflated;
+                                let cap = MAX_OBJSTM_INFLATED_BYTES.min(remaining_budget);
+                                let mut decoder = ZlibDecoder::new(&raw[..]).take((cap + 1) as u64);
+                                let mut inflated = Vec::new();
+                                match decoder.read_to_end(&mut inflated) {
+                                    Ok(_) if !inflated.is_empty() && inflated.len() <= cap => {
+                                        if inflated.len() >= 512 * 1024
+                                            && inflated.len() > raw.len().saturating_mul(100)
+                                        {
+                                            *counts.entry("decompression_bomb").or_insert(0) += 1;
+                                        }
+                                        state.objstm_streams_scanned += 1;
+                                        state.total_objstm_inflated += inflated.len();
+                                        let mut nested_state = TokenScanState {
+                                            disable_objstm_inflate: true,
+                                            ..TokenScanState::default()
+                                        };
+                                        let _ = scan_window_tokens(
+                                            &inflated,
+                                            inflated.len(),
+                                            &mut nested_state,
+                                            counts,
+                                            obfuscated_names,
+                                            risky_ext_hits,
+                                            unc_hits,
+                                        );
+                                        finalize_current_obj(&mut nested_state, counts);
+                                    }
+                                    Ok(_) if inflated.len() > cap => {
+                                        if raw.len() <= 20 * 1024 && cap >= 512 * 1024 {
+                                            *counts.entry("decompression_bomb").or_insert(0) += 1;
+                                        } else {
+                                            *counts.entry("objstm_overflow").or_insert(0) += 1;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        *counts.entry("objstm_overflow").or_insert(0) += 1;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    state.prev_byte = b'm';
+                    i = cand + 9;
+                    continue 'outer;
+                }
+            }
+
+            append_stream_slice(state, &chunk[i..limit]);
+            state.prev_byte = chunk[limit - 1];
+            i = limit;
+            break;
+        }
+
+        if state.in_hex_string {
+            if cur == b'>' {
+                if let Some(hi) = state.hex_high_nibble.take() {
+                    if state.hex_buf.len() < MAX_SENSITIVE_HEX_BYTES {
+                        state.hex_buf.push(hi << 4);
+                    }
+                }
+                let decoded = std::mem::take(&mut state.hex_buf);
+                let ctx = state.active_string_ctx;
+                state.in_hex_string = false;
+                state.active_string_ctx = StringContext::None;
+                state.hex_overflowed = false;
+                inspect_sensitive_string_bytes(
+                    &decoded,
+                    ctx,
+                    counts,
+                    risky_ext_hits,
+                    unc_hits,
+                );
+            } else if let Some(v) = hex_val(cur) {
+                if let Some(hi) = state.hex_high_nibble.take() {
+                    if state.hex_buf.len() < MAX_SENSITIVE_HEX_BYTES {
+                        state.hex_buf.push((hi << 4) | v);
+                    } else {
+                        state.hex_overflowed = true;
+                    }
+                } else {
+                    state.hex_high_nibble = Some(v);
+                }
+            }
+            state.prev_byte = cur;
+            i += 1;
+            continue;
+        }
+
+        if state.paren_depth > 0 {
+            if state.escaped_in_string {
+                state.escaped_in_string = false;
+                if state.capturing_filespec_name {
+                    state.filespec_name_overflowed = true;
+                }
+                state.string_offset += 1;
+                state.prev_byte = cur;
+                i += 1;
+                continue;
+            }
+            if cur == b'\\' {
+                if state.capturing_filespec_name {
+                    state.filespec_name_overflowed = true;
+                }
+                let at_unc_pos = state.string_offset == 0 || is_pdf_ws(state.prev_byte);
+                if state.active_string_ctx != StringContext::None
+                    && at_unc_pos
+                    && i + 5 < len
+                    && chunk[i + 1] == b'\\'
+                    && matches_unc_path(&chunk[i + 2..])
+                {
+                    *unc_hits += 1;
+                    state.string_offset += 2;
+                    state.prev_byte = b'\\';
+                    i += 2;
+                    continue;
+                }
+                state.escaped_in_string = true;
+                state.string_offset += 1;
+                state.prev_byte = cur;
+                i += 1;
+                continue;
+            }
+            if cur == b'(' {
+                if state.capturing_filespec_name {
+                    state.filespec_name_overflowed = true;
+                }
+                state.paren_depth += 1;
+                state.string_offset += 1;
+                state.prev_byte = cur;
+                i += 1;
+                continue;
+            }
+            if cur == b')' {
+                state.paren_depth = state.paren_depth.saturating_sub(1);
+                if state.paren_depth == 0 {
+                    state.active_string_ctx = StringContext::None;
+                    state.string_offset = 0;
+                    if state.capturing_filespec_name {
+                        state.capturing_filespec_name = false;
+                        state.obj_filespec_name_count += 1;
+                        if state.filespec_name_overflowed
+                            || !is_safe_mathml_xml_filename(&state.filespec_name_buf)
+                        {
+                            state.obj_filespec_has_unsafe_name = true;
+                        }
+                        state.filespec_name_overflowed = false;
+                        state.filespec_name_buf.clear();
+                    }
+                }
+                state.prev_byte = cur;
+                i += 1;
+                continue;
+            }
+            if state.capturing_filespec_name && state.paren_depth == 1 {
+                if state.filespec_name_buf.len() < MAX_FILESPEC_NAME_BYTES {
+                    state.filespec_name_buf.push(cur);
+                } else {
+                    state.filespec_name_overflowed = true;
+                }
+            }
+
+            if state.active_string_ctx != StringContext::None
+                && state.string_offset == 0
+                && !is_pdf_ws(cur)
+            {
+                if state.active_string_ctx == StringContext::Uri
+                    && is_dangerous_uri_scheme(&chunk[i..])
+                {
+                    *counts.entry("dangerous_uri_scheme").or_insert(0) += 1;
+                }
+                if matches_ascii_ci(&chunk[i..], b"smb://")
+                    || matches_ascii_ci(&chunk[i..], b"dav://")
+                    || matches_ascii_ci(&chunk[i..], b"davs://")
+                {
+                    *unc_hits += 1;
+                }
+            }
+
+            if state.active_string_ctx != StringContext::None {
+                if (cur == b'f' || cur == b'F')
+                    && i + 7 <= len
+                    && matches_ascii_ci(&chunk[i..], b"file://")
+                {
+                    let rest = &chunk[i + 7..(i + 32).min(len)];
+                    if !is_local_file_uri_rest(rest) {
+                        *unc_hits += 1;
+                    }
+                    state.string_offset += 7;
+                    state.prev_byte = b'/';
+                    i += 7;
+                    continue;
+                }
+
+                if cur == b'.' && i + 4 <= len {
+                    let first = chunk[i + 1].to_ascii_lowercase();
+                    let cand: Option<&[u8]> = match first {
+                        b'e' => Some(b".exe"),
+                        b'b' => Some(b".bat"),
+                        b'c' => Some(b".cmd"),
+                        b'p' => Some(b".ps1"),
+                        b'v' => Some(b".vbs"),
+                        b'h' => Some(b".hta"),
+                        b's' => Some(b".scr"),
+                        b'm' => Some(b".msi"),
+                        b'd' => Some(b".dll"),
+                        _ => None,
+                    };
+                    if let Some(ext) = cand {
+                        if matches_ascii_ci(&chunk[i..], ext) {
+                            let after_ok = i + ext.len() == len
+                                || !chunk[i + ext.len()].is_ascii_alphanumeric();
+                            if after_ok {
+                                *risky_ext_hits += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            state.string_offset += 1;
+            state.prev_byte = cur;
+            i += 1;
+            continue;
+        }
+
+        // Outside streams and literal strings (PDF object dictionaries / arrays)
+        if cur == b'%' {
+            // Skip PDF comment line
+            while i < limit && chunk[i] != b'\n' && chunk[i] != b'\r' {
+                state.prev_byte = chunk[i];
+                i += 1;
+            }
+            continue;
+        }
+        if cur == b'<'
+            && state.pending_string_ctx != StringContext::None
+            && (i + 1 >= len || chunk[i + 1] != b'<')
+        {
+            state.in_hex_string = true;
+            state.active_string_ctx = state.pending_string_ctx;
+            state.pending_string_ctx = StringContext::None;
+            state.hex_high_nibble = None;
+            state.hex_overflowed = false;
+            state.hex_buf.clear();
+            state.prev_byte = cur;
+            i += 1;
+            continue;
+        }
+        if cur == b'(' {
+            state.paren_depth = 1;
+            state.escaped_in_string = false;
+            state.active_string_ctx = state.pending_string_ctx;
+            state.pending_string_ctx = StringContext::None;
+            state.string_offset = 0;
+            state.expect_subtype_value = false;
+            state.expect_af_rel_value = false;
+            if state.expect_filespec_name_str {
+                state.expect_filespec_name_str = false;
+                state.capturing_filespec_name = true;
+                state.filespec_name_overflowed = false;
+                state.filespec_name_buf.clear();
+            }
+            state.prev_byte = cur;
+            i += 1;
+            continue;
+        }
+        if cur == b'<' && i + 1 < len && chunk[i + 1] == b'<' {
+            state.container_depth = state.container_depth.saturating_add(1);
+            if state.container_depth == 97 {
+                *counts.entry("nesting_bomb").or_insert(0) += 1;
+            }
+            state.prev_byte = b'<';
+            i += 2;
+            continue;
+        }
+        if cur == b'>' && i + 1 < len && chunk[i + 1] == b'>' {
+            state.container_depth = state.container_depth.saturating_sub(1);
+            state.prev_byte = b'>';
+            i += 2;
+            continue;
+        }
+        if cur == b'[' {
+            state.container_depth = state.container_depth.saturating_add(1);
+            if state.container_depth == 97 {
+                *counts.entry("nesting_bomb").or_insert(0) += 1;
+            }
+        }
+        if cur == b']' {
+            state.container_depth = state.container_depth.saturating_sub(1);
+        }
+        if cur == b']' && state.in_filter_array {
+            if state.filter_chain_len >= 5 {
+                *counts.entry("filter_chain_bomb").or_insert(0) += 1;
+            }
+            state.in_filter_array = false;
+            state.filter_chain_len = 0;
+        }
+        if !is_pdf_ws(cur) {
+            state.expect_filespec_name_str = false;
+            if cur != b'/' {
+                state.expect_subtype_value = false;
+                state.expect_af_rel_value = false;
+                state.pending_string_ctx = StringContext::None;
+            }
+        }
+        if cur == b'e'
+            && i + 6 <= len
+            && &chunk[i..i + 6] == b"endobj"
+            && (state.prev_byte == 0 || is_pdf_boundary(state.prev_byte))
+            && (i + 6 == len || is_pdf_boundary(chunk[i + 6]))
+        {
+            finalize_current_obj(state, counts);
+            state.prev_byte = b'j';
+            i += 6;
+            continue;
+        }
+        if cur == b's'
+            && i + 7 <= len
+            && &chunk[i..i + 6] == b"stream"
+            && (state.prev_byte == 0 || is_pdf_boundary(state.prev_byte))
+            && (chunk[i + 6] == b'\r' || chunk[i + 6] == b'\n')
+        {
+            let mut next_i = i + 6;
+            if next_i < len && chunk[next_i] == b'\r' {
+                next_i += 1;
+            }
+            if next_i < len && chunk[next_i] == b'\n' {
+                next_i += 1;
+            }
+            state.in_stream = true;
+            state.in_objstm_stream =
+                !state.disable_objstm_inflate && state.is_objstm_dict && state.is_flate_dict;
+            state.objstm_overflowed = false;
+            state.objstm_buf.clear();
+            if state.obj_has_embedded_file {
+                if state.obj_has_mathml_subtype && !state.disable_objstm_inflate {
+                    state.in_mathml_stream = true;
+                    state.mathml_stream_is_flate = state.is_flate_dict;
+                    state.mathml_overflowed = false;
+                    state.mathml_buf.clear();
+                } else {
+                    *counts.entry("embedded_file").or_insert(0) += 1;
+                    state.in_embed_probe = true;
+                    state.embed_probe_is_flate = state.is_flate_dict;
+                    state.embed_probe_buf.clear();
+                }
+            }
+            finalize_filespec_obj(state, counts);
+            reset_obj_tracking(state);
+            state.prev_byte = b'\n';
+            i = next_i;
+            continue;
+        }
+
         if cur == b'/' {
+            let prev_expect_subtype = state.expect_subtype_value;
+            let prev_expect_af_rel = state.expect_af_rel_value;
+            state.expect_subtype_value = false;
+            state.expect_af_rel_value = false;
             let start = i + 1;
             let mut name_len = 0usize;
             let mut had_escape = false;
@@ -121,7 +1009,12 @@ fn scan_window_tokens(
                         continue;
                     }
                 }
-                if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' {
+                if b.is_ascii_alphanumeric()
+                    || b == b'_'
+                    || b == b'-'
+                    || b == b'.'
+                    || b == b'+'
+                {
                     name_buf[name_len] = b;
                     name_len += 1;
                     j += 1;
@@ -130,103 +1023,148 @@ fn scan_window_tokens(
                 }
             }
 
-            if name_len > 0 && j > skip_ending_before {
+            if name_len > 0 {
+                let name_slice = &name_buf[..name_len];
+                if state.in_filter_array {
+                    state.filter_chain_len += 1;
+                }
+                if name_slice == b"Filter" {
+                    let mut p = j;
+                    while p < len && is_pdf_ws(chunk[p]) {
+                        p += 1;
+                    }
+                    if p < len && chunk[p] == b'[' {
+                        state.in_filter_array = true;
+                        state.filter_chain_len = 0;
+                    }
+                } else if name_slice == b"Colors" || name_slice == b"BitsPerComponent" {
+                    let mut p = j;
+                    while p < len && is_pdf_ws(chunk[p]) {
+                        p += 1;
+                    }
+                    if p < len && (chunk[p] == b'-' || chunk[p].is_ascii_digit()) {
+                        let neg = chunk[p] == b'-';
+                        if neg {
+                            p += 1;
+                        }
+                        let d_start = p;
+                        let mut val: u64 = 0;
+                        while p < len && chunk[p].is_ascii_digit() && p - d_start < 12 {
+                            val = val.saturating_mul(10).saturating_add((chunk[p] - b'0') as u64);
+                            p += 1;
+                        }
+                        if p > d_start {
+                            let mut q = p;
+                            while q < len && is_pdf_ws(chunk[q]) {
+                                q += 1;
+                            }
+                            // Require direct dictionary boundary (`/` or `>`) so indirect refs like `512 0 R` never misfire
+                            if q < len && (chunk[q] == b'/' || chunk[q] == b'>') && (neg || val > 64) {
+                                *counts.entry("exploit_decode_parms").or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+                if !state.disable_objstm_inflate {
+                    if name_slice == b"ObjStm" {
+                        state.is_objstm_dict = true;
+                    } else if name_slice == b"FlateDecode" {
+                        state.is_flate_dict = true;
+                    }
+                }
+                if prev_expect_subtype && name_slice == b"application/mathml+xml" {
+                    state.obj_has_mathml_subtype = true;
+                }
+                if prev_expect_af_rel && name_slice == b"Supplement" {
+                    state.obj_has_supplement_rel = true;
+                }
+                state.pending_string_ctx = match name_slice {
+                    b"URI" => StringContext::Uri,
+                    b"F" | b"UF" | b"DOS" | b"Unix" | b"Mac" | b"EmbeddedFile" => {
+                        StringContext::FileRef
+                    }
+                    _ => StringContext::None,
+                };
+                if name_slice == b"Subtype" {
+                    state.expect_subtype_value = true;
+                } else if name_slice == b"AFRelationship" {
+                    state.expect_af_rel_value = true;
+                } else if name_slice == b"F" || name_slice == b"UF" {
+                    state.expect_filespec_name_str = true;
+                } else if name_slice == b"EmbeddedFile" {
+                    state.obj_has_embedded_file = true;
+                } else if name_slice == b"Filespec" {
+                    state.obj_has_filespec = true;
+                } else if matches!(name_slice, b"DOS" | b"Unix" | b"Mac" | b"URL" | b"V") {
+                    state.obj_has_unsafe_filespec_key = true;
+                }
                 let key_opt: Option<&'static str> = match name_buf[0] {
-                    b'J' => match &name_buf[..name_len] {
+                    b'J' => match name_slice {
                         b"JavaScript" | b"JS" => Some("javascript"),
                         b"JBIG2Decode" => Some("jbig2"),
                         _ => None,
                     },
-                    b'L' if &name_buf[..name_len] == b"Launch" => Some("launch"),
-                    b'O' if &name_buf[..name_len] == b"OpenAction" => Some("open_action"),
-                    b'A' => match &name_buf[..name_len] {
+                    b'L' if name_slice == b"Launch" => Some("launch"),
+                    b'O' if name_slice == b"OpenAction" => {
+                        let mut p = j;
+                        while p < len && is_pdf_ws(chunk[p]) {
+                            p += 1;
+                        }
+                        if p < len && chunk[p] == b'[' {
+                            Some("open_action_dest")
+                        } else {
+                            Some("open_action")
+                        }
+                    }
+                    b'A' => match name_slice {
                         b"AA" => Some("additional_actions"),
                         b"AcroForm" => Some("acro_form"),
                         _ => None,
                     },
-                    b'X' if &name_buf[..name_len] == b"XFA" => Some("xfa"),
-                    b'S' => match &name_buf[..name_len] {
+                    b'X' if name_slice == b"XFA" => Some("xfa"),
+                    b'S' => match name_slice {
                         b"SubmitForm" => Some("submit_form"),
                         b"Sound" => Some("rich_media"),
                         _ => None,
                     },
-                    b'I' if &name_buf[..name_len] == b"ImportData" => Some("submit_form"),
-                    b'G' => match &name_buf[..name_len] {
+                    b'I' if name_slice == b"ImportData" => Some("submit_form"),
+                    b'G' => match name_slice {
                         b"GoToR" | b"GoToE" => Some("remote_goto"),
+                        b"GoTo3DView" => Some("rich_media"),
                         _ => None,
                     },
-                    b'E' => match &name_buf[..name_len] {
-                        b"EmbeddedFile" => Some("embedded_file"),
-                        b"Encrypt" => Some("encrypted"),
+                    b'E' if name_slice == b"Encrypt" => Some("encrypted"),
+                    b'R' => match name_slice {
+                        b"RichMedia" | b"Rendition" => Some("rich_media"),
                         _ => None,
                     },
-                    b'F' if &name_buf[..name_len] == b"Filespec" => Some("embedded_file"),
-                    b'R' if &name_buf[..name_len] == b"RichMedia" => Some("rich_media"),
-                    b'M' if &name_buf[..name_len] == b"Movie" => Some("rich_media"),
-                    b'U' if &name_buf[..name_len] == b"URI" => Some("external_uri"),
+                    b'M' if name_slice == b"Movie" => Some("rich_media"),
+                    b'P' if name_slice == b"PRC" => Some("rich_media"),
+                    b'U' => match name_slice {
+                        b"URI" => Some("external_uri"),
+                        b"U3D" => Some("rich_media"),
+                        _ => None,
+                    },
                     _ => None,
                 };
                 if let Some(key) = key_opt {
                     *counts.entry(key).or_insert(0) += 1;
-                    if had_escape {
+                    if had_escape && key != "open_action_dest" {
                         *obfuscated_names += 1;
                     }
                 }
             }
-            i = j.max(start);
+            let next = j.max(start);
+            state.prev_byte = chunk[next.saturating_sub(1)];
+            i = next;
             continue;
         }
 
-        // Detect suspicious UNC / remote file:// strings inside PDF literals
-        if cur == b'f' || cur == b'F' {
-            if i + 7 <= len && i + 7 > skip_ending_before && matches_ascii_ci(&chunk[i..], b"file://") {
-                let rest = &chunk[i + 7..(i + 32).min(len)];
-                let is_local = rest.is_empty()
-                    || rest[0] == b'/'
-                    || matches_ascii_ci(rest, b"localhost");
-                if !is_local {
-                    *unc_hits += 1;
-                }
-                i += 7;
-                continue;
-            }
-        } else if cur == b'\\' && i + 4 < len && chunk[i + 1] == b'\\' {
-            let next = chunk[i + 2];
-            if next.is_ascii_alphanumeric() && i + 4 > skip_ending_before {
-                let tail = &chunk[i + 2..(i + 48).min(len)];
-                if tail.contains(&b'\\') {
-                    *unc_hits += 1;
-                    i += 4;
-                    continue;
-                }
-            }
-        } else if cur == b'.' && i + 4 <= len && i + 4 > skip_ending_before {
-            // Fast first-char filter skips numeric decimal coordinates in PDF streams
-            let first = chunk[i + 1].to_ascii_lowercase();
-            let cand: Option<&[u8]> = match first {
-                b'e' => Some(b".exe"),
-                b'b' => Some(b".bat"),
-                b'c' => Some(b".cmd"),
-                b'p' => Some(b".ps1"),
-                b'v' => Some(b".vbs"),
-                b'h' => Some(b".hta"),
-                b's' => Some(b".scr"),
-                b'm' => Some(b".msi"),
-                b'd' => Some(b".dll"),
-                _ => None,
-            };
-            if let Some(ext) = cand {
-                if matches_ascii_ci(&chunk[i..], ext) {
-                    let after_ok = i + ext.len() == len || !chunk[i + ext.len()].is_ascii_alphanumeric();
-                    if after_ok {
-                        *risky_ext_hits += 1;
-                    }
-                }
-            }
-        }
-
+        state.prev_byte = cur;
         i += 1;
     }
+
+    i
 }
 
 fn find_trailing_bytes_after_eof(tail: &[u8]) -> (bool, u64) {
@@ -311,6 +1249,60 @@ fn build_report(input: ScanReportInput) -> PdfSecurityReport {
             c,
         );
     }
+    if let Some(&c) = counts.get("exploit_decode_parms") {
+        push(
+            "exploit_decode_parms",
+            "high",
+            "Suspicious Stream Predictor Parameters",
+            "Stream /DecodeParms specifies out-of-spec /Colors or /BitsPerComponent values associated with integer-overflow exploits.",
+            c,
+        );
+    }
+    if let Some(&c) = counts.get("filter_chain_bomb") {
+        push(
+            "filter_chain_bomb",
+            "high",
+            "Excessive Chained Stream Filters",
+            "Stream chains 5 or more compression filters, a pattern used in parser decompression bombs.",
+            c,
+        );
+    }
+    if let Some(&c) = counts.get("decompression_bomb") {
+        push(
+            "decompression_bomb",
+            "high",
+            "Decompression Bomb Suspected",
+            "Compressed object stream expanded more than 100x its raw size (>512 KiB), matching a zip-bomb DoS pattern.",
+            c,
+        );
+    }
+    if let Some(&c) = counts.get("nesting_bomb") {
+        push(
+            "nesting_bomb",
+            "high",
+            "Deeply Nested Structure (DoS Risk)",
+            "PDF dictionaries/arrays nest deeper than 96 levels, a pattern used to crash recursive parsers.",
+            c,
+        );
+    }
+    if let Some(&c) = counts.get("embedded_executable_payload") {
+        push(
+            "embedded_executable_payload",
+            "high",
+            "Embedded Executable / Script Payload",
+            "An embedded attachment stream contains executable binary or active script magic headers (PE/ELF/Mach-O/LNK/CAB/script).",
+            c,
+        );
+    }
+    if let Some(&c) = counts.get("dangerous_uri_scheme") {
+        push(
+            "dangerous_uri_scheme",
+            "high",
+            "Dangerous URI Scheme",
+            "Contains hyperlink URI using javascript:, vbscript:, data:text/html, or Windows protocol handlers (ms-msdt:, search-ms:).",
+            c,
+        );
+    }
     if unc_hits > 0 {
         push(
             "unc_or_file_uri",
@@ -384,6 +1376,15 @@ fn build_report(input: ScanReportInput) -> PdfSecurityReport {
             c,
         );
     }
+    if let Some(&c) = counts.get("objstm_overflow") {
+        push(
+            "objstm_overflow",
+            "warning",
+            "Unscanned Compressed Object Stream",
+            "One or more /ObjStm streams exceeded inflation limits or failed zlib decoding.",
+            c,
+        );
+    }
     if let Some(&c) = counts.get("embedded_file") {
         push(
             "embedded_file",
@@ -409,6 +1410,15 @@ fn build_report(input: ScanReportInput) -> PdfSecurityReport {
             "JBIG2 Image Stream",
             "Uses /JBIG2Decode compression, which has historically carried parser risks.",
             c,
+        );
+    }
+    if pdf_version.is_none() {
+        push(
+            "missing_header",
+            "warning",
+            "Missing %PDF- Header",
+            "File header does not start with a standard %PDF- version signature within the first 1 KB.",
+            1,
         );
     }
     if !has_eof {
@@ -445,6 +1455,33 @@ fn build_report(input: ScanReportInput) -> PdfSecurityReport {
             "info",
             "Interactive Form (/AcroForm)",
             "Document defines fillable PDF form fields.",
+            c,
+        );
+    }
+    if let Some(&c) = counts.get("open_action_dest") {
+        push(
+            "open_action_dest",
+            "info",
+            "Initial View Destination (/OpenAction)",
+            "Document opens to a specific page or zoom level (standard viewer destination array).",
+            c,
+        );
+    }
+    if let Some(&c) = counts.get("embedded_mathml") {
+        push(
+            "embedded_mathml",
+            "info",
+            "MathML Equation Supplements",
+            "Contains verified W3C MathML XML accessibility supplements (such as Microsoft Word equations). Folio does not execute attachments.",
+            c,
+        );
+    }
+    if let Some(&c) = counts.get("objstm_budget_capped") {
+        push(
+            "objstm_budget_capped",
+            "info",
+            "Large Object Stream Count Capped",
+            "Document exceeded the bounded /ObjStm scan budget; remaining streams were skipped for performance.",
             c,
         );
     }
@@ -504,14 +1541,17 @@ pub fn scan_pdf_bytes_security(bytes: &[u8]) -> PdfSecurityReport {
     let mut obfuscated_names = 0usize;
     let mut risky_ext_hits = 0usize;
     let mut unc_hits = 0usize;
-    scan_window_tokens(
+    let mut scan_state = TokenScanState::default();
+    let _ = scan_window_tokens(
         bytes,
-        0,
+        bytes.len(),
+        &mut scan_state,
         &mut counts,
         &mut obfuscated_names,
         &mut risky_ext_hits,
         &mut unc_hits,
     );
+    finalize_current_obj(&mut scan_state, &mut counts);
 
     build_report(ScanReportInput {
         counts,
@@ -561,33 +1601,52 @@ pub fn scan_pdf_file_security(path: &Path) -> Result<PdfSecurityReport, String> 
     let mut obfuscated_names = 0usize;
     let mut risky_ext_hits = 0usize;
     let mut unc_hits = 0usize;
+    let mut scan_state = TokenScanState::default();
     let mut window_buf = vec![0u8; SCAN_OVERLAP_BYTES + SCAN_CHUNK_BYTES];
-    let mut overlap_len = 0usize;
+    let mut buffered_len = 0usize;
     let mut scanned_bytes = 0u64;
     let cap = total_bytes.min(MAX_FULL_SCAN_BYTES);
 
-    while scanned_bytes < cap {
-        let to_read = ((cap - scanned_bytes) as usize).min(SCAN_CHUNK_BYTES);
-        let n = file
-            .read(&mut window_buf[overlap_len..overlap_len + to_read])
-            .map_err(|e| format!("Failed streaming PDF security scan: {}", e))?;
-        if n == 0 {
+    loop {
+        let space = window_buf.len().saturating_sub(buffered_len);
+        let remaining = cap.saturating_sub(scanned_bytes) as usize;
+        let to_read = space.min(remaining);
+        let n = if to_read > 0 {
+            file.read(&mut window_buf[buffered_len..buffered_len + to_read])
+                .map_err(|e| format!("Failed streaming PDF security scan: {}", e))?
+        } else {
+            0
+        };
+        buffered_len += n;
+        scanned_bytes += n as u64;
+        let is_final = n == 0 || scanned_bytes >= cap;
+        if buffered_len == 0 {
             break;
         }
-        let active_len = overlap_len + n;
-        scan_window_tokens(
-            &window_buf[..active_len],
-            overlap_len,
+        let process_until = if is_final {
+            buffered_len
+        } else {
+            buffered_len.saturating_sub(SCAN_OVERLAP_BYTES)
+        };
+        let consumed = scan_window_tokens(
+            &window_buf[..buffered_len],
+            process_until,
+            &mut scan_state,
             &mut counts,
             &mut obfuscated_names,
             &mut risky_ext_hits,
             &mut unc_hits,
         );
-        let keep = active_len.min(SCAN_OVERLAP_BYTES);
-        window_buf.copy_within(active_len - keep..active_len, 0);
-        overlap_len = keep;
-        scanned_bytes += n as u64;
+        let leftover = buffered_len.saturating_sub(consumed);
+        if leftover > 0 {
+            window_buf.copy_within(consumed..buffered_len, 0);
+        }
+        buffered_len = leftover;
+        if is_final && buffered_len == 0 {
+            break;
+        }
     }
+    finalize_current_obj(&mut scan_state, &mut counts);
 
     Ok(build_report(ScanReportInput {
         counts,
@@ -678,5 +1737,159 @@ mod tests {
         assert!(report.has_eof);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignores_binary_streams_prose_urls_and_benign_open_action_arrays() {
+        let mut pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /OpenAction [0 /Fit] /URI (https://example.com/JS/guide) >>\nendobj\n".to_vec();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Length 120 >>\nstream\n");
+        pdf.extend_from_slice(b"\\\\random123\\noise /JS /AA /J#61vaScript /Launch file://fake.host/x payload.exe\n");
+        pdf.extend_from_slice(b"endstream\nendobj\n");
+        pdf.extend_from_slice(b"3 0 obj\n<< >>\nstream\n(Executable (.exe) AB \\ CD)\nendstream\nendobj\n%%EOF\n");
+
+        let report = scan_pdf_bytes_security(&pdf);
+        assert_eq!(report.risk_level, "safe");
+        assert!(!report.findings.iter().any(|f| f.severity == "high" || f.severity == "warning"));
+        assert!(report.findings.iter().any(|f| f.code == "open_action_dest" && f.severity == "info"));
+    }
+
+    #[test]
+    fn scans_flate_compressed_objstm_and_flags_missing_header() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"1 0 << /S /JavaScript /JS (app.alert(1)) >>").unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let mut pdf = format!(
+            "%PDF-1.7\n2 0 obj\n<< /Type /ObjStm /Filter /FlateDecode /N 1 /First 4 /Length {} >>\nstream\n",
+            compressed.len()
+        )
+        .into_bytes();
+        pdf.extend_from_slice(&compressed);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+        let report = scan_pdf_bytes_security(&pdf);
+        assert_eq!(report.risk_level, "high");
+        assert!(report.findings.iter().any(|f| f.code == "javascript"));
+
+        let no_header = b"1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
+        let no_header_report = scan_pdf_bytes_security(no_header);
+        assert_eq!(no_header_report.risk_level, "caution");
+        assert!(no_header_report.findings.iter().any(|f| f.code == "missing_header"));
+    }
+
+    #[test]
+    fn allows_verified_word_mathml_supplements_but_flags_fake_or_mixed_attachments() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(
+            br#"<math xmlns="http://www.w3.org/1998/Math/MathML"><mi>x</mi></math>"#,
+        )
+        .unwrap();
+        let math_z = enc.finish().unwrap();
+
+        let mut clean = format!(
+            "%PDF-1.7\n1 0 obj\n<</Type/EmbeddedFile/Subtype/application#2Fmathml+xml/Filter/FlateDecode/Length {}>>\nstream\n",
+            math_z.len()
+        )
+        .into_bytes();
+        clean.extend_from_slice(&math_z);
+        clean.extend_from_slice(
+            b"\nendstream\nendobj\n2 0 obj\n<</Type/Filespec/F(equation-1.xml) /UF(equation-1.xml) /EF<</F 1 0 R>>/AFRelationship/Supplement>>\nendobj\n%%EOF\n",
+        );
+        let clean_report = scan_pdf_bytes_security(&clean);
+        assert_eq!(clean_report.risk_level, "safe");
+        assert!(clean_report
+            .findings
+            .iter()
+            .any(|f| f.code == "embedded_mathml" && f.severity == "info"));
+        assert!(!clean_report.findings.iter().any(|f| f.code == "embedded_file"));
+
+        let spoofed = b"%PDF-1.7\n1 0 obj\n<</Type/EmbeddedFile/Subtype/application#2Fmathml+xml/Length 4>>\nstream\nMZ\x90\x00\nendstream\nendobj\n%%EOF\n";
+        let spoof_report = scan_pdf_bytes_security(spoofed);
+        assert_eq!(spoof_report.risk_level, "high");
+        assert!(spoof_report
+            .findings
+            .iter()
+            .any(|f| f.code == "embedded_file" && f.severity == "warning"));
+        assert!(spoof_report
+            .findings
+            .iter()
+            .any(|f| f.code == "embedded_executable_payload" && f.severity == "high"));
+
+        let xxe = b"%PDF-1.7\n1 0 obj\n<</Type/EmbeddedFile/Subtype/application#2Fmathml+xml/Length 60>>\nstream\n<!DOCTYPE math [<!ENTITY x SYSTEM \"a\">]><math>&x;</math>\nendstream\nendobj\n%%EOF\n";
+        let xxe_report = scan_pdf_bytes_security(xxe);
+        assert_eq!(xxe_report.risk_level, "caution");
+        assert!(xxe_report.findings.iter().any(|f| f.code == "embedded_file"));
+    }
+
+    #[test]
+    fn catches_hex_encoded_uris_and_avoids_prose_false_positives() {
+        // Hex-encoded /URI (file://attacker/share) and javascript: URI scheme
+        let hex_attack = b"%PDF-1.7\n<< /URI <66696c653a2f2f61747461636b65722f78> >>\n%%EOF";
+        let hex_report = scan_pdf_bytes_security(hex_attack);
+        assert_eq!(hex_report.risk_level, "high");
+        assert!(hex_report.findings.iter().any(|f| f.code == "unc_or_file_uri"));
+
+        let js_uri = b"%PDF-1.7\n<< /URI (javascript:alert(1)) >>\n%%EOF";
+        let js_uri_report = scan_pdf_bytes_security(js_uri);
+        assert_eq!(js_uri_report.risk_level, "high");
+        assert!(js_uri_report.findings.iter().any(|f| f.code == "dangerous_uri_scheme"));
+
+        let hex_js_uri = b"%PDF-1.7\n<< /URI <6a6176617363726970743a616c657274283129> >>\n%%EOF";
+        assert!(scan_pdf_bytes_security(hex_js_uri)
+            .findings
+            .iter()
+            .any(|f| f.code == "dangerous_uri_scheme"));
+
+        // Benign LaTeX line breaks + prose mentioning .exe alongside an unrelated embedded file
+        let clean_book = b"%PDF-1.7\n1 0 obj\n<< /Title (a\\\\row\\\\col and notepad.exe guide file://example.com) /Type /EmbeddedFile >>\nendobj\n%%EOF";
+        let clean_report = scan_pdf_bytes_security(clean_book);
+        assert!(!clean_report.findings.iter().any(|f| f.severity == "high"));
+        assert!(!clean_report.findings.iter().any(|f| f.code == "unc_or_file_uri"));
+        assert!(!clean_report.findings.iter().any(|f| f.code == "risky_embedded_ext"));
+
+        // Shell shebang polyglot
+        let polyglot = b"#!/bin/sh\n%PDF-1.7\n%%EOF";
+        let poly_report = scan_pdf_bytes_security(polyglot);
+        assert_eq!(poly_report.risk_level, "high");
+        assert!(poly_report.findings.iter().any(|f| f.code == "polyglot_prefix"));
+
+        // Dictionary nesting depth bomb (>96 levels)
+        let mut bomb = b"%PDF-1.7\n1 0 obj\n".to_vec();
+        for _ in 0..100 {
+            bomb.extend_from_slice(b"<< ");
+        }
+        for _ in 0..100 {
+            bomb.extend_from_slice(b">> ");
+        }
+        bomb.extend_from_slice(b"\nendobj\n%%EOF");
+        let bomb_report = scan_pdf_bytes_security(&bomb);
+        assert_eq!(bomb_report.risk_level, "high");
+        assert!(bomb_report.findings.iter().any(|f| f.code == "nesting_bomb"));
+
+        // Decompression bomb (>100x ratio, >=512 KiB inflated)
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let mut zenc = ZlibEncoder::new(Vec::new(), Compression::best());
+        zenc.write_all(&vec![b'A'; 600 * 1024]).unwrap();
+        let zbytes = zenc.finish().unwrap();
+        let mut zbomb = format!(
+            "%PDF-1.7\n2 0 obj\n<< /Type /ObjStm /Filter /FlateDecode /Length {} >>\nstream\n",
+            zbytes.len()
+        )
+        .into_bytes();
+        zbomb.extend_from_slice(&zbytes);
+        zbomb.extend_from_slice(b"\nendstream\nendobj\n%%EOF");
+        let zbomb_report = scan_pdf_bytes_security(&zbomb);
+        assert_eq!(zbomb_report.risk_level, "high");
+        assert!(zbomb_report.findings.iter().any(|f| f.code == "decompression_bomb"));
     }
 }

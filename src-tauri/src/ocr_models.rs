@@ -444,6 +444,22 @@ pub fn compute_file_sha256_hex(path: &Path) -> Result<String, String> {
     Ok(hex)
 }
 
+pub fn validate_custom_model_dir(raw: &str) -> Result<PathBuf, String> {
+    let custom = PathBuf::from(raw.trim());
+    if custom.to_string_lossy().starts_with("\\\\")
+        || custom.to_string_lossy().starts_with("//")
+    {
+        return Err("Network/UNC model directories are not supported".to_string());
+    }
+    if custom
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Custom model directory cannot contain parent traversal (..)".to_string());
+    }
+    Ok(custom)
+}
+
 pub fn resolve_model_dir(
     app: &AppHandle,
     model_id: &str,
@@ -451,12 +467,7 @@ pub fn resolve_model_dir(
 ) -> Result<PathBuf, String> {
     validate_model_id(model_id)?;
     if let Some(raw) = custom_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        let custom = PathBuf::from(raw);
-        if custom.to_string_lossy().starts_with("\\\\") || custom.to_string_lossy().starts_with("//")
-        {
-            return Err("Network/UNC model directories are not supported".to_string());
-        }
-        return Ok(custom);
+        return validate_custom_model_dir(raw);
     }
     let base = app
         .path()
@@ -666,6 +677,7 @@ pub async fn download_ocr_model(
         fs::create_dir_all(&dir).map_err(|e| format!("Failed to create model dir: {}", e))?;
 
         let agent = ureq::AgentBuilder::new()
+            .redirects(5)
             .timeout_connect(Duration::from_secs(20))
             .timeout_read(Duration::from_secs(60))
             .build();
@@ -676,6 +688,12 @@ pub async fn download_ocr_model(
 
         for (idx, file_spec) in spec.files.iter().enumerate() {
             validate_model_filename(&file_spec.name)?;
+            if !file_spec.url.starts_with("https://") {
+                return Err(format!(
+                    "Refusing non-HTTPS model download URL for {}",
+                    file_spec.name
+                ));
+            }
             let target_path = dir.join(&file_spec.name);
 
             // Skip already-valid files cleanly so interrupted downloads can resume
@@ -753,6 +771,18 @@ pub async fn download_ocr_model(
                     Err(e) => return Err(format!("Failed downloading {}: {}", file_spec.name, e)),
                 };
 
+                if !resp.get_url().starts_with("https://") {
+                    return Err(format!(
+                        "Refusing redirected non-HTTPS download URL for {}",
+                        file_spec.name
+                    ));
+                }
+
+                let hard_file_cap = file_spec
+                    .expected_bytes
+                    .saturating_add(16 * 1024 * 1024)
+                    .max(16 * 1024 * 1024);
+
                 let is_partial = resp.status() == 206 && existing_bytes > 0;
                 let resp_len = resp
                     .header("Content-Length")
@@ -829,9 +859,18 @@ pub async fn download_ocr_model(
                     if n == 0 {
                         break;
                     }
+                    let next_written = file_written.saturating_add(n as u64);
+                    if next_written > hard_file_cap {
+                        drop(out);
+                        let _ = fs::remove_file(&part_path);
+                        return Err(format!(
+                            "Download for {} exceeded expected safety size limit",
+                            file_spec.name
+                        ));
+                    }
                     out.write_all(&buf[..n])
                         .map_err(|e| format!("Disk write failed for {}: {}", file_spec.name, e))?;
-                    file_written = file_written.saturating_add(n as u64);
+                    file_written = next_written;
 
                     if file_written.saturating_sub(last_emitted) >= 262_144
                         || file_written == content_len
@@ -1044,5 +1083,13 @@ mod tests {
         assert!(dir.join("user-notes.txt").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_custom_model_dir_rejects_unc_and_parent_traversal() {
+        assert!(validate_custom_model_dir("\\\\server\\share\\models").is_err());
+        assert!(validate_custom_model_dir("//server/share/models").is_err());
+        assert!(validate_custom_model_dir("/tmp/models/../escape").is_err());
+        assert!(validate_custom_model_dir("/opt/folio/models").is_ok());
     }
 }

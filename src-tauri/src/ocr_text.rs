@@ -1,15 +1,15 @@
 use crate::ocr_engine::{
-    build_ort_session, decode_base64_str, resolve_runtime_library, with_ort_env,
+    build_ort_session, decode_base64_str, read_bounded_response_string, resolve_runtime_library,
+    validate_endpoint_url, with_ort_env,
 };
 use crate::ocr_models::{get_model_spec, resolve_model_dir};
 use ort::session::Session;
 use ort::value::Tensor;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 
@@ -18,6 +18,7 @@ const DET_BIN_THRESH: f32 = 0.30;
 const DET_BOX_THRESH: f32 = 0.45;
 const DEFAULT_REC_HEIGHT: usize = 32;
 const MAX_REC_WIDTH: usize = 2048;
+const TEXT_OCR_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,8 +49,75 @@ struct LoadedTextOcr {
     dict: Vec<String>,
 }
 
+#[derive(Default)]
+struct TextOcrInner {
+    loaded: Option<LoadedTextOcr>,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct TextIdleWatcherState {
+    generation: u64,
+    watcher_running: bool,
+}
+
 #[derive(Clone, Default)]
-pub struct OcrTextEngineState(Arc<Mutex<Option<LoadedTextOcr>>>);
+pub struct OcrTextEngineState {
+    inner: Arc<Mutex<TextOcrInner>>,
+    idle: Arc<(Mutex<TextIdleWatcherState>, Condvar)>,
+}
+
+impl OcrTextEngineState {
+    fn schedule_idle_unload(&self, generation: u64) {
+        let (lock, cvar) = &*self.idle;
+        let should_spawn = {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.generation = generation;
+            if st.watcher_running {
+                cvar.notify_one();
+                false
+            } else {
+                st.watcher_running = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        let idle = Arc::clone(&self.idle);
+        std::thread::spawn(move || {
+            let (lock, cvar) = &*idle;
+            loop {
+                let target_gen = {
+                    let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.generation
+                };
+                let timed_out = {
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let (guard, wait_res) = cvar
+                        .wait_timeout_while(guard, TEXT_OCR_IDLE_TIMEOUT, |st| {
+                            st.generation == target_gen
+                        })
+                        .unwrap_or_else(|e| e.into_inner());
+                    wait_res.timed_out() && guard.generation == target_gen
+                };
+                if timed_out {
+                    if let Ok(mut eng) = inner.try_lock() {
+                        if eng.generation == target_gen {
+                            eng.loaded = None;
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if st.generation == target_gen {
+                                st.watcher_running = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PixelBox {
@@ -87,24 +155,7 @@ pub fn rgba_to_rgb_white_bg(rgba: &[u8], width: usize, height: usize) -> Result<
         ));
     }
 
-    let hw = width * height;
-    let mut rgb = vec![255u8; hw * 3];
-    for i in 0..hw {
-        let s = i * 4;
-        let d = i * 3;
-        let a = rgba[s + 3];
-        if a == 255 {
-            rgb[d] = rgba[s];
-            rgb[d + 1] = rgba[s + 1];
-            rgb[d + 2] = rgba[s + 2];
-        } else if a > 0 {
-            let af = a as f32 / 255.0;
-            rgb[d] = ((rgba[s] as f32) * af + 255.0 * (1.0 - af)).round() as u8;
-            rgb[d + 1] = ((rgba[s + 1] as f32) * af + 255.0 * (1.0 - af)).round() as u8;
-            rgb[d + 2] = ((rgba[s + 2] as f32) * af + 255.0 * (1.0 - af)).round() as u8;
-        }
-    }
-    Ok(rgb)
+    Ok(crate::simd_pixels::rgba_to_rgb_white_bg_fast(rgba, width * height))
 }
 
 /// Applies gentle percentile contrast stretching on luminance so shadowed or low-contrast
@@ -150,6 +201,167 @@ pub fn enhance_book_contrast(rgb: &mut [u8]) {
     }
 }
 
+/// Flattens uneven book-photo illumination / shadows in O(W*H) using an integral-image
+/// local background estimate, then applies gentle percentile contrast stretching.
+pub fn normalize_book_illumination(rgb: &mut [u8], width: usize, height: usize) {
+    let px_count = width.saturating_mul(height);
+    if width < 8 || height < 8 || rgb.len() != px_count * 3 {
+        enhance_book_contrast(rgb);
+        return;
+    }
+
+    let stride = width + 1;
+    let mut integral = vec![0u64; stride * (height + 1)];
+    for y in 0..height {
+        let mut row_sum = 0u64;
+        let row_off = y * width * 3;
+        let prev_i = y * stride;
+        let cur_i = (y + 1) * stride;
+        for x in 0..width {
+            let idx = row_off + x * 3;
+            let luma = (77u64 * rgb[idx] as u64
+                + 150u64 * rgb[idx + 1] as u64
+                + 29u64 * rgb[idx + 2] as u64)
+                >> 8;
+            row_sum += luma;
+            integral[cur_i + x + 1] = integral[prev_i + x + 1] + row_sum;
+        }
+    }
+
+    let radius = (width.min(height) / 24).clamp(12, 48);
+    let mut min_bg = 255.0f32;
+    let mut max_bg = 0.0f32;
+    // Sample local means on a coarse grid to detect uneven shadows without extra cost
+    let step_y = (height / 16).max(1);
+    let step_x = (width / 16).max(1);
+    for y in (0..height).step_by(step_y) {
+        let y0 = y.saturating_sub(radius);
+        let y1 = (y + radius + 1).min(height);
+        for x in (0..width).step_by(step_x) {
+            let x0 = x.saturating_sub(radius);
+            let x1 = (x + radius + 1).min(width);
+            let sum = integral[y1 * stride + x1] + integral[y0 * stride + x0]
+                - integral[y0 * stride + x1]
+                - integral[y1 * stride + x0];
+            let area = ((x1 - x0) * (y1 - y0)).max(1) as f32;
+            let mean = sum as f32 / area;
+            if mean < min_bg {
+                min_bg = mean;
+            }
+            if mean > max_bg {
+                max_bg = mean;
+            }
+        }
+    }
+
+    // Only divide out background when significant shading gradient exists across the page
+    if max_bg - min_bg >= 28.0 && max_bg > 60.0 {
+        for y in 0..height {
+            let y0 = y.saturating_sub(radius);
+            let y1 = (y + radius + 1).min(height);
+            let row_off = y * width * 3;
+            for x in 0..width {
+                let x0 = x.saturating_sub(radius);
+                let x1 = (x + radius + 1).min(width);
+                let sum = integral[y1 * stride + x1] + integral[y0 * stride + x0]
+                    - integral[y0 * stride + x1]
+                    - integral[y1 * stride + x0];
+                let area = ((x1 - x0) * (y1 - y0)).max(1) as f32;
+                let bg = (sum as f32 / area).max(40.0);
+                // Blend 85% local normalization to flatten shadows while preserving crisp ink contrast
+                let norm_scale = (240.0 / bg).clamp(0.65, 2.2);
+                let gain = 0.15 + 0.85 * norm_scale;
+                let idx = row_off + x * 3;
+                rgb[idx] = ((rgb[idx] as f32 * gain).round()).clamp(0.0, 255.0) as u8;
+                rgb[idx + 1] = ((rgb[idx + 1] as f32 * gain).round()).clamp(0.0, 255.0) as u8;
+                rgb[idx + 2] = ((rgb[idx + 2] as f32 * gain).round()).clamp(0.0, 255.0) as u8;
+            }
+        }
+        return;
+    }
+
+    enhance_book_contrast(rgb);
+}
+
+fn resize_rgb_area_average(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<u8> {
+    // Two-pass separable box/area averaging avoids aliasing thin strokes when downscaling > 1.5x
+    let mut mid = vec![0f32; dst_w * src_h * 3];
+    let sx = src_w as f32 / dst_w as f32;
+    for y in 0..src_h {
+        let s_row = y * src_w * 3;
+        let m_row = y * dst_w * 3;
+        for dx in 0..dst_w {
+            let x_start = dx as f32 * sx;
+            let x_end = ((dx + 1) as f32 * sx).min(src_w as f32);
+            let i0 = x_start.floor() as usize;
+            let i1 = x_end.ceil().min(src_w as f32) as usize;
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            let mut w_sum = 0.0f32;
+            for ix in i0..i1 {
+                let left = (ix as f32).max(x_start);
+                let right = ((ix + 1) as f32).min(x_end);
+                let w = (right - left).max(0.0);
+                if w <= 0.0 {
+                    continue;
+                }
+                let p = s_row + ix * 3;
+                r += src[p] as f32 * w;
+                g += src[p + 1] as f32 * w;
+                b += src[p + 2] as f32 * w;
+                w_sum += w;
+            }
+            let inv = if w_sum > 0.0 { 1.0 / w_sum } else { 0.0 };
+            let o = m_row + dx * 3;
+            mid[o] = r * inv;
+            mid[o + 1] = g * inv;
+            mid[o + 2] = b * inv;
+        }
+    }
+
+    let mut dst = vec![255u8; dst_w * dst_h * 3];
+    let sy = src_h as f32 / dst_h as f32;
+    for dy in 0..dst_h {
+        let y_start = dy as f32 * sy;
+        let y_end = ((dy + 1) as f32 * sy).min(src_h as f32);
+        let j0 = y_start.floor() as usize;
+        let j1 = y_end.ceil().min(src_h as f32) as usize;
+        let d_row = dy * dst_w * 3;
+        for dx in 0..dst_w {
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            let mut w_sum = 0.0f32;
+            for iy in j0..j1 {
+                let top = (iy as f32).max(y_start);
+                let bot = ((iy + 1) as f32).min(y_end);
+                let w = (bot - top).max(0.0);
+                if w <= 0.0 {
+                    continue;
+                }
+                let p = (iy * dst_w + dx) * 3;
+                r += mid[p] * w;
+                g += mid[p + 1] * w;
+                b += mid[p + 2] * w;
+                w_sum += w;
+            }
+            let inv = if w_sum > 0.0 { 1.0 / w_sum } else { 0.0 };
+            let o = d_row + dx * 3;
+            dst[o] = (r * inv).round().clamp(0.0, 255.0) as u8;
+            dst[o + 1] = (g * inv).round().clamp(0.0, 255.0) as u8;
+            dst[o + 2] = (b * inv).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    dst
+}
+
 pub fn resize_rgb_bilinear(
     src: &[u8],
     src_w: usize,
@@ -164,9 +376,13 @@ pub fn resize_rgb_bilinear(
         return src.to_vec();
     }
 
-    let mut dst = vec![255u8; dst_w * dst_h * 3];
     let scale_x = (src_w as f32) / (dst_w as f32);
     let scale_y = (src_h as f32) / (dst_h as f32);
+    if scale_x > 1.5 || scale_y > 1.5 {
+        return resize_rgb_area_average(src, src_w, src_h, dst_w, dst_h);
+    }
+
+    let mut dst = vec![255u8; dst_w * dst_h * 3];
 
     for y in 0..dst_h {
         let sy = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (src_h - 1) as f32);
@@ -216,25 +432,9 @@ fn preprocess_det_input(rgb: &[u8], src_w: usize, src_h: usize) -> DetPreprocess
 
     const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
     const STD: [f32; 3] = [0.229, 0.224, 0.225];
-    let hw = det_w * det_h;
-    let mut nchw = vec![0.0f32; 3 * hw];
-
-    // Fill white background normalization for padded border
-    for ch in 0..3 {
-        let white_val = (1.0 - MEAN[ch]) / STD[ch];
-        let start = ch * hw;
-        nchw[start..start + hw].fill(white_val);
-    }
-
-    for y in 0..content_h {
-        for x in 0..content_w {
-            let s = (y * content_w + x) * 3;
-            let p = y * det_w + x;
-            for ch in 0..3 {
-                nchw[ch * hw + p] = (resized[s + ch] as f32 / 255.0 - MEAN[ch]) / STD[ch];
-            }
-        }
-    }
+    let nchw = crate::simd_pixels::normalize_rgb_to_nchw_f32(
+        &resized, content_w, content_h, det_w, det_h, MEAN, STD,
+    );
 
     DetPreprocessed {
         nchw,
@@ -258,19 +458,23 @@ pub fn extract_text_boxes(
 
     let lim_w = content_w.min(map_w);
     let lim_h = content_h.min(map_h);
-    let mut visited = vec![false; map_w * map_h];
-    let mut queue = VecDeque::new();
+    let mut visited = vec![0u8; map_w * map_h];
+    let mut stack: Vec<u32> = Vec::new();
     let mut boxes = Vec::new();
+    if map_w.saturating_mul(map_h) > u32::MAX as usize {
+        return Vec::new();
+    }
 
     for sy in 0..lim_h {
         for sx in 0..lim_w {
             let start_idx = sy * map_w + sx;
-            if visited[start_idx] || prob_map[start_idx] < DET_BIN_THRESH {
+            if visited[start_idx] != 0 || prob_map[start_idx] < DET_BIN_THRESH {
                 continue;
             }
 
-            visited[start_idx] = true;
-            queue.push_back((sx, sy));
+            visited[start_idx] = 1;
+            stack.clear();
+            stack.push(start_idx as u32);
 
             let mut min_x = sx;
             let mut max_x = sx;
@@ -279,29 +483,51 @@ pub fn extract_text_boxes(
             let mut prob_sum = 0.0f32;
             let mut count = 0usize;
 
-            while let Some((x, y)) = queue.pop_front() {
-                let idx = y * map_w + x;
+            while let Some(idx_u32) = stack.pop() {
+                let idx = idx_u32 as usize;
+                let y = idx / map_w;
+                let x = idx - y * map_w;
                 prob_sum += prob_map[idx];
                 count += 1;
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
 
-                let neighbors = [
-                    (x.wrapping_sub(1), y, x > 0),
-                    (x + 1, y, x + 1 < lim_w),
-                    (x, y.wrapping_sub(1), y > 0),
-                    (x, y + 1, y + 1 < lim_h),
-                ];
-                for (nx, ny, ok) in neighbors {
-                    if !ok {
-                        continue;
+                if x > 0 {
+                    let nidx = idx - 1;
+                    if visited[nidx] == 0 && prob_map[nidx] >= DET_BIN_THRESH {
+                        visited[nidx] = 1;
+                        stack.push(nidx as u32);
                     }
-                    let nidx = ny * map_w + nx;
-                    if !visited[nidx] && prob_map[nidx] >= DET_BIN_THRESH {
-                        visited[nidx] = true;
-                        queue.push_back((nx, ny));
+                }
+                if x + 1 < lim_w {
+                    let nidx = idx + 1;
+                    if visited[nidx] == 0 && prob_map[nidx] >= DET_BIN_THRESH {
+                        visited[nidx] = 1;
+                        stack.push(nidx as u32);
+                    }
+                }
+                if y > 0 {
+                    let nidx = idx - map_w;
+                    if visited[nidx] == 0 && prob_map[nidx] >= DET_BIN_THRESH {
+                        visited[nidx] = 1;
+                        stack.push(nidx as u32);
+                    }
+                }
+                if y + 1 < lim_h {
+                    let nidx = idx + map_w;
+                    if visited[nidx] == 0 && prob_map[nidx] >= DET_BIN_THRESH {
+                        visited[nidx] = 1;
+                        stack.push(nidx as u32);
                     }
                 }
             }
@@ -331,21 +557,40 @@ pub fn extract_text_boxes(
 }
 
 pub fn sort_boxes_reading_order(boxes: &mut [PixelBox]) {
-    boxes.sort_by(|a, b| a.y0.cmp(&b.y0).then(a.x0.cmp(&b.x0)));
     if boxes.len() <= 1 {
         return;
     }
+    boxes.sort_by(|a, b| a.center_y().total_cmp(&b.center_y()).then(a.x0.cmp(&b.x0)));
 
-    // Bubble/swap adjacent items sharing the same visual line left-to-right
-    for i in 0..boxes.len() {
-        for j in (i + 1)..boxes.len() {
-            let min_h = boxes[i].height().min(boxes[j].height()).max(1) as f32;
-            let same_line = (boxes[i].center_y() - boxes[j].center_y()).abs() < min_h * 0.55;
-            if same_line && boxes[j].x0 < boxes[i].x0 {
-                boxes.swap(i, j);
-            }
+    let mut ordered = Vec::with_capacity(boxes.len());
+    let mut line_start = 0usize;
+    let mut line_y_sum = boxes[0].center_y();
+    let mut line_min_h = boxes[0].height().max(1) as f32;
+
+    for i in 1..boxes.len() {
+        let line_len = (i - line_start) as f32;
+        let line_mean_y = line_y_sum / line_len;
+        let cur_h = boxes[i].height().max(1) as f32;
+        let tol = line_min_h.min(cur_h) * 0.55;
+
+        if (boxes[i].center_y() - line_mean_y).abs() < tol {
+            line_y_sum += boxes[i].center_y();
+            line_min_h = line_min_h.min(cur_h);
+        } else {
+            let line = &mut boxes[line_start..i];
+            line.sort_by_key(|b| b.x0);
+            ordered.extend_from_slice(line);
+
+            line_start = i;
+            line_y_sum = boxes[i].center_y();
+            line_min_h = cur_h;
         }
     }
+
+    let tail = &mut boxes[line_start..];
+    tail.sort_by_key(|b| b.x0);
+    ordered.extend_from_slice(tail);
+    boxes.copy_from_slice(&ordered);
 }
 
 fn preprocess_rec_crop(
@@ -461,14 +706,12 @@ fn detect_rec_input_height(rec: &Session) -> usize {
 }
 
 fn run_endpoint_page_ocr(endpoint_url: &str, png_base64: &str) -> Result<PageTextOcrResult, String> {
-    let trimmed = endpoint_url.trim().trim_end_matches('/');
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-        return Err("Endpoint URL must start with http:// or https://".to_string());
-    }
+    let url = validate_endpoint_url(endpoint_url)?;
     let started = Instant::now();
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(45))
+        .redirects(0)
         .build();
     let payload = serde_json::json!({
         "image": format!("data:image/png;base64,{}", png_base64),
@@ -476,13 +719,11 @@ fn run_endpoint_page_ocr(endpoint_url: &str, png_base64: &str) -> Result<PageTex
     });
     let body_json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     let resp = agent
-        .post(trimmed)
+        .post(&url)
         .set("Content-Type", "application/json")
         .send_string(&body_json)
         .map_err(|e| format!("Local OCR endpoint error: {}", e))?;
-    let body = resp
-        .into_string()
-        .map_err(|e| format!("Failed reading endpoint response: {}", e))?;
+    let body = read_bounded_response_string(resp)?;
 
     let mut plain_text = body.trim().to_string();
     let mut spans = Vec::new();
@@ -541,11 +782,13 @@ fn run_ppocr_inference(
     height: usize,
 ) -> Result<(Vec<TextOcrSpan>, String), String> {
     let mut rgb = rgba_to_rgb_white_bg(rgba, width, height)?;
-    enhance_book_contrast(&mut rgb);
+    normalize_book_illumination(&mut rgb, width, height);
     let det_prep = preprocess_det_input(&rgb, width, height);
 
-    let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
-    let needs_reload = match guard.as_ref() {
+    let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    guard.generation = guard.generation.wrapping_add(1);
+    let current_gen = guard.generation;
+    let needs_reload = match guard.loaded.as_ref() {
         Some(loaded) => loaded.model_dir != model_dir || loaded.runtime_path != runtime_path,
         None => true,
     };
@@ -557,7 +800,7 @@ fn run_ppocr_inference(
             let dict = load_ppocr_dict(&model_dir.join("dict.txt"))?;
             Ok((det, rec, rec_height, dict))
         })?;
-        *guard = Some(LoadedTextOcr {
+        guard.loaded = Some(LoadedTextOcr {
             model_dir: model_dir.to_path_buf(),
             runtime_path: runtime_path.to_path_buf(),
             det,
@@ -567,7 +810,7 @@ fn run_ppocr_inference(
         });
     }
 
-    let loaded = guard.as_mut().expect("loaded text ocr present");
+    let loaded = guard.loaded.as_mut().expect("loaded text ocr present");
     let det_input_name = loaded
         .det
         .inputs()
@@ -680,6 +923,8 @@ fn run_ppocr_inference(
         lines.push(current_line);
     }
 
+    drop(guard);
+    state.schedule_idle_unload(current_gen);
     Ok((spans, lines.join("\n")))
 }
 
@@ -821,5 +1066,76 @@ mod tests {
         enhance_book_contrast(&mut rgb);
         assert!(rgb[0] < 30);
         assert!(rgb[150 * 3] > 230);
+    }
+
+    #[test]
+    fn sort_boxes_reading_order_handles_mixed_heights_and_dense_pages() {
+        let mut mixed = vec![
+            PixelBox { x0: 80, y0: 12, x1: 120, y1: 28, score: 0.9 },
+            PixelBox { x0: 10, y0: 10, x1: 50, y1: 30, score: 0.9 },
+            PixelBox { x0: 45, y0: 14, x1: 70, y1: 26, score: 0.9 },
+            PixelBox { x0: 15, y0: 60, x1: 60, y1: 78, score: 0.9 },
+        ];
+        sort_boxes_reading_order(&mut mixed);
+        let xs: Vec<usize> = mixed.iter().map(|b| b.x0).collect();
+        assert_eq!(xs, vec![10, 45, 80, 15]);
+
+        let mut dense = Vec::with_capacity(500);
+        for row in (0..50).rev() {
+            for col in (0..10).rev() {
+                dense.push(PixelBox {
+                    x0: col * 80 + 5,
+                    y0: row * 24,
+                    x1: col * 80 + 60,
+                    y1: row * 24 + 14,
+                    score: 0.9,
+                });
+            }
+        }
+        sort_boxes_reading_order(&mut dense);
+        assert_eq!(dense.len(), 500);
+        assert_eq!((dense[0].y0, dense[0].x0), (0, 5));
+        assert_eq!((dense[9].y0, dense[9].x0), (0, 725));
+        assert_eq!((dense[499].y0, dense[499].x0), (49 * 24, 725));
+    }
+
+    #[test]
+    fn normalize_book_illumination_and_area_downscale_preserve_thin_strokes() {
+        // Synthetic shadowed page: bright left (240), shadowed right (110) with dark strokes on both halves
+        let (w, h) = (96usize, 64usize);
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let bg = if x < w / 2 { 240u8 } else { 110u8 };
+                let is_ink = (x == 16 || x == 76) && (12..52).contains(&y);
+                let val = if is_ink {
+                    if x < w / 2 { 40u8 } else { 20u8 }
+                } else {
+                    bg
+                };
+                let i = (y * w + x) * 3;
+                rgb[i] = val;
+                rgb[i + 1] = val;
+                rgb[i + 2] = val;
+            }
+        }
+        normalize_book_illumination(&mut rgb, w, h);
+        let right_bg = rgb[(32 * w + 64) * 3];
+        let right_ink = rgb[(32 * w + 76) * 3];
+        assert!(right_bg > 180, "expected shadowed background lifted, got {}", right_bg);
+        assert!(right_ink + 80 < right_bg, "expected crisp contrast between ink and bg");
+
+        // Downscaling a 1-px vertical black line by 4x with area average must not drop the stroke
+        let (sw, sh) = (64usize, 64usize);
+        let mut line = vec![255u8; sw * sh * 3];
+        for y in 0..sh {
+            let p = (y * sw + 18) * 3;
+            line[p] = 0;
+            line[p + 1] = 0;
+            line[p + 2] = 0;
+        }
+        let down = resize_rgb_bilinear(&line, sw, sh, 16, 16);
+        let col_idx = (8 * 16 + 4) * 3;
+        assert!(down[col_idx] < 240, "expected area-average downscale to preserve thin stroke");
     }
 }

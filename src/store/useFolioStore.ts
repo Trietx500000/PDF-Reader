@@ -33,10 +33,12 @@ import {
   awaitPendingStorageWrites,
   createEmptySidecar,
   deleteDocumentCompletely,
+  evictSidecarSnapshotCache,
   loadAllDocumentMetas,
   loadCollections,
   loadPreferences,
   loadSidecar,
+  pruneUnusedBlobUrls,
   saveCollections,
   saveDocumentMeta,
   savePreferences,
@@ -44,7 +46,39 @@ import {
   sortLibraryDocs,
 } from '@/lib/storage';
 import { pdfEngine } from '@/lib/pdfEngine';
-import { scanDocumentSecurity, type PdfSecurityReport } from '@/lib/pdfSecurityScan';
+import {
+  clearCachedSecurityReport,
+  scanDocumentSecurity,
+  type PdfSecurityReport,
+} from '@/lib/pdfSecurityScan';
+
+function collectActiveAssetUrls(state: {
+  library: FolioDocumentMeta[];
+  sidecars: Record<string, DocumentSidecar>;
+  history: Record<string, SidecarHistory>;
+}): string[] {
+  const urls: string[] = [];
+  for (const doc of state.library) {
+    if (doc.thumbnailDataUrl) urls.push(doc.thumbnailDataUrl);
+  }
+  const collectSidecar = (sc: DocumentSidecar | undefined) => {
+    if (!sc) return;
+    for (const im of sc.images) {
+      if (im.dataUrl) urls.push(im.dataUrl);
+    }
+    for (const fp of sc.formulaPeeks) {
+      if (fp.dataUrl) urls.push(fp.dataUrl);
+    }
+  };
+  for (const sc of Object.values(state.sidecars)) {
+    collectSidecar(sc);
+  }
+  for (const h of Object.values(state.history)) {
+    for (const sc of h.past) collectSidecar(sc);
+    for (const sc of h.future) collectSidecar(sc);
+  }
+  return urls;
+}
 
 const MAX_HISTORY = 40;
 
@@ -107,6 +141,8 @@ interface FolioState {
   screenshotDraft: ScreenshotDraft | null;
   securityReports: Record<string, PdfSecurityReport>;
   dismissedSecurityBanners: Record<string, boolean>;
+  quarantinedDocs: Record<string, boolean>;
+  safeModeDocs: Record<string, boolean>;
   selectedTextBoxId: string | null;
   selectedElement: SelectedElement | null;
   draftTextSnapshots: Record<string, DocumentSidecar>;
@@ -233,6 +269,8 @@ interface FolioState {
   setScreenshotMode: (active: boolean) => void;
   setScreenshotDraft: (draft: ScreenshotDraft | null) => void;
   dismissSecurityBanner: (docHash: string) => void;
+  approveSafeViewOpen: (docHash: string) => Promise<void>;
+  rejectQuarantinedDocument: (docHash: string) => Promise<void>;
   setSelectedTextBoxId: (id: string | null) => void;
   setSelectedElement: (el: SelectedElement | null) => void;
   setPendingSearchJump: (jump: { docHash: string; pageNum: number; query: string } | null) => void;
@@ -291,6 +329,14 @@ export async function flushPendingSaves(): Promise<void> {
   await awaitPendingStorageWrites();
 }
 
+let deskIdleEvictTimer: ReturnType<typeof setTimeout> | null = null;
+function cancelDeskIdleEvict() {
+  if (deskIdleEvictTimer) {
+    clearTimeout(deskIdleEvictTimer);
+    deskIdleEvictTimer = null;
+  }
+}
+
 export const useFolioStore = create<FolioState>((set, get) => ({
   initialized: false,
   screen: 'desk',
@@ -326,6 +372,8 @@ export const useFolioStore = create<FolioState>((set, get) => ({
   screenshotDraft: null,
   securityReports: {},
   dismissedSecurityBanners: {},
+  quarantinedDocs: {},
+  safeModeDocs: {},
   selectedTextBoxId: null,
   selectedElement: null,
   draftTextSnapshots: {},
@@ -509,6 +557,11 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       delete nextHistory[docHash];
       const nextReports = { ...s.securityReports };
       delete nextReports[docHash];
+      const nextQuarantined = { ...s.quarantinedDocs };
+      delete nextQuarantined[docHash];
+      const nextSafeMode = { ...s.safeModeDocs };
+      delete nextSafeMode[docHash];
+      clearCachedSecurityReport(docHash);
       return {
         library: s.library.filter((d) => d.docHash !== docHash),
         openTabs,
@@ -516,25 +569,35 @@ export const useFolioStore = create<FolioState>((set, get) => ({
         sidecars: nextSidecars,
         history: nextHistory,
         securityReports: nextReports,
+        quarantinedDocs: nextQuarantined,
+        safeModeDocs: nextSafeMode,
         screen: activeDocHash ? s.screen : 'desk',
       };
     });
+    pruneUnusedBlobUrls(collectActiveAssetUrls(get()));
   },
 
   openDocument: async (docHash, targetPage) => {
     const reqId = ++openRequestSeq;
     const state = get();
     const meta = state.library.find((d) => d.docHash === docHash);
-    let sidecar = state.sidecars[docHash];
-    if (!sidecar) {
-      sidecar = await loadSidecar(docHash);
-    }
+
+    // Pre-parse security gate: run deep scan BEFORE mounting PdfViewport or opening in PDFium/PDF.js
+    const [loadedSidecar, report] = await Promise.all([
+      state.sidecars[docHash] ? Promise.resolve(state.sidecars[docHash]) : loadSidecar(docHash),
+      scanDocumentSecurity(docHash).catch(() => null),
+    ]);
     if (reqId !== openRequestSeq) {
       return;
     }
+
+    let sidecar = loadedSidecar;
     if (targetPage && Number.isFinite(targetPage) && targetPage >= 1) {
       sidecar = { ...sidecar, currentPage: targetPage, scrollPageOffset: 0 };
     }
+
+    const alreadyApprovedSafe = Boolean(get().safeModeDocs[docHash]);
+    const shouldQuarantine = Boolean(report && report.riskLevel === 'high' && !alreadyApprovedSafe);
 
     // Smart Auto-Mode Detection: landscape slide decks open in Study mode; portrait books in Read mode
     const isSlideDeck = meta ? meta.aspectRatio > 1.15 : false;
@@ -554,7 +617,18 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       library: updatedMeta
         ? s.library.map((d) => (d.docHash === docHash ? updatedMeta : d))
         : s.library,
-      scratchpadOpen: isSlideDeck && s.preferences.autoOpenScratchpadForSlides,
+      securityReports: report
+        ? { ...s.securityReports, [docHash]: report }
+        : s.securityReports,
+      quarantinedDocs: shouldQuarantine
+        ? { ...s.quarantinedDocs, [docHash]: true }
+        : (() => {
+            if (!s.quarantinedDocs[docHash]) return s.quarantinedDocs;
+            const next = { ...s.quarantinedDocs };
+            delete next[docHash];
+            return next;
+          })(),
+      scratchpadOpen: !shouldQuarantine && isSlideDeck && s.preferences.autoOpenScratchpadForSlides,
       hudVisible: true,
       bookZenMode: false,
       selectedTextBoxId: null,
@@ -562,27 +636,22 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       scrollRestoreNonce: s.scrollRestoreNonce + 1,
     }));
 
-    // Keep active document + at most 1 most recent tab resident in PDF.js
+    cancelDeskIdleEvict();
+    // Keep only the active document resident in PDFium / PDF.js; local range reads reopen inactive tabs fast
     const prevActive = state.activeDocHash;
     if (prevActive && prevActive !== docHash) {
       pdfEngine.cleanupDocument(prevActive, true);
     }
-    const keepHashes = prevActive && prevActive !== docHash ? [docHash, prevActive] : [docHash];
-    pdfEngine.pruneInactiveDocuments(keepHashes, 2);
-
-    // Run deep PDF security scan asynchronously so opening stays instant
-    void scanDocumentSecurity(docHash)
-      .then((report) => {
-        if (!report) return;
-        set((s) => ({
-          securityReports: { ...s.securityReports, [docHash]: report },
-        }));
-      })
-      .catch(() => {});
+    if (shouldQuarantine) {
+      pdfEngine.evictDocument(docHash);
+      pdfEngine.pruneInactiveDocuments([], 0);
+    } else {
+      pdfEngine.pruneInactiveDocuments([docHash], 1);
+    }
   },
 
   closeTab: (docHash) => {
-    void flushPendingSaves();
+    const flushPromise = flushPendingSaves();
     pdfEngine.evictDocument(docHash);
     set((s) => {
       const nextTabs = s.openTabs.filter((t) => t !== docHash);
@@ -592,6 +661,10 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       delete nextSidecars[docHash];
       const nextReports = { ...s.securityReports };
       delete nextReports[docHash];
+      const nextQuarantined = { ...s.quarantinedDocs };
+      delete nextQuarantined[docHash];
+      const nextSafeMode = { ...s.safeModeDocs };
+      delete nextSafeMode[docHash];
 
       if (nextTabs.length === 0) {
         pdfEngine.pruneInactiveDocuments([], 0);
@@ -602,6 +675,8 @@ export const useFolioStore = create<FolioState>((set, get) => ({
           history: nextHistory,
           sidecars: nextSidecars,
           securityReports: nextReports,
+          quarantinedDocs: nextQuarantined,
+          safeModeDocs: nextSafeMode,
         };
       }
       const nextActive =
@@ -609,15 +684,25 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       const keepHashes = nextActive
         ? [nextActive, ...nextTabs.filter((t) => t !== nextActive).reverse()]
         : [];
-      pdfEngine.pruneInactiveDocuments(keepHashes, 2);
+      pdfEngine.pruneInactiveDocuments(keepHashes, 1);
       return {
         openTabs: nextTabs,
         activeDocHash: nextActive,
         history: nextHistory,
         sidecars: nextSidecars,
         securityReports: nextReports,
+        quarantinedDocs: nextQuarantined,
+        safeModeDocs: nextSafeMode,
         scrollRestoreNonce: s.scrollRestoreNonce + 1,
       };
+    });
+    // Wait until pending sidecar saves finish dehydrating blob: -> folio-asset:// before revoking
+    void flushPromise.finally(() => {
+      const live = get();
+      if (!live.openTabs.includes(docHash)) {
+        evictSidecarSnapshotCache(docHash);
+      }
+      pruneUnusedBlobUrls(collectActiveAssetUrls(live));
     });
   },
 
@@ -628,6 +713,13 @@ export const useFolioStore = create<FolioState>((set, get) => ({
     if (active) {
       pdfEngine.cleanupDocument(active, false);
     }
+    cancelDeskIdleEvict();
+    deskIdleEvictTimer = setTimeout(() => {
+      deskIdleEvictTimer = null;
+      if (get().screen === 'desk') {
+        pdfEngine.pruneInactiveDocuments([], 0);
+      }
+    }, 15_000);
     set({ screen: 'desk', comfortOpen: false, selectedTextBoxId: null });
   },
 
@@ -1413,6 +1505,53 @@ export const useFolioStore = create<FolioState>((set, get) => ({
     set((s) => ({
       dismissedSecurityBanners: { ...s.dismissedSecurityBanners, [docHash]: true },
     })),
+  approveSafeViewOpen: async (docHash) => {
+    const state = get();
+    const meta = state.library.find((d) => d.docHash === docHash);
+    let updatedMeta = meta;
+
+    // Hydrate page count & aspect ratio on demand if pre-parse quarantine skipped initial load
+    if (meta && meta.pageCount < 1) {
+      try {
+        const doc = await pdfEngine.loadDocument(docHash, undefined, meta.fileSize);
+        if (!doc || doc.numPages < 1) {
+          pdfEngine.evictDocument(docHash);
+          get().showToast('Could not open PDF: file contains zero readable pages.');
+          return;
+        }
+        const firstPage = await pdfEngine.getPageMeta(docHash, 1);
+        updatedMeta = {
+          ...meta,
+          pageCount: doc.numPages,
+          aspectRatio: firstPage.aspectRatio,
+          progress: Number((1 / Math.max(1, doc.numPages)).toFixed(2)),
+          lastOpenedAt: Date.now(),
+        };
+        await saveDocumentMeta(updatedMeta);
+      } catch (err) {
+        pdfEngine.evictDocument(docHash);
+        get().showToast(`Could not open PDF in Safe View: ${String(err)}`);
+        return;
+      }
+    }
+
+    set((s) => {
+      const nextQuarantined = { ...s.quarantinedDocs };
+      delete nextQuarantined[docHash];
+      return {
+        quarantinedDocs: nextQuarantined,
+        safeModeDocs: { ...s.safeModeDocs, [docHash]: true },
+        library: updatedMeta
+          ? s.library.map((d) => (d.docHash === docHash ? updatedMeta! : d))
+          : s.library,
+        scrollRestoreNonce: s.scrollRestoreNonce + 1,
+      };
+    });
+  },
+  rejectQuarantinedDocument: async (docHash) => {
+    await get().removeLibraryDoc(docHash);
+    get().showToast('Removed high-risk PDF without opening it');
+  },
   setSelectedTextBoxId: (selectedTextBoxId) => set({ selectedTextBoxId }),
   setSelectedElement: (selectedElement) =>
     set({

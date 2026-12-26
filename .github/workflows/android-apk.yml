@@ -86,6 +86,9 @@ jobs:
             npx --no-install tauri android init --ci --skip-targets-install
           fi
 
+      - name: Fetch verified PDFium library (android-arm64)
+        run: bun scripts/fetch-pdfium.ts --platform android-arm64
+
       - name: Build optimized release APK (R8-minified, LTO native lib) and sign
         shell: bash
         env:
@@ -100,7 +103,7 @@ jobs:
             sed -i '0,/getByName("release") {/s//getByName("release") {\n            isMinifyEnabled = true\n            isShrinkResources = true/' "${GRADLE_BUILD}" || true
           fi
 
-          npx --no-install tauri android build --apk --target aarch64
+          npx --no-install tauri android build --apk --target aarch64 --features pdfium
           UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1)"
           if [ -z "${UNSIGNED_APK}" ]; then
             echo "Missing built release APK"

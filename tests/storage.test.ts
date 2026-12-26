@@ -56,4 +56,28 @@ describe('storage sidecar normalization', () => {
     const outLo = normalizeSidecar('doc-5', { scrollPageOffset: -0.4 });
     expect(outLo.scrollPageOffset).toBe(0);
   });
+
+  test('normalizeSidecar sanitizes docHash and drops unsafe media URLs', () => {
+    const validAsset = `folio-asset://${'a'.repeat(64)}.png`;
+    const validPng = 'data:image/png;base64,iVBORw0KGgo=';
+    const out = normalizeSidecar('safe-doc_1', {
+      docHash: '../evil/path',
+      images: [
+        { id: 'ok1', dataUrl: validAsset },
+        { id: 'ok2', dataUrl: validPng },
+        { id: 'ok3', dataUrl: 'blob:http://localhost/123' },
+        { id: 'bad1', dataUrl: 'javascript:alert(1)' },
+        { id: 'bad2', dataUrl: 'https://evil.example/tracker.png' },
+        { id: 'bad3', dataUrl: 'data:image/svg+xml;base64,PHN2Zz4=' },
+        { id: 'bad4', dataUrl: 'folio-asset://../secret.bin' },
+      ],
+      formulaPeeks: [
+        { id: 'fp-ok', dataUrl: validPng },
+        { id: 'fp-bad', dataUrl: 'data:text/html;base64,PHNjcmlwdD4=' },
+      ],
+    });
+    expect(out.docHash).toBe('safe-doc_1');
+    expect(out.images.map((im) => im.id)).toEqual(['ok1', 'ok2', 'ok3']);
+    expect(out.formulaPeeks.map((fp) => fp.id)).toEqual(['fp-ok']);
+  });
 });
