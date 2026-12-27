@@ -883,9 +883,12 @@ mod linux_os {
         }
     }
 
-    /// Enforces `PR_SET_NO_NEW_PRIVS`, `RLIMIT_AS` (1.5 GiB), `RLIMIT_CORE = 0`, and
-    /// on x86_64 installs a `seccomp-bpf` denylist blocking networking, exec, fork,
-    /// ptrace, and filesystem mutations.
+    /// Enforces `PR_SET_NO_NEW_PRIVS`, `RLIMIT_CORE = 0`, and on x86_64 installs a
+    /// `seccomp-bpf` filter returning `EPERM` on networking, exec, fork, ptrace, and
+    /// filesystem mutations (while killing non-x86_64 ABI bypass attempts).
+    /// Note: `RLIMIT_AS` is intentionally omitted because `folio` links `libwebkit2gtk` /
+    /// `libjavascriptcoregtk`, whose constructor reserves multi-GB `PROT_NONE` virtual
+    /// address space before `main()` runs.
     pub fn apply_child_mitigations() -> Vec<String> {
         let mut applied = vec![
             "Out-of-Process Isolated Worker".to_string(),
@@ -895,7 +898,6 @@ mod linux_os {
             const PR_SET_NO_NEW_PRIVS: i32 = 38;
             const PR_SET_DUMPABLE: i32 = 4;
             const RLIMIT_CORE: i32 = 4;
-            const RLIMIT_AS: i32 = 9;
 
             if prctl(PR_SET_NO_NEW_PRIVS, 1u64, 0u64, 0u64, 0u64) == 0 {
                 applied.push("PR_SET_NO_NEW_PRIVS".to_string());
@@ -906,13 +908,6 @@ mod linux_os {
                 rlim_max: 0,
             };
             let _ = setrlimit(RLIMIT_CORE, &no_core);
-            let mem_cap = RLimit {
-                rlim_cur: 1536 * 1024 * 1024,
-                rlim_max: 1536 * 1024 * 1024,
-            };
-            if setrlimit(RLIMIT_AS, &mem_cap) == 0 {
-                applied.push("RLIMIT_AS (1.5 GiB Memory Cap)".to_string());
-            }
 
             #[cfg(target_arch = "x86_64")]
             {
@@ -921,6 +916,7 @@ mod linux_os {
                 const BPF_JMP_JEQ_K: u16 = 0x15;
                 const BPF_RET_K: u16 = 0x06;
                 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+                const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM (1)
                 const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
                 const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
                 const SYS_SECCOMP: i64 = 317;
@@ -1003,7 +999,7 @@ mod linux_os {
                     code: BPF_RET_K,
                     jt: 0,
                     jf: 0,
-                    k: SECCOMP_RET_KILL_PROCESS,
+                    k: SECCOMP_RET_ERRNO_EPERM,
                 });
 
                 let fprog = SockFprog {

@@ -50,5 +50,15 @@ jobs:
       - name: TypeScript check & Vite production build
         run: bun run build
 
-      - name: Cargo test (Tauri backend)
+      - name: Fetch verified PDFium binary (Windows & Linux)
+        if: matrix.os != 'macos-latest'
+        run: bun scripts/fetch-pdfium.ts
+
+      - name: Cargo test (Tauri backend — default PDF.js fallback)
         run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Cargo test (Tauri backend — native PDFium & OS sandbox)
+        if: matrix.os != 'macos-latest'
+        run: |
+          cargo build --manifest-path src-tauri/Cargo.toml --bin folio --features pdfium
+          cargo test --manifest-path src-tauri/Cargo.toml --features pdfium
