@@ -724,9 +724,13 @@ pub(crate) mod worker {
     pub(crate) fn create_pdfium_instance(lib_path: &Path) -> Result<Pdfium, String> {
         let bindings = Pdfium::bind_to_library(lib_path)
             .map_err(|e| format!("PDFium bind failed: {:?}", e))?;
-        let lib_cfg = PdfiumLibraryConfig::new()
-            .set_renderer_skia()
-            .set_platform_default_user_font_paths();
+        let lib_cfg = PdfiumLibraryConfig::new().set_renderer_skia();
+        #[cfg(not(target_os = "android"))]
+        let lib_cfg = lib_cfg.set_platform_default_user_font_paths();
+        #[cfg(target_os = "android")]
+        let lib_cfg = lib_cfg
+            .set_user_font_paths(&["/system/fonts/"])
+            .unwrap_or_else(|_| PdfiumLibraryConfig::new().set_renderer_skia());
         Ok(Pdfium::new_with_config(bindings, lib_cfg))
     }
 

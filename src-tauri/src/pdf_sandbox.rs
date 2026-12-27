@@ -833,8 +833,8 @@ mod linux_os {
         fn dup(oldfd: i32) -> i32;
         fn dup2(oldfd: i32, newfd: i32) -> i32;
         fn close(fd: i32) -> i32;
-        fn open(pathname: *const i8, flags: i32) -> i32;
-        fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
+        fn open(pathname: *const std::ffi::c_char, flags: i32, ...) -> i32;
+        fn prctl(option: i32, ...) -> i32;
         fn setrlimit(resource: i32, rlim: *const RLimit) -> i32;
         fn syscall(num: i64, ...) -> i64;
     }
@@ -897,10 +897,10 @@ mod linux_os {
             const RLIMIT_CORE: i32 = 4;
             const RLIMIT_AS: i32 = 9;
 
-            if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 {
+            if prctl(PR_SET_NO_NEW_PRIVS, 1u64, 0u64, 0u64, 0u64) == 0 {
                 applied.push("PR_SET_NO_NEW_PRIVS".to_string());
             }
-            let _ = prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+            let _ = prctl(PR_SET_DUMPABLE, 0u64, 0u64, 0u64, 0u64);
             let no_core = RLimit {
                 rlim_cur: 0,
                 rlim_max: 0,
