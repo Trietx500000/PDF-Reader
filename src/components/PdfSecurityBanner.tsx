@@ -121,11 +121,35 @@ export const PdfSecurityBanner: React.FC<PdfSecurityBannerProps> = ({ docHash })
             {report.obfuscatedNames > 0 && <span>Hex-escaped keys: {report.obfuscatedNames}</span>}
             <span>Scanned in {report.elapsedMs}ms</span>
             {sandboxStatus && (
-              <span style={{ color: sandboxStatus.active ? '#15803d' : 'var(--text-muted)' }}>
-                Sandbox: {sandboxStatus.active ? 'OS-Isolated' : sandboxStatus.mode}
+              <span
+                style={{
+                  color: sandboxStatus.active
+                    ? '#15803d'
+                    : sandboxStatus.mode === 'in-process-fallback'
+                      ? '#d97706'
+                      : 'var(--text-muted)',
+                }}
+              >
+                Sandbox:{' '}
+                {sandboxStatus.mode === 'os-sandbox-appcontainer'
+                  ? 'OS-Isolated (AppContainer)'
+                  : sandboxStatus.mode === 'os-sandbox-low-il'
+                    ? 'OS-Isolated (Low-IL)'
+                    : sandboxStatus.active
+                      ? 'OS-Isolated'
+                      : sandboxStatus.mode === 'in-process-fallback'
+                        ? 'Unavailable (Safe View uses WebView2 PDF.js)'
+                        : sandboxStatus.mode}
               </span>
             )}
           </div>
+
+          {report.isEncrypted && (
+            <p className="text-[11px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+              Note: This PDF uses encryption; encrypted object streams cannot be statically inspected
+              before unlocking.
+            </p>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
             {report.findings.map((f) => {

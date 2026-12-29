@@ -223,4 +223,37 @@ describe('10,000+ page virtual layout', () => {
     });
     expect(offscreen).toBeNull();
   });
+
+  test('jumping 59 -> 10,000 -> 59 stays aligned at top of page 10,000 even under 250% compressed track', () => {
+    for (const pageWidthPx of [800, 2000]) {
+      const layout = buildVirtualStackLayout({
+        keys: keys10k,
+        defaultAspectRatio: 0.77,
+        pageWidthPx,
+        gapPx: 24,
+      });
+      const vpH = 800;
+      const padTop = 24;
+
+      // Start at page 59
+      const scroll59 = getScrollTopForPage(layout, 59, 0, vpH, padTop);
+      expect(findCenterPageAndOffset(layout, scroll59, vpH, padTop).pageNum).toBe(59);
+
+      // Jump straight to page 10,000 (top of last page)
+      const scroll10k = getScrollTopForPage(layout, 10_000, 0, vpH, padTop);
+      expect(findCenterPageAndOffset(layout, scroll10k, vpH, padTop).pageNum).toBe(10_000);
+
+      const win10k = findVisibleWindow(layout, scroll10k, vpH, padTop, 2);
+      expect(win10k.endIdx).toBe(9_999);
+      // Verify page 10,000 DOM top position is NOT clamped upward by >1,000px
+      const page10kDomTop =
+        padTop + win10k.topSpacerPx + (layout.rawTops[9_999] - layout.rawTops[win10k.startIdx]);
+      // Expected DOM top is `scroll10k + 24` (the 24px head margin applied by getScrollTopForPage)
+      expect(Math.abs(page10kDomTop - (scroll10k + 24))).toBeLessThanOrEqual(4);
+
+      // Jump back to page 59
+      const back59 = getScrollTopForPage(layout, 59, 0, vpH, padTop);
+      expect(findCenterPageAndOffset(layout, back59, vpH, padTop).pageNum).toBe(59);
+    }
+  });
 });

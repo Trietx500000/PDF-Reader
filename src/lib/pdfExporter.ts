@@ -17,6 +17,7 @@ import type {
   TextFontChoice,
 } from '@/types/folio';
 import { loadDocumentBinary } from '@/lib/storage';
+import { pdfEngine } from '@/lib/pdfEngine';
 import { saveExportedFile } from '@/lib/fileBridge';
 import { renderStrokeSvgPath } from '@/components/InkCanvas';
 import { renderLatexOnly, renderMarkdownWithKatex } from '@/lib/mathRender';
@@ -886,7 +887,6 @@ async function renderFilteredPdfPagePng(
   let rawCanvas: HTMLCanvasElement | null = null;
   let outCanvas: HTMLCanvasElement | null = null;
   try {
-    const { pdfEngine } = await import('@/lib/pdfEngine');
     const meta = await pdfEngine.getPageMeta(docHash, pageNum1);
     const renderCssW = Math.max(16, Math.round(Math.max(meta.widthPt, targetW) * scale));
     rawCanvas = document.createElement('canvas');
@@ -1601,7 +1601,6 @@ export async function renderEntryToCanvas(
   let pdfCanvas: HTMLCanvasElement | null = null;
 
   if (entry.kind === 'pdf' && entry.pdfPageIndex !== undefined) {
-    const { pdfEngine } = await import('@/lib/pdfEngine');
     const pageNum1 = entry.pdfPageIndex + 1;
     const rot = entry.rotation || 0;
     const meta = await pdfEngine.getPageMeta(docHash, pageNum1);

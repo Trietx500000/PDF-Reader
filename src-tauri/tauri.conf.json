@@ -25,6 +25,12 @@
         "name": "PDF Document",
         "mimeType": "application/pdf",
         "role": "Editor"
+      },
+      {
+        "ext": ["epub"],
+        "name": "EPUB E-Book",
+        "mimeType": "application/epub+zip",
+        "role": "Viewer"
       }
     ],
     "icon": [

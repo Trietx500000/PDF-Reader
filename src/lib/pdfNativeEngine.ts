@@ -7,6 +7,7 @@ import type {
   TextLayerSpan,
 } from '@/lib/pdfEngine';
 import type { PdfTileRect } from '@/lib/pdfVirtualLayout';
+import { SieveCache } from '@/lib/sieveCache';
 
 const MAX_PDF_DPR = 1.5;
 const FULL_PAGE_MAX_PIXELS = 4_000_000;
@@ -36,15 +37,6 @@ interface NativeOpticalPaint {
   filter?: string;
   tintOverlay?: string | null;
   tintBlend?: 'multiply' | 'normal';
-}
-
-function setBounded<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
-  if (map.has(key)) map.delete(key);
-  else if (map.size >= limit) {
-    const oldest = map.keys().next();
-    if (!oldest.done) map.delete(oldest.value);
-  }
-  map.set(key, value);
 }
 
 function normalizeOptical(opticalPaint?: OpticalPaintOptions): NativeOpticalPaint | null {
@@ -106,9 +98,9 @@ function drawRgbaFrameToCanvas(
 export class NativePdfiumEngine implements PdfEngine {
   private loadedDocs = new Map<string, NativeDocInfo>();
   private pageAspectsCache = new Map<string, Float32Array>();
-  private metaCache = new Map<string, PdfPageMeta>();
-  private thumbCache = new Map<string, string>();
-  private textCache = new Map<string, TextLayerSpan[]>();
+  private metaCache = new SieveCache<string, PdfPageMeta>(MAX_META_CACHE);
+  private thumbCache = new SieveCache<string, string>(MAX_THUMB_CACHE);
+  private textCache = new SieveCache<string, TextLayerSpan[]>(MAX_TEXT_CACHE);
   private renderTokens = new WeakMap<HTMLCanvasElement, number>();
 
   async loadDocument(docHash: string): Promise<never> {
@@ -129,17 +121,12 @@ export class NativePdfiumEngine implements PdfEngine {
       typeof info.firstPageHeightPt === 'number' &&
       info.firstPageHeightPt > 0
     ) {
-      setBounded(
-        this.metaCache,
-        `${docHash}:1`,
-        {
-          pageNumber: 1,
-          widthPt: info.firstPageWidthPt,
-          heightPt: info.firstPageHeightPt,
-          aspectRatio: info.firstPageWidthPt / Math.max(1, info.firstPageHeightPt),
-        },
-        MAX_META_CACHE
-      );
+      this.metaCache.set(`${docHash}:1`, {
+        pageNumber: 1,
+        widthPt: info.firstPageWidthPt,
+        heightPt: info.firstPageHeightPt,
+        aspectRatio: info.firstPageWidthPt / Math.max(1, info.firstPageHeightPt),
+      });
     }
     return info as unknown as never;
   }
@@ -196,7 +183,7 @@ export class NativePdfiumEngine implements PdfEngine {
     const cached = this.metaCache.get(key);
     if (cached) return cached;
     const meta = await invoke<PdfPageMeta>('pdf_native_page_meta', { docHash, pageNumber });
-    setBounded(this.metaCache, key, meta, MAX_META_CACHE);
+    this.metaCache.set(key, meta);
     return meta;
   }
 
@@ -227,7 +214,7 @@ export class NativePdfiumEngine implements PdfEngine {
       if (!dataUrl.startsWith('data:image/webp')) {
         dataUrl = canvas.toDataURL('image/png');
       }
-      setBounded(this.thumbCache, key, dataUrl, MAX_THUMB_CACHE);
+      this.thumbCache.set(key, dataUrl);
       return dataUrl;
     } finally {
       canvas.width = 0;
@@ -366,7 +353,7 @@ export class NativePdfiumEngine implements PdfEngine {
       pageNumber,
       rotationDeg,
     });
-    setBounded(this.textCache, key, spans, MAX_TEXT_CACHE);
+    this.textCache.set(key, spans);
     return spans;
   }
 
@@ -409,15 +396,10 @@ export class NativePdfiumEngine implements PdfEngine {
   evictDocument(docHash: string): void {
     this.loadedDocs.delete(docHash);
     this.pageAspectsCache.delete(docHash);
-    for (const k of this.metaCache.keys()) {
-      if (k.startsWith(`${docHash}:`)) this.metaCache.delete(k);
-    }
-    for (const k of this.thumbCache.keys()) {
-      if (k.startsWith(`${docHash}:`)) this.thumbCache.delete(k);
-    }
-    for (const k of this.textCache.keys()) {
-      if (k.startsWith(`${docHash}:`)) this.textCache.delete(k);
-    }
+    const prefix = `${docHash}:`;
+    this.metaCache.deleteWhere((k) => k.startsWith(prefix));
+    this.thumbCache.deleteWhere((k) => k.startsWith(prefix));
+    this.textCache.deleteWhere((k) => k.startsWith(prefix));
     void invoke('pdf_native_evict', { docHash }).catch(() => {});
   }
 
@@ -434,15 +416,10 @@ export class NativePdfiumEngine implements PdfEngine {
       if (!keepSet.has(hash)) {
         this.loadedDocs.delete(hash);
         this.pageAspectsCache.delete(hash);
-        for (const k of this.metaCache.keys()) {
-          if (k.startsWith(`${hash}:`)) this.metaCache.delete(k);
-        }
-        for (const k of this.thumbCache.keys()) {
-          if (k.startsWith(`${hash}:`)) this.thumbCache.delete(k);
-        }
-        for (const k of this.textCache.keys()) {
-          if (k.startsWith(`${hash}:`)) this.textCache.delete(k);
-        }
+        const prefix = `${hash}:`;
+        this.metaCache.deleteWhere((k) => k.startsWith(prefix));
+        this.thumbCache.deleteWhere((k) => k.startsWith(prefix));
+        this.textCache.deleteWhere((k) => k.startsWith(prefix));
         evicted.push(hash);
       }
     }

@@ -1,8 +1,32 @@
 import React from 'react';
 import { ArrowRight, BookOpen, Columns2, Eye, ScrollText, X } from 'lucide-react';
-import type { OpticalFilterId, ReadViewLayout, ThemeId } from '@/types/folio';
+import type {
+  EpubFontFamilyId,
+  EpubTextAlign,
+  OpticalFilterId,
+  ReadViewLayout,
+  ThemeId,
+} from '@/types/folio';
 import { resolveEffectiveOpticalFilter } from '@/lib/themes';
 import { useFolioStore } from '@/store/useFolioStore';
+
+const EPUB_TYPEFACES: { id: EpubFontFamilyId; label: string; sample: string }[] = [
+  { id: 'literary', label: 'Literary', sample: "'Literata', Georgia, serif" },
+  { id: 'humanist', label: 'Humanist', sample: "'IBM Plex Sans', system-ui, sans-serif" },
+  { id: 'classic', label: 'Classic', sample: "'EB Garamond', Georgia, serif" },
+  {
+    id: 'accessible',
+    label: 'Accessible',
+    sample: "'Atkinson Hyperlegible', Verdana, sans-serif",
+  },
+  { id: 'mono', label: 'Mono', sample: "'JetBrains Mono', ui-monospace, monospace" },
+];
+
+const EPUB_MEASURES: { ch: number; label: string }[] = [
+  { ch: 54, label: 'Narrow' },
+  { ch: 66, label: 'Classic' },
+  { ch: 78, label: 'Wide' },
+];
 
 const PAPER_LOOKS: {
   id: OpticalFilterId;
@@ -54,9 +78,13 @@ export const ComfortPopover: React.FC = () => {
   const updatePreference = useFolioStore((s) => s.updatePreference);
   const mode = useFolioStore((s) => s.mode);
   const screen = useFolioStore((s) => s.screen);
+  const activeDocHash = useFolioStore((s) => s.activeDocHash);
+  const library = useFolioStore((s) => s.library);
 
   if (!comfortOpen) return null;
 
+  const activeMeta = activeDocHash ? library.find((d) => d.docHash === activeDocHash) : undefined;
+  const isEpubReader = screen === 'reader' && activeMeta?.format === 'epub';
   const effectiveFilter = resolveEffectiveOpticalFilter(preferences);
 
   const selectPaperLook = (look: (typeof PAPER_LOOKS)[number]) => {
@@ -166,40 +194,46 @@ export const ComfortPopover: React.FC = () => {
             checked={preferences.syncPageToTheme}
             onChange={(v) => updatePreference('syncPageToTheme', v)}
           />
-          <ToggleRow
-            label="Clean up messy scans"
-            checked={preferences.cleanScans}
-            onChange={(v) => updatePreference('cleanScans', v)}
-          />
-          {preferences.cleanScans && (
-            <div className="pl-2 pb-1">
-              <div
-                className="flex justify-between text-[11px] mb-1"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                <span>Cleanup threshold</span>
-                <span className="tabular-nums">{preferences.scanThreshold}%</span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={preferences.scanThreshold}
-                onChange={(e) => updatePreference('scanThreshold', Number(e.target.value))}
-                className="w-full accent-[var(--accent)]"
+          {!isEpubReader && (
+            <>
+              <ToggleRow
+                label="Clean up messy scans"
+                checked={preferences.cleanScans}
+                onChange={(v) => updatePreference('cleanScans', v)}
               />
-            </div>
+              {preferences.cleanScans && (
+                <div className="pl-2 pb-1">
+                  <div
+                    className="flex justify-between text-[11px] mb-1"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <span>Cleanup threshold</span>
+                    <span className="tabular-nums">{preferences.scanThreshold}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={preferences.scanThreshold}
+                    onChange={(e) => updatePreference('scanThreshold', Number(e.target.value))}
+                    className="w-full accent-[var(--accent)]"
+                  />
+                </div>
+              )}
+            </>
           )}
           <ToggleRow
             label="Warm up at night"
             checked={preferences.warmAtNight}
             onChange={(v) => updatePreference('warmAtNight', v)}
           />
-          <ToggleRow
-            label="Finger scrolls, pen writes"
-            checked={preferences.stylusOnly}
-            onChange={(v) => updatePreference('stylusOnly', v)}
-          />
+          {!isEpubReader && (
+            <ToggleRow
+              label="Finger scrolls, pen writes"
+              checked={preferences.stylusOnly}
+              onChange={(v) => updatePreference('stylusOnly', v)}
+            />
+          )}
           <ToggleRow
             label="E-Ink high-contrast mode"
             checked={preferences.themeId === 'kindle-eink'}
@@ -209,8 +243,170 @@ export const ComfortPopover: React.FC = () => {
           />
         </div>
 
+        {/* EPUB Typography & Accessibility Controls */}
+        {isEpubReader && (
+          <div
+            className="mt-3 pt-3 border-t space-y-3"
+            style={{ borderColor: 'var(--divider-hairline)' }}
+          >
+            <div>
+              <p
+                className="text-[11px] font-medium mb-1.5"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                Typeface
+              </p>
+              <div className="grid grid-cols-5 gap-1">
+                {EPUB_TYPEFACES.map((f) => {
+                  const active = preferences.epubFontFamily === f.id;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => updatePreference('epubFontFamily', f.id)}
+                      className="h-11 px-1 flex flex-col items-center justify-center border folio-radius-ui cursor-pointer transition-colors"
+                      style={{
+                        backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
+                        borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                        color: active ? 'var(--accent)' : 'var(--text-ink)',
+                      }}
+                      title={f.label}
+                    >
+                      <span className="text-sm leading-none" style={{ fontFamily: f.sample }}>
+                        Ag
+                      </span>
+                      <span className="text-[9.5px] mt-1 opacity-80 truncate max-w-full">
+                        {f.label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span>Font size</span>
+                <span className="tabular-nums text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  {preferences.epubFontSizePx}px
+                </span>
+              </div>
+              <input
+                type="range"
+                min={14}
+                max={28}
+                step={1}
+                value={preferences.epubFontSizePx}
+                onChange={(e) => updatePreference('epubFontSizePx', Number(e.target.value))}
+                className="w-full accent-[var(--accent)] cursor-pointer"
+                aria-label="EPUB font size"
+              />
+            </div>
+
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span>Line spacing</span>
+                <span className="tabular-nums text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  {preferences.epubLineHeight.toFixed(2)}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={1.4}
+                max={2.2}
+                step={0.05}
+                value={preferences.epubLineHeight}
+                onChange={(e) => updatePreference('epubLineHeight', Number(e.target.value))}
+                className="w-full accent-[var(--accent)] cursor-pointer"
+                aria-label="EPUB line spacing"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <p
+                  className="text-[11px] font-medium mb-1"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  Line width
+                </p>
+                <div
+                  className="grid grid-cols-3 gap-0.5 p-0.5 border folio-radius-ui"
+                  style={{
+                    backgroundColor: 'var(--bg-desk)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  {EPUB_MEASURES.map((m) => {
+                    const active = preferences.epubMeasureCh === m.ch;
+                    return (
+                      <button
+                        key={m.ch}
+                        type="button"
+                        onClick={() => updatePreference('epubMeasureCh', m.ch)}
+                        className="h-6 text-[10px] font-medium folio-radius-ui cursor-pointer"
+                        style={{
+                          backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
+                          color: active ? 'var(--text-ink)' : 'var(--text-muted)',
+                        }}
+                      >
+                        {m.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <p
+                  className="text-[11px] font-medium mb-1"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  Alignment
+                </p>
+                <div
+                  className="grid grid-cols-2 gap-0.5 p-0.5 border folio-radius-ui"
+                  style={{
+                    backgroundColor: 'var(--bg-desk)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  {(
+                    [
+                      { id: 'left', label: 'Left' },
+                      { id: 'justify', label: 'Justify' },
+                    ] as { id: EpubTextAlign; label: string }[]
+                  ).map((a) => {
+                    const active = preferences.epubTextAlign === a.id;
+                    return (
+                      <button
+                        key={a.id}
+                        type="button"
+                        onClick={() => updatePreference('epubTextAlign', a.id)}
+                        className="h-6 text-[10px] font-medium folio-radius-ui cursor-pointer"
+                        style={{
+                          backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
+                          color: active ? 'var(--text-ink)' : 'var(--text-muted)',
+                        }}
+                      >
+                        {a.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            <ToggleRow
+              label="WCAG relaxed text spacing"
+              checked={preferences.epubLetterSpacingEm > 0.01}
+              onChange={(v) => updatePreference('epubLetterSpacingEm', v ? 0.04 : 0)}
+            />
+          </div>
+        )}
+
         {/* Book Reading Controls when inside Reader */}
-        {screen === 'reader' && mode === 'read' && (
+        {screen === 'reader' && (mode === 'read' || isEpubReader) && (
           <div
             className="mt-3 pt-3 border-t space-y-3"
             style={{ borderColor: 'var(--divider-hairline)' }}

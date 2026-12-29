@@ -1,10 +1,11 @@
 import React from 'react';
-import { Camera, Download, PenLine, Search, Sigma, Type } from 'lucide-react';
+import { Camera, Download, NotebookPen, PanelLeft, PenLine, Search, Sigma, Type } from 'lucide-react';
 import type { AppMode, TextBoxItem } from '@/types/folio';
 import { useFolioStore } from '@/store/useFolioStore';
 import { TextStyleControls } from '@/components/TextStyleControls';
 
 interface MobileBottomBarProps {
+  isEpub?: boolean;
   onExportPdf: () => void;
 }
 
@@ -14,7 +15,7 @@ const MODES: { id: AppMode; label: string }[] = [
   { id: 'edit', label: 'Edit' },
 ];
 
-export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({ onExportPdf }) => {
+export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({ isEpub = false, onExportPdf }) => {
   const mode = useFolioStore((s) => s.mode);
   const setMode = useFolioStore((s) => s.setMode);
   const editTool = useFolioStore((s) => s.editTool);
@@ -31,6 +32,10 @@ export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({ onExportPdf })
   const comfortOpen = useFolioStore((s) => s.comfortOpen);
   const setComfortOpen = useFolioStore((s) => s.setComfortOpen);
   const openSearch = useFolioStore((s) => s.openSearch);
+  const tocOpen = useFolioStore((s) => s.tocOpen);
+  const setTocOpen = useFolioStore((s) => s.setTocOpen);
+  const scratchpadOpen = useFolioStore((s) => s.scratchpadOpen);
+  const setScratchpadOpen = useFolioStore((s) => s.setScratchpadOpen);
   const screenshotMode = useFolioStore((s) => s.screenshotMode);
   const setScreenshotMode = useFolioStore((s) => s.setScreenshotMode);
   const showToast = useFolioStore((s) => s.showToast);
@@ -157,49 +162,82 @@ export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({ onExportPdf })
           color: 'var(--text-ink)',
         }}
       >
-        <div
-          className="flex items-center p-0.5 border folio-radius-ui"
-          style={{
-            backgroundColor: 'var(--bg-desk)',
-            borderColor: 'var(--border-subtle)',
-          }}
-        >
-          {MODES.map((m) => {
-            const active = mode === m.id;
-            return (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => setMode(m.id)}
-                className="min-w-[54px] h-9 px-2.5 text-xs font-medium folio-radius-ui cursor-pointer"
-                style={{
-                  backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
-                  color: active ? 'var(--text-ink)' : 'var(--text-muted)',
-                }}
-              >
-                {m.label}
-              </button>
-            );
-          })}
-        </div>
+        {isEpub ? (
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setTocOpen(!tocOpen)}
+              className="min-w-[44px] h-10 px-2.5 flex items-center gap-1.5 text-xs font-medium folio-radius-ui cursor-pointer"
+              style={{
+                backgroundColor: tocOpen ? 'var(--bg-paper)' : 'transparent',
+                color: tocOpen ? 'var(--accent)' : 'var(--text-ink)',
+              }}
+              aria-label="Table of Contents"
+            >
+              <PanelLeft size={16} />
+              <span>Contents</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setScratchpadOpen(!scratchpadOpen)}
+              className="min-w-[44px] h-10 px-2.5 flex items-center gap-1.5 text-xs font-medium folio-radius-ui cursor-pointer"
+              style={{
+                backgroundColor: scratchpadOpen ? 'var(--bg-paper)' : 'transparent',
+                color: scratchpadOpen ? 'var(--accent)' : 'var(--text-muted)',
+              }}
+              aria-label="Notes and Highlights"
+            >
+              <NotebookPen size={16} />
+              <span>Notes</span>
+            </button>
+          </div>
+        ) : (
+          <div
+            className="flex items-center p-0.5 border folio-radius-ui"
+            style={{
+              backgroundColor: 'var(--bg-desk)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            {MODES.map((m) => {
+              const active = mode === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setMode(m.id)}
+                  className="min-w-[54px] h-9 px-2.5 text-xs font-medium folio-radius-ui cursor-pointer"
+                  style={{
+                    backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
+                    color: active ? 'var(--text-ink)' : 'var(--text-muted)',
+                  }}
+                >
+                  {m.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => {
-              const next = !screenshotMode;
-              setScreenshotMode(next);
-              if (next) showToast('Drag a box on any page to screenshot');
-            }}
-            className="min-w-[40px] h-10 flex items-center justify-center folio-radius-ui cursor-pointer"
-            style={{
-              backgroundColor: screenshotMode ? 'var(--accent)' : 'transparent',
-              color: screenshotMode ? '#FCFBF8' : 'var(--text-muted)',
-            }}
-            aria-label="Screenshot Region"
-          >
-            <Camera size={16} />
-          </button>
+          {!isEpub && (
+            <button
+              type="button"
+              onClick={() => {
+                const next = !screenshotMode;
+                setScreenshotMode(next);
+                if (next) showToast('Drag a box on any page to screenshot');
+              }}
+              className="min-w-[40px] h-10 flex items-center justify-center folio-radius-ui cursor-pointer"
+              style={{
+                backgroundColor: screenshotMode ? 'var(--accent)' : 'transparent',
+                color: screenshotMode ? '#FCFBF8' : 'var(--text-muted)',
+              }}
+              aria-label="Screenshot Region"
+            >
+              <Camera size={16} />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setComfortOpen(!comfortOpen)}

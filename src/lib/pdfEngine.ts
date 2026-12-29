@@ -6,6 +6,7 @@ import {
   readDiskPdfRange,
 } from '@/lib/storage';
 import { getOpfsPdfLength, readOpfsPdfRange } from '@/lib/opfsStore';
+import { SieveCache } from '@/lib/sieveCache';
 import {
   TILE_MAX_PIXELS,
   TILE_MAX_SIDE_PX,
@@ -307,18 +308,6 @@ export class PdfPriorityScheduler {
   }
 }
 
-function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
-  if (map.has(key)) {
-    map.delete(key);
-  } else if (map.size >= limit) {
-    const oldest = map.keys().next();
-    if (!oldest.done) {
-      map.delete(oldest.value);
-    }
-  }
-  map.set(key, value);
-}
-
 export interface PdfPageMeta {
   pageNumber: number; // 1-indexed
   widthPt: number;
@@ -406,9 +395,9 @@ function safeCleanupPage(page: PDFPageProxy | null | undefined): void {
 
 class PdfJsEngine implements PdfEngine {
   private docCache = new Map<string, Promise<PDFDocumentProxy>>();
-  private metaCache = new Map<string, PdfPageMeta>();
-  private thumbCache = new Map<string, string>();
-  private textCache = new Map<string, TextLayerSpan[]>();
+  private metaCache = new SieveCache<string, PdfPageMeta>(PDF_MAX_META_CACHE);
+  private thumbCache = new SieveCache<string, string>(PDF_MAX_THUMB_CACHE);
+  private textCache = new SieveCache<string, TextLayerSpan[]>(PDF_MAX_TEXT_CACHE);
   private focusPageByDoc = new Map<string, number>();
   private renderedPagesSinceCleanup = new Map<string, Set<number>>();
   private activeRenders = new WeakMap<HTMLCanvasElement, RenderTask>();
@@ -530,7 +519,7 @@ class PdfJsEngine implements PdfEngine {
         heightPt: vp.height,
         aspectRatio: vp.width / vp.height,
       };
-      setBoundedMap(this.metaCache, key, meta, PDF_MAX_META_CACHE);
+      this.metaCache.set(key, meta);
       return meta;
     } finally {
       safeCleanupPage(page);
@@ -573,7 +562,7 @@ class PdfJsEngine implements PdfEngine {
           if (!dataUrl.startsWith('data:image/webp')) {
             dataUrl = canvas.toDataURL('image/png');
           }
-          setBoundedMap(this.thumbCache, key, dataUrl, PDF_MAX_THUMB_CACHE);
+          this.thumbCache.set(key, dataUrl);
           return dataUrl;
         } finally {
           canvas.width = 0;
@@ -942,7 +931,7 @@ class PdfJsEngine implements PdfEngine {
             });
           }
 
-          setBoundedMap(this.textCache, key, spans, PDF_MAX_TEXT_CACHE);
+          this.textCache.set(key, spans);
           return spans;
         } finally {
           safeCleanupPage(page);
@@ -1048,15 +1037,10 @@ class PdfJsEngine implements PdfEngine {
           // ignore cleanup errors on failed/already-destroyed docs
         });
     }
-    for (const k of this.metaCache.keys()) {
-      if (k.startsWith(`${docHash}:`)) this.metaCache.delete(k);
-    }
-    for (const k of this.thumbCache.keys()) {
-      if (k.startsWith(`${docHash}:`)) this.thumbCache.delete(k);
-    }
-    for (const k of this.textCache.keys()) {
-      if (k.startsWith(`${docHash}:`)) this.textCache.delete(k);
-    }
+    const prefix = `${docHash}:`;
+    this.metaCache.deleteWhere((k) => k.startsWith(prefix));
+    this.thumbCache.deleteWhere((k) => k.startsWith(prefix));
+    this.textCache.deleteWhere((k) => k.startsWith(prefix));
     this.focusPageByDoc.delete(docHash);
     this.renderedPagesSinceCleanup.delete(docHash);
   }
@@ -1111,6 +1095,36 @@ export async function isNativeEngineAvailable(): Promise<boolean> {
   return eng !== fallbackPdfJsEngine;
 }
 
+const forcedPdfJsDocs = new Set<string>();
+
+/**
+ * Forces a specific document (for example, a Safe View high-risk PDF when the
+ * native OS PDFium sandbox is unavailable) to render via the memory-safe PDF.js
+ * Web Worker inside WebView2/Chromium instead of in-process C++ PDFium.
+ */
+export function setForcePdfJsForDocument(docHash: string, force: boolean): void {
+  if (force) forcedPdfJsDocs.add(docHash);
+  else forcedPdfJsDocs.delete(docHash);
+}
+
+export function isForcedPdfJsForDocument(docHash: string): boolean {
+  return forcedPdfJsDocs.has(docHash);
+}
+
+/**
+ * Switches a document to the PDF.js compatibility engine while evicting native PDFium
+ * first so both engines are never resident in RAM simultaneously.
+ */
+export function switchDocumentToPdfJs(docHash: string): void {
+  resolvedNativeEngine?.evictDocument(docHash);
+  forcedPdfJsDocs.add(docHash);
+}
+
+async function resolveEngineForDoc(docHash: string): Promise<PdfEngine> {
+  if (forcedPdfJsDocs.has(docHash)) return fallbackPdfJsEngine;
+  return resolveActiveEngine();
+}
+
 class DelegatingPdfEngine implements PdfEngine {
   get docCache() {
     return (fallbackPdfJsEngine as unknown as { docCache: Map<string, Promise<PDFDocumentProxy>> }).docCache;
@@ -1132,7 +1146,7 @@ class DelegatingPdfEngine implements PdfEngine {
     if (bytes) {
       return fallbackPdfJsEngine.loadDocument(docHash, bytes, diskByteLength);
     }
-    const eng = await resolveActiveEngine();
+    const eng = await resolveEngineForDoc(docHash);
     return eng.loadDocument(docHash, undefined, diskByteLength);
   }
   hasLoadedDocument(docHash: string): boolean {
@@ -1150,11 +1164,11 @@ class DelegatingPdfEngine implements PdfEngine {
     return eng.waitForIdleForeground();
   }
   async getPageMeta(docHash: string, pageNumber: number): Promise<PdfPageMeta> {
-    const eng = await resolveActiveEngine();
+    const eng = await resolveEngineForDoc(docHash);
     return eng.getPageMeta(docHash, pageNumber);
   }
   async renderThumbnail(docHash: string, pageNumber?: number, targetWidth?: number): Promise<string> {
-    const eng = await resolveActiveEngine();
+    const eng = await resolveEngineForDoc(docHash);
     return eng.renderThumbnail(docHash, pageNumber, targetWidth);
   }
   async renderPageToCanvas(
@@ -1166,7 +1180,7 @@ class DelegatingPdfEngine implements PdfEngine {
     maxPixelsOverride?: number,
     options?: { isBackgroundNeighbor?: boolean; opticalPaint?: OpticalPaintOptions; safeMode?: boolean }
   ): Promise<{ width: number; height: number }> {
-    const eng = await resolveActiveEngine();
+    const eng = await resolveEngineForDoc(docHash);
     return eng.renderPageToCanvas(
       docHash,
       pageNumber,
@@ -1187,7 +1201,7 @@ class DelegatingPdfEngine implements PdfEngine {
     onCommitRect?: (tile: PdfTileRect) => void,
     opticalPaint?: OpticalPaintOptions
   ): Promise<void> {
-    const eng = await resolveActiveEngine();
+    const eng = await resolveEngineForDoc(docHash);
     return eng.renderPageTileToCanvas(
       docHash,
       pageNumber,
@@ -1204,22 +1218,23 @@ class DelegatingPdfEngine implements PdfEngine {
     pageNumber: number,
     rotationDeg?: number
   ): Promise<TextLayerSpan[]> {
-    const eng = await resolveActiveEngine();
+    const eng = await resolveEngineForDoc(docHash);
     return eng.getTextItems(docHash, pageNumber, rotationDeg);
   }
   async extractPagesTextRange(docHash: string, startPage: number, endPage: number) {
-    const eng = await resolveActiveEngine();
+    const eng = await resolveEngineForDoc(docHash);
     return eng.extractPagesTextRange(docHash, startPage, endPage);
   }
   async extractAllPagesText(docHash: string) {
-    const eng = await resolveActiveEngine();
+    const eng = await resolveEngineForDoc(docHash);
     return eng.extractAllPagesText(docHash);
   }
   async getOutline(docHash: string): Promise<PdfOutlineEntry[]> {
-    const eng = await resolveActiveEngine();
+    const eng = await resolveEngineForDoc(docHash);
     return eng.getOutline(docHash);
   }
   getPreloadedPageAspects(docHash: string): Float32Array | null {
+    if (forcedPdfJsDocs.has(docHash)) return null;
     return resolvedNativeEngine?.getPreloadedPageAspects?.(docHash) ?? null;
   }
   async indexDocumentSearchNative(
@@ -1227,11 +1242,12 @@ class DelegatingPdfEngine implements PdfEngine {
     searchableTitle: string,
     maxPages?: number
   ): Promise<boolean> {
-    const eng = await resolveActiveEngine();
+    const eng = await resolveEngineForDoc(docHash);
     if (!eng.indexDocumentSearchNative) return false;
     return eng.indexDocumentSearchNative(docHash, searchableTitle, maxPages);
   }
   getNativeBitmapUri(docHash: string, pageNumber: number): string | null {
+    if (forcedPdfJsDocs.has(docHash)) return null;
     return resolvedNativeEngine?.getNativeBitmapUri(docHash, pageNumber) ?? null;
   }
   cleanupDocument(docHash?: string, keepLoadedFonts?: boolean): void {
@@ -1239,6 +1255,7 @@ class DelegatingPdfEngine implements PdfEngine {
     fallbackPdfJsEngine.cleanupDocument(docHash, keepLoadedFonts);
   }
   evictDocument(docHash: string): void {
+    forcedPdfJsDocs.delete(docHash);
     resolvedNativeEngine?.evictDocument(docHash);
     fallbackPdfJsEngine.evictDocument(docHash);
   }

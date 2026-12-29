@@ -58,56 +58,80 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     ];
 
     if (activeDocHash) {
-      items.push(
-        {
-          id: 'mode-read',
-          group: 'Workspace',
-          label: 'Switch to Read Mode',
-          run: () => setMode('read'),
-        },
-        {
-          id: 'mode-study',
-          group: 'Workspace',
-          label: 'Switch to Study Mode',
-          run: () => setMode('study'),
-        },
-        {
-          id: 'mode-edit',
-          group: 'Workspace',
-          label: 'Switch to Homework Edit Mode',
-          run: () => setMode('edit'),
-        },
-        {
-          id: 'toggle-scratchpad',
-          group: 'Workspace',
-          label: scratchpadOpen ? 'Close Scratchpad (s)' : 'Open Pull-Out Scratchpad (s)',
-          run: () => {
-            setMode('study');
-            setScratchpadOpen(!scratchpadOpen);
+      const isEpub =
+        library.find((d) => d.docHash === activeDocHash)?.format === 'epub';
+      if (isEpub) {
+        items.push(
+          {
+            id: 'toggle-scratchpad',
+            group: 'Workspace',
+            label: scratchpadOpen
+              ? 'Close Notes & Highlights (s)'
+              : 'Open Notes & Highlights (s)',
+            run: () => setScratchpadOpen(!scratchpadOpen),
           },
-        },
-        {
-          id: 'insert-page',
-          group: 'Workspace',
-          label: 'Insert Grid Solution Page Below (i)',
-          run: () => onInsertPageBelow(),
-        },
-        {
-          id: 'zen',
-          group: 'Workspace',
-          label: bookZenMode ? 'Exit Book Zen Mode (z)' : 'Enter Book Zen Mode (z)',
-          run: () => {
-            setMode('read');
-            setBookZenMode(!bookZenMode);
+          {
+            id: 'zen',
+            group: 'Workspace',
+            label: bookZenMode ? 'Exit Book Zen Mode (z)' : 'Enter Book Zen Mode (z)',
+            run: () => {
+              setMode('read');
+              setBookZenMode(!bookZenMode);
+            },
+          }
+        );
+      } else {
+        items.push(
+          {
+            id: 'mode-read',
+            group: 'Workspace',
+            label: 'Switch to Read Mode',
+            run: () => setMode('read'),
           },
-        },
-        {
-          id: 'export',
-          group: 'Workspace',
-          label: 'Export PDF & Security Options…',
-          run: () => onExportPdf(),
-        }
-      );
+          {
+            id: 'mode-study',
+            group: 'Workspace',
+            label: 'Switch to Study Mode',
+            run: () => setMode('study'),
+          },
+          {
+            id: 'mode-edit',
+            group: 'Workspace',
+            label: 'Switch to Homework Edit Mode',
+            run: () => setMode('edit'),
+          },
+          {
+            id: 'toggle-scratchpad',
+            group: 'Workspace',
+            label: scratchpadOpen ? 'Close Scratchpad (s)' : 'Open Pull-Out Scratchpad (s)',
+            run: () => {
+              setMode('study');
+              setScratchpadOpen(!scratchpadOpen);
+            },
+          },
+          {
+            id: 'insert-page',
+            group: 'Workspace',
+            label: 'Insert Grid Solution Page Below (i)',
+            run: () => onInsertPageBelow(),
+          },
+          {
+            id: 'zen',
+            group: 'Workspace',
+            label: bookZenMode ? 'Exit Book Zen Mode (z)' : 'Enter Book Zen Mode (z)',
+            run: () => {
+              setMode('read');
+              setBookZenMode(!bookZenMode);
+            },
+          },
+          {
+            id: 'export',
+            group: 'Workspace',
+            label: 'Export PDF & Security Options…',
+            run: () => onExportPdf(),
+          }
+        );
+      }
     }
 
     for (const doc of library) {

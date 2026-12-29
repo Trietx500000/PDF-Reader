@@ -67,8 +67,14 @@ export interface SelectedElement {
   pageId: string;
 }
 
+export type DocumentFormat = 'pdf' | 'epub';
+export type EpubFontFamilyId = 'literary' | 'humanist' | 'classic' | 'accessible' | 'mono';
+export type EpubTextAlign = 'left' | 'justify';
+
 export interface FolioDocumentMeta {
   docHash: string;
+  format?: DocumentFormat; // undefined treated as 'pdf'
+  author?: string;
   title: string;
   fileName: string;
   collection: string;
@@ -99,6 +105,11 @@ export interface HighlightItem {
   color: 'amber' | 'coral';
   text: string;
   note?: string;
+  epubRange?: {
+    spineIndex: number;
+    startOffset: number;
+    endOffset: number;
+  };
   createdAt: number;
 }
 
@@ -257,6 +268,13 @@ export interface AppPreferences {
   readingRulerLines: 1 | 2 | 3;
   autoHideTopBarInRead: boolean;
   autoHideBottomToolbar: boolean;
+  epubFontFamily: EpubFontFamilyId;
+  epubFontSizePx: number; // 14..28
+  epubLineHeight: number; // 1.4..2.2
+  epubMeasureCh: number; // 48..84
+  epubParagraphSpacingEm: number; // 0.5..1.6
+  epubLetterSpacingEm: number; // 0..0.12
+  epubTextAlign: EpubTextAlign;
   activeOcrModelId: string | null;
   activeTextOcrModelId: string | null;
   ocrCustomModelPath: string | null;

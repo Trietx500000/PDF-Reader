@@ -179,4 +179,79 @@ describe('Deep PDF security scanner', () => {
       )
     ).toBe(true);
   });
+
+  test('resolves benign indirect /OpenAction GoTo destinations and catches shadowing/escalations', () => {
+    const stewart = new TextEncoder().encode(
+      '%PDF-1.4\n25020 0 obj<</Type/Catalog/OpenAction 25032 0 R/Pages 1570 0 R>>\nendobj\n25032 0 obj<</D[ 25048 0 R/Fit]/S/GoTo>>\nendobj\n%%EOF\n'
+    );
+    const cleanReport = scanPdfBytesSecurity(stewart);
+    expect(cleanReport.riskLevel).toBe('safe');
+    expect(
+      cleanReport.findings.some((f) => f.code === 'open_action_dest' && f.severity === 'info')
+    ).toBe(true);
+    expect(cleanReport.findings.some((f) => f.code === 'open_action')).toBe(false);
+
+    const chained = new TextEncoder().encode(
+      '%PDF-1.4\n1 0 obj<</Type/Catalog/OpenAction 2 0 R>>endobj\n2 0 obj<</D[ 3 0 R/Fit]/S/GoTo/Next 4 0 R>>endobj\n%%EOF\n'
+    );
+    expect(scanPdfBytesSecurity(chained).riskLevel).toBe('caution');
+    expect(scanPdfBytesSecurity(chained).findings.some((f) => f.code === 'open_action')).toBe(true);
+
+    const shadowed = new TextEncoder().encode(
+      '%PDF-1.4\n1 0 obj<</Type/Catalog/OpenAction 2 0 R>>endobj\n2 0 obj<</D[ 3 0 R/Fit]/S/GoTo>>endobj\n2 0 obj<</S/JavaScript/JS(app.alert(1))>>endobj\n%%EOF\n'
+    );
+    const shadowReport = scanPdfBytesSecurity(shadowed);
+    expect(shadowReport.riskLevel).toBe('high');
+    expect(shadowReport.findings.some((f) => f.code === 'open_action')).toBe(true);
+
+    const obf = new TextEncoder().encode(
+      '%PDF-1.7\n1 0 obj << /O#70enAction << /S /GoTo /D [0 /Fit] >> >> endobj\n%%EOF\n'
+    );
+    const obfReport = scanPdfBytesSecurity(obf);
+    expect(obfReport.riskLevel).toBe('high');
+    expect(
+      obfReport.findings.some((f) => f.code === 'obfuscated_name' && f.severity === 'high')
+    ).toBe(true);
+
+    const inlineGoto = new TextEncoder().encode(
+      '%PDF-1.7\n1 0 obj << /Type /Catalog /OpenAction << /S /GoTo /D [0 /Fit] >> >> endobj\n%%EOF\n'
+    );
+    const inlineReport = scanPdfBytesSecurity(inlineGoto);
+    expect(inlineReport.riskLevel).toBe('safe');
+    expect(
+      inlineReport.findings.some((f) => f.code === 'open_action_dest' && f.severity === 'info')
+    ).toBe(true);
+    expect(inlineReport.findings.some((f) => f.code === 'open_action')).toBe(false);
+
+    const jbigClean = new TextEncoder().encode(
+      '%PDF-1.7\n1 0 obj << /Filter /JBIG2Decode >> endobj\n%%EOF\n'
+    );
+    const jbigCleanReport = scanPdfBytesSecurity(jbigClean);
+    expect(jbigCleanReport.riskLevel).toBe('safe');
+    expect(jbigCleanReport.findings.some((f) => f.code === 'jbig2' && f.severity === 'info')).toBe(
+      true
+    );
+
+    const jbigEvil = new TextEncoder().encode(
+      `%PDF-1.7\n1 0 obj << /Filter /JBIG2Decode >> endobj\n%%EOF\n${'X'.repeat(2048)}`
+    );
+    const jbigEvilReport = scanPdfBytesSecurity(jbigEvil);
+    expect(jbigEvilReport.riskLevel).toBe('high');
+    expect(
+      jbigEvilReport.findings.some(
+        (f) => f.code === 'jbig2_suspicious_structure' && f.severity === 'high'
+      )
+    ).toBe(true);
+
+    const trailExe = new TextEncoder().encode(
+      '%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\nMZ\x90\x00\x03\x00\x00\x00'
+    );
+    const trailExeReport = scanPdfBytesSecurity(trailExe);
+    expect(trailExeReport.riskLevel).toBe('high');
+    expect(
+      trailExeReport.findings.some(
+        (f) => f.code === 'trailing_executable_payload' && f.severity === 'high'
+      )
+    ).toBe(true);
+  });
 });

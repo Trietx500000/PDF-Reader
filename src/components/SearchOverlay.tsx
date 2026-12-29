@@ -170,7 +170,9 @@ export const SearchOverlay: React.FC = () => {
                   className="tabular-nums text-[11px] shrink-0"
                   style={{ color: 'var(--accent)' }}
                 >
-                  {m.isTitleMatch ? 'Document' : `Page ${m.pageNum}`}
+                  {m.isTitleMatch
+                    ? 'Document'
+                    : `${library.find((d) => d.docHash === m.docHash)?.format === 'epub' ? 'Chapter' : 'Page'} ${m.pageNum}`}
                 </span>
               </div>
               <p className="text-[11px] line-clamp-2" style={{ color: 'var(--text-muted)' }}>

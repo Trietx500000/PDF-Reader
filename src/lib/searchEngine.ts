@@ -66,6 +66,7 @@ export function searchLibraryMetadata(
     }
 
     const colLabel = doc.collection ? ` · ${doc.collection}` : '';
+    const unit = doc.format === 'epub' ? 'chapter' : 'page';
     scored.push({
       score,
       match: {
@@ -74,7 +75,7 @@ export function searchLibraryMetadata(
         fileName: doc.fileName,
         collection: doc.collection,
         pageNum: Math.max(1, doc.currentPage || 1),
-        snippet: `${doc.fileName}${colLabel} · ${doc.pageCount} page${doc.pageCount === 1 ? '' : 's'}`,
+        snippet: `${doc.fileName}${colLabel} · ${doc.pageCount} ${unit}${doc.pageCount === 1 ? '' : 's'}`,
         isTitleMatch: true,
       },
     });

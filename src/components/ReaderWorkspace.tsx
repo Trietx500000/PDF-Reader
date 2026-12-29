@@ -6,6 +6,7 @@ import { PdfSecurityBanner } from '@/components/PdfSecurityBanner';
 import { PdfQuarantineGate } from '@/components/PdfQuarantineGate';
 import { TocSidebar } from '@/components/TocSidebar';
 import { PdfViewport } from '@/components/PdfViewport';
+import { EpubViewport } from '@/components/EpubViewport';
 import type { PageOverlaySlice } from '@/components/PdfPageSheet';
 import { ScratchpadDrawer } from '@/components/ScratchpadDrawer';
 import { StudyToolbar } from '@/components/StudyToolbar';
@@ -112,10 +113,14 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
   const viewportScrollToPageRef = useRef<
     ((pageNum: number, behavior?: ScrollBehavior) => void) | null
   >(null);
+  const epubJumpToChapterRef = useRef<
+    ((spineIndex: number, fragment?: string | null) => void) | null
+  >(null);
 
   const meta = library.find((d) => d.docHash === activeDocHash);
+  const isEpub = meta?.format === 'epub';
   const sidecar = activeDocHash ? sidecars[activeDocHash] : undefined;
-  const pageCount = meta?.pageCount ?? 1;
+  const pageCount = Math.max(1, meta?.pageCount ?? 1);
   const pageOrder = sidecar?.pageOrder;
   const insertedPages = sidecar?.insertedPages;
 
@@ -219,6 +224,15 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
   const jumpToPage = useCallback(
     (pageNum: number) => {
       if (!activeDocHash) return;
+      if (isEpub) {
+        const clamped = Math.max(1, Math.min(pageCount, pageNum));
+        if (epubJumpToChapterRef.current) {
+          epubJumpToChapterRef.current(clamped - 1, null);
+        } else {
+          setCurrentPage(activeDocHash, clamped, pageCount);
+        }
+        return;
+      }
       const clamped = Math.max(1, Math.min(pageEntries.length, pageNum));
       setCurrentPage(activeDocHash, clamped, pageEntries.length);
       if (viewportScrollToPageRef.current) {
@@ -234,7 +248,19 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
         }
       }
     },
-    [activeDocHash, pageEntries.length, scrollContainerRef, setCurrentPage]
+    [activeDocHash, isEpub, pageCount, pageEntries.length, scrollContainerRef, setCurrentPage]
+  );
+
+  const jumpToChapter = useCallback(
+    (spineIndex: number, fragment?: string | null) => {
+      if (!activeDocHash) return;
+      if (epubJumpToChapterRef.current) {
+        epubJumpToChapterRef.current(spineIndex, fragment);
+      } else {
+        setCurrentPage(activeDocHash, spineIndex + 1, pageCount);
+      }
+    },
+    [activeDocHash, pageCount, setCurrentPage]
   );
 
   const handleInsertPageBelow = useCallback(() => {
@@ -327,11 +353,12 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
       style={{ backgroundColor: 'var(--bg-desk)', color: 'var(--text-ink)' }}
     >
       <TopBar
-        totalVisualPages={pageEntries.length}
+        totalVisualPages={isEpub ? pageCount : pageEntries.length}
+        isEpub={isEpub}
         onExportPdf={handleExportPdf}
         exporting={false}
         onJumpToPage={jumpToPage}
-        onOpenBatchOcr={() => setBatchOcrOpen(true)}
+        onOpenBatchOcr={isEpub ? undefined : () => setBatchOcrOpen(true)}
       />
 
       {isQuarantined ? (
@@ -345,27 +372,41 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
               docHash={activeDocHash}
               pageEntries={pageEntries}
               currentPage={currentVisual}
+              isEpub={isEpub}
               onJumpToPage={jumpToPage}
+              onJumpToChapter={jumpToChapter}
             />
 
-            <PdfViewport
+            {isEpub ? (
+              <EpubViewport
+                docHash={activeDocHash}
+                scrollContainerRef={scrollContainerRef}
+                jumpToChapterRef={epubJumpToChapterRef}
+              />
+            ) : (
+              <PdfViewport
+                docHash={activeDocHash}
+                pageEntries={pageEntries}
+                defaultAspectRatio={meta.aspectRatio || 0.77}
+                overlaysByPageId={overlaysByPageId}
+                pinPeekMode={pinPeekMode}
+                onPinPeekCaptured={() => setPinPeekMode(false)}
+                scrollContainerRef={scrollContainerRef}
+                scrollToPageRef={viewportScrollToPageRef}
+              />
+            )}
+
+            <ScratchpadDrawer
               docHash={activeDocHash}
-              pageEntries={pageEntries}
-              defaultAspectRatio={meta.aspectRatio || 0.77}
-              overlaysByPageId={overlaysByPageId}
-              pinPeekMode={pinPeekMode}
-              onPinPeekCaptured={() => setPinPeekMode(false)}
-              scrollContainerRef={scrollContainerRef}
-              scrollToPageRef={viewportScrollToPageRef}
+              isEpub={isEpub}
+              onJumpToChapter={(idx) => jumpToChapter(idx, null)}
             />
-
-            <ScratchpadDrawer docHash={activeDocHash} />
           </div>
         </>
       )}
 
-      {/* Floating Study & Edit Tool Trays */}
-      {!isQuarantined && (
+      {/* Floating Study & Edit Tool Trays (PDF only) */}
+      {!isQuarantined && !isEpub && (
         <>
           <StudyToolbar
             onInsertPageBelow={handleInsertPageBelow}
@@ -386,30 +427,35 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
           />
 
           <EditToolbar onInsertImageFile={handleInsertImageFile} />
-
-          <MobileBottomBar onExportPdf={handleExportPdf} />
         </>
       )}
 
+      {!isQuarantined && (
+        <MobileBottomBar isEpub={isEpub} onExportPdf={handleExportPdf} />
+      )}
+
       {/* Pinned Reference Formula Peek Cards */}
-      {(sidecar?.formulaPeeks ?? []).map((peek) => (
-        <FormulaPeekCard key={peek.id} docHash={activeDocHash} peek={peek} />
-      ))}
+      {!isEpub &&
+        (sidecar?.formulaPeeks ?? []).map((peek) => (
+          <FormulaPeekCard key={peek.id} docHash={activeDocHash} peek={peek} />
+        ))}
 
-      <PageOrganizerModal docHash={activeDocHash} pageEntries={pageEntries} />
+      {!isEpub && <PageOrganizerModal docHash={activeDocHash} pageEntries={pageEntries} />}
 
-      <BatchOcrModal
-        open={batchOcrOpen}
-        docHash={activeDocHash}
-        docTitle={meta.title}
-        collection={meta.collection}
-        pageCount={meta.pageCount || pageEntries.length}
-        currentPage={currentVisual}
-        onClose={() => setBatchOcrOpen(false)}
-      />
+      {!isEpub && (
+        <BatchOcrModal
+          open={batchOcrOpen}
+          docHash={activeDocHash}
+          docTitle={meta.title}
+          collection={meta.collection}
+          pageCount={meta.pageCount || pageEntries.length}
+          currentPage={currentVisual}
+          onClose={() => setBatchOcrOpen(false)}
+        />
+      )}
 
-      <ScreenshotModal />
-      {exportModalOpen && sidecar && (
+      {!isEpub && <ScreenshotModal />}
+      {!isEpub && exportModalOpen && sidecar && (
         <Suspense fallback={null}>
           <ExportOptionsModal
             docHash={activeDocHash}

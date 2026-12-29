@@ -1,15 +1,15 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bookmark,
   Camera,
   Download,
+  MoreHorizontal,
+  NotebookPen,
   PanelLeft,
-  Redo2,
   ScanText,
   Search,
   Settings,
-  Undo2,
   X,
 } from 'lucide-react';
 import type { AppMode } from '@/types/folio';
@@ -19,6 +19,7 @@ import { WindowControls } from '@/components/WindowControls';
 
 interface TopBarProps {
   totalVisualPages: number;
+  isEpub?: boolean;
   onExportPdf: () => void;
   exporting: boolean;
   onJumpToPage: (pageNum: number) => void;
@@ -33,6 +34,7 @@ const MODES: { id: AppMode; label: string }[] = [
 
 export const TopBar: React.FC<TopBarProps> = ({
   totalVisualPages,
+  isEpub = false,
   onExportPdf,
   exporting,
   onJumpToPage,
@@ -49,6 +51,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   const sidecars = useFolioStore((s) => s.sidecars);
   const tocOpen = useFolioStore((s) => s.tocOpen);
   const setTocOpen = useFolioStore((s) => s.setTocOpen);
+  const scratchpadOpen = useFolioStore((s) => s.scratchpadOpen);
+  const setScratchpadOpen = useFolioStore((s) => s.setScratchpadOpen);
   const comfortOpen = useFolioStore((s) => s.comfortOpen);
   const setComfortOpen = useFolioStore((s) => s.setComfortOpen);
   const openSearch = useFolioStore((s) => s.openSearch);
@@ -59,10 +63,6 @@ export const TopBar: React.FC<TopBarProps> = ({
   const setScreenshotMode = useFolioStore((s) => s.setScreenshotMode);
   const showToast = useFolioStore((s) => s.showToast);
   const preferences = useFolioStore((s) => s.preferences);
-  const undo = useFolioStore((s) => s.undo);
-  const redo = useFolioStore((s) => s.redo);
-  const canUndo = useFolioStore((s) => s.canUndo());
-  const canRedo = useFolioStore((s) => s.canRedo());
   const toggleBookmark = useFolioStore((s) => s.toggleBookmark);
 
   const { isDesktopTauri } = usePlatform();
@@ -70,6 +70,26 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   const [editingPage, setEditingPage] = useState(false);
   const [pageInput, setPageInput] = useState('');
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreWrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (moreWrapRef.current && !moreWrapRef.current.contains(e.target as Node)) {
+        setMoreOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMoreOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [moreOpen]);
 
   const activeMeta = library.find((d) => d.docHash === activeDocHash);
   const activeSidecar = activeDocHash ? sidecars[activeDocHash] : undefined;
@@ -83,7 +103,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   });
   // Keep TopBar in normal flex flow while a security banner is visible so it never covers the warning
   const useFixedOverlay = mode === 'read' && !hasVisibleSecurityBanner;
-  const autoRetract = useFixedOverlay && preferences.autoHideTopBarInRead && !hudVisible;
+  const autoRetract =
+    useFixedOverlay && preferences.autoHideTopBarInRead && !hudVisible && !moreOpen && !editingPage;
 
   return (
     <>
@@ -99,14 +120,17 @@ export const TopBar: React.FC<TopBarProps> = ({
         onMouseEnter={() => {
           if (mode === 'read') setHudVisible(true);
         }}
-        className="w-full shrink-0 z-30 border-b transition-all duration-200 flex items-center justify-between px-3 sm:px-4 min-h-[36px] md:min-h-[44px]"
+        onFocusCapture={() => {
+          if (mode === 'read') setHudVisible(true);
+        }}
+        className="w-full shrink-0 z-30 border-b transition-[transform,opacity] duration-200 flex items-center justify-between px-3 sm:px-4"
         {...dragProps}
         style={{
           backgroundColor: 'var(--bg-chrome)',
           borderColor: 'var(--divider-hairline)',
           color: 'var(--text-ink)',
           paddingTop: 'var(--safe-top)',
-          minHeight: 'calc(40px + var(--safe-top))',
+          minHeight: 'calc(38px + var(--safe-top))',
           transform: autoRetract ? 'translateY(-100%)' : 'translateY(0)',
           opacity: autoRetract ? 0 : 1,
           position: useFixedOverlay ? 'fixed' : 'relative',
@@ -115,37 +139,39 @@ export const TopBar: React.FC<TopBarProps> = ({
           right: 0,
         }}
       >
-        {/* Left: < Desk + TOC + Document Tabs */}
-        <div className="flex items-center gap-1.5 min-w-0">
+        {/* Left: Quiet Desk Back + Sidebar Toggle + Borderless Tabs */}
+        <div className="flex items-center gap-1 min-w-0">
           <button
             type="button"
             onClick={goToDesk}
-            className="h-7 px-2 flex items-center gap-1 text-xs font-medium folio-radius-ui hover:opacity-80 cursor-pointer shrink-0"
+            className="folio-tactile-btn h-7 px-2 flex items-center gap-1 text-xs font-medium rounded-full hover:bg-black/5 cursor-pointer shrink-0"
             style={{ color: 'var(--text-muted)' }}
+            title="Back to Reading Desk"
           >
             <ArrowLeft size={14} />
-            <span>Desk</span>
+            <span className="hidden md:inline">Desk</span>
           </button>
 
           <button
             type="button"
             onClick={() => setTocOpen(!tocOpen)}
-            className="h-7 w-7 flex items-center justify-center folio-radius-ui cursor-pointer shrink-0"
+            aria-pressed={tocOpen}
+            className="folio-tactile-btn h-7 w-7 flex items-center justify-center rounded-full cursor-pointer shrink-0 hover:bg-black/5"
             style={{
               backgroundColor: tocOpen
                 ? 'color-mix(in srgb, var(--accent) 14%, transparent)'
                 : 'transparent',
               color: tocOpen ? 'var(--accent)' : 'var(--text-muted)',
             }}
-            title="Thumbnails & Contents"
-            aria-label="Toggle Thumbnails and Contents"
+            title={isEpub ? 'Table of Contents' : 'Contents & Thumbnails'}
+            aria-label={isEpub ? 'Toggle Table of Contents' : 'Toggle Thumbnails and Contents'}
           >
-            <PanelLeft size={15} />
+            <PanelLeft size={14.5} />
           </button>
 
-          {/* Compact Document Tabs when multiple lectures are open */}
+          {/* Whisper-Quiet Borderless Document Tabs when multiple documents are open */}
           {openTabs.length > 1 && (
-            <div className="hidden lg:flex items-center gap-1 ml-1 max-w-[260px] overflow-x-auto">
+            <div className="hidden lg:flex items-center gap-0.5 ml-1 max-w-[260px] overflow-x-auto no-scrollbar">
               {openTabs.map((hash) => {
                 const doc = library.find((d) => d.docHash === hash);
                 if (!doc) return null;
@@ -153,11 +179,13 @@ export const TopBar: React.FC<TopBarProps> = ({
                 return (
                   <div
                     key={hash}
-                    className="flex items-center gap-1 pl-2 pr-1 h-7 text-[11px] folio-radius-ui border shrink-0 max-w-[140px]"
+                    className="group flex items-center gap-1 pl-2.5 pr-1.5 h-6 text-[11px] rounded-full shrink-0 max-w-[136px] transition-colors"
                     style={{
-                      backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
-                      borderColor: active ? 'var(--border-subtle)' : 'transparent',
+                      backgroundColor: active
+                        ? 'color-mix(in srgb, var(--bg-paper) 92%, transparent)'
+                        : 'transparent',
                       color: active ? 'var(--text-ink)' : 'var(--text-muted)',
+                      boxShadow: active ? '0 1px 2px rgba(0,0,0,0.05)' : 'none',
                     }}
                   >
                     <button
@@ -170,10 +198,10 @@ export const TopBar: React.FC<TopBarProps> = ({
                     <button
                       type="button"
                       onClick={() => closeTab(hash)}
-                      className="opacity-60 hover:opacity-100 cursor-pointer"
+                      className="opacity-0 group-hover:opacity-75 group-focus-within:opacity-75 hover:!opacity-100 transition-opacity cursor-pointer"
                       aria-label={`Close ${doc.title}`}
                     >
-                      <X size={11} />
+                      <X size={10.5} />
                     </button>
                   </div>
                 );
@@ -182,13 +210,14 @@ export const TopBar: React.FC<TopBarProps> = ({
           )}
         </div>
 
-        {/* Center: Quiet Title + tabular-nums Page Indicator */}
+        {/* Center: Quiet Title + Tabular Page Counter + Bookmark */}
         <div
-          className="flex items-center justify-center gap-2 min-w-0 px-2 flex-1"
+          className="flex items-center justify-center gap-1.5 min-w-0 px-2 flex-1"
           {...dragProps}
         >
           <span
-            className="hidden sm:inline text-xs font-medium truncate max-w-[240px] md:max-w-[340px]"
+            className="hidden sm:inline text-xs font-medium truncate max-w-[220px] md:max-w-[320px]"
+            style={{ color: 'var(--text-ink)' }}
             {...dragProps}
           >
             {activeMeta?.title ?? 'Untitled'}
@@ -205,13 +234,14 @@ export const TopBar: React.FC<TopBarProps> = ({
             >
               <input
                 type="number"
+                inputMode="numeric"
                 min={1}
                 max={totalVisualPages}
                 autoFocus
                 value={pageInput}
                 onChange={(e) => setPageInput(e.target.value)}
                 onBlur={() => setEditingPage(false)}
-                className="w-14 h-6 px-1.5 text-center text-xs tabular-nums border folio-radius-ui outline-none"
+                className="w-20 h-6 px-2 text-center text-xs tabular-nums border rounded-full outline-none"
                 style={{
                   backgroundColor: 'var(--bg-paper)',
                   borderColor: 'var(--accent)',
@@ -225,15 +255,12 @@ export const TopBar: React.FC<TopBarProps> = ({
                 setPageInput(String(currentPage));
                 setEditingPage(true);
               }}
-              className="px-2 py-0.5 text-xs tabular-nums folio-radius-ui hover:opacity-80 cursor-pointer"
-              style={{
-                color: 'var(--text-muted)',
-                backgroundColor:
-                  'color-mix(in srgb, var(--bg-desk) 55%, transparent)',
-              }}
-              title="Click to jump to page"
+              className="px-2 py-0.5 text-[11px] tabular-nums rounded-full hover:bg-black/5 cursor-pointer transition-colors"
+              style={{ color: 'var(--text-muted)' }}
+              title={isEpub ? 'Click to jump to chapter' : 'Click to jump to page'}
             >
-              {currentPage} / {totalVisualPages}
+              {isEpub ? 'Ch. ' : ''}
+              {currentPage} <span className="opacity-50">/</span> {totalVisualPages}
             </button>
           )}
 
@@ -241,115 +268,102 @@ export const TopBar: React.FC<TopBarProps> = ({
             <button
               type="button"
               onClick={() => toggleBookmark(activeDocHash, currentPage)}
-              className="hidden sm:flex h-6 w-6 items-center justify-center folio-radius-ui cursor-pointer"
+              aria-pressed={isBookmarked}
+              className={`folio-tactile-btn hidden sm:flex h-6 w-6 items-center justify-center rounded-full cursor-pointer transition-opacity ${
+                isBookmarked ? 'opacity-100' : 'opacity-55 hover:opacity-100'
+              }`}
               style={{ color: isBookmarked ? 'var(--ink-correct)' : 'var(--text-muted)' }}
-              title={isBookmarked ? 'Remove bookmark' : 'Bookmark page'}
+              title={
+                isBookmarked
+                  ? 'Remove bookmark'
+                  : isEpub
+                  ? 'Bookmark chapter'
+                  : 'Bookmark page'
+              }
+              aria-label={isEpub ? 'Toggle chapter bookmark' : 'Toggle page bookmark'}
             >
-              <Bookmark size={13} fill={isBookmarked ? 'currentColor' : 'none'} />
+              <Bookmark size={12.5} fill={isBookmarked ? 'currentColor' : 'none'} />
             </button>
           )}
         </div>
 
-        {/* Right: 3-way Mode Switch + Undo/Redo + Search + Aa + Settings + Export PDF */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          {/* Desktop Undo/Redo */}
-          {mode !== 'read' && (
-            <div className="hidden md:flex items-center gap-0.5 mr-1">
-              <button
-                type="button"
-                disabled={!canUndo}
-                onClick={undo}
-                className="h-7 w-7 flex items-center justify-center folio-radius-ui disabled:opacity-30 cursor-pointer"
-                style={{ color: 'var(--text-muted)' }}
-                title="Undo (Ctrl+Z)"
-              >
-                <Undo2 size={14} />
-              </button>
-              <button
-                type="button"
-                disabled={!canRedo}
-                onClick={redo}
-                className="h-7 w-7 flex items-center justify-center folio-radius-ui disabled:opacity-30 cursor-pointer"
-                style={{ color: 'var(--text-muted)' }}
-                title="Redo (Ctrl+Shift+Z)"
-              >
-                <Redo2 size={14} />
-              </button>
+        {/* Right: Minimalist 4-Control Cluster (Mode Pill + Search + Aa + More Overflow) */}
+        <div className="flex items-center gap-1 shrink-0">
+          {!isEpub && screenshotMode && (
+            <button
+              type="button"
+              onClick={() => setScreenshotMode(false)}
+              className="folio-tactile-btn hidden md:flex h-6 px-2.5 mr-1 items-center gap-1 text-[11px] font-medium rounded-full cursor-pointer"
+              style={{
+                backgroundColor: 'var(--accent)',
+                color: '#FCFBF8',
+              }}
+              title="Cancel screenshot snip (Esc)"
+            >
+              <Camera size={12} />
+              <span>Snipping</span>
+              <X size={11} />
+            </button>
+          )}
+
+          {/* Borderless Capsule 3-Way Mode Switch (PDF only; EPUB uses minimalist Read view) */}
+          {!isEpub && (
+            <div
+              className="hidden md:flex items-center p-0.5 rounded-full mr-1"
+              style={{
+                backgroundColor: 'color-mix(in srgb, var(--bg-desk) 82%, transparent)',
+              }}
+              role="tablist"
+              aria-label="Workspace mode"
+            >
+              {MODES.map((m) => {
+                const active = mode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setMode(m.id)}
+                    className="px-2.5 py-0.5 text-[11px] font-medium transition-colors rounded-full cursor-pointer"
+                    style={{
+                      backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
+                      color: active ? 'var(--text-ink)' : 'var(--text-muted)',
+                      boxShadow: active ? '0 1px 2px rgba(0,0,0,0.06)' : 'none',
+                    }}
+                  >
+                    {m.label}
+                  </button>
+                );
+              })}
             </div>
           )}
 
-          {/* Calm 3-way Segmented Mode Switch (hidden on small mobile; lives in bottom thumb pill) */}
-          <div
-            className="hidden md:flex items-center p-0.5 border folio-radius-ui"
-            style={{
-              backgroundColor: 'var(--bg-desk)',
-              borderColor: 'var(--border-subtle)',
-            }}
-            role="tablist"
-            aria-label="Workspace mode"
-          >
-            {MODES.map((m) => {
-              const active = mode === m.id;
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setMode(m.id)}
-                  className="px-2.5 py-1 text-xs font-medium transition-colors folio-radius-ui cursor-pointer"
-                  style={{
-                    backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
-                    color: active ? 'var(--text-ink)' : 'var(--text-muted)',
-                    boxShadow: active ? '0 1px 2px rgba(0,0,0,0.06)' : 'none',
-                  }}
-                >
-                  {m.label}
-                </button>
-              );
-            })}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => {
-              const next = !screenshotMode;
-              setScreenshotMode(next);
-              if (next) showToast('Drag a box on any page to screenshot');
-            }}
-            className="hidden md:flex h-7 px-2 items-center gap-1 text-xs font-medium border folio-radius-ui cursor-pointer transition-colors"
-            style={{
-              backgroundColor: screenshotMode ? 'var(--accent)' : 'transparent',
-              borderColor: screenshotMode ? 'var(--accent)' : 'transparent',
-              color: screenshotMode ? '#FCFBF8' : 'var(--text-muted)',
-            }}
-            title="Screenshot Region (Ctrl+Shift+X)"
-            aria-label="Screenshot Region"
-          >
-            <Camera size={14} />
-            <span className="hidden lg:inline">Snip</span>
-          </button>
-
-          {onOpenBatchOcr && (
+          {isEpub && (
             <button
               type="button"
-              onClick={onOpenBatchOcr}
-              className="hidden md:flex h-7 px-2 items-center gap-1 text-xs font-medium folio-radius-ui cursor-pointer hover:bg-black/5 transition-colors"
-              style={{ color: 'var(--text-muted)' }}
-              title="Scan Book / Image PDF Text (OCR)"
-              aria-label="Scan Book Text (OCR)"
+              onClick={() => setScratchpadOpen(!scratchpadOpen)}
+              aria-pressed={scratchpadOpen}
+              className="folio-tactile-btn hidden md:flex h-7 w-7 items-center justify-center rounded-full hover:bg-black/5 cursor-pointer"
+              style={{
+                backgroundColor: scratchpadOpen
+                  ? 'color-mix(in srgb, var(--accent) 14%, transparent)'
+                  : 'transparent',
+                color: scratchpadOpen ? 'var(--accent)' : 'var(--text-muted)',
+              }}
+              title="Notes & Highlights (s)"
+              aria-label="Toggle Notes and Highlights"
             >
-              <ScanText size={14} />
-              <span className="hidden lg:inline">Scan Text</span>
+              <NotebookPen size={14} />
             </button>
           )}
 
           <button
             type="button"
             onClick={() => openSearch(false)}
-            className="hidden md:flex h-7 w-7 items-center justify-center folio-radius-ui cursor-pointer"
+            className="folio-tactile-btn hidden md:flex h-7 w-7 items-center justify-center rounded-full hover:bg-black/5 cursor-pointer"
             style={{ color: 'var(--text-muted)' }}
-            title="Search (/ or Ctrl+Shift+F)"
+            title="Search document (/ or Ctrl+Shift+F)"
             aria-label="Search document"
           >
             <Search size={14} />
@@ -358,47 +372,157 @@ export const TopBar: React.FC<TopBarProps> = ({
           <button
             type="button"
             onClick={() => setComfortOpen(!comfortOpen)}
-            className="hidden md:flex h-7 px-2 items-center justify-center text-xs font-medium border folio-radius-ui cursor-pointer"
+            aria-pressed={comfortOpen}
+            className="folio-tactile-btn hidden md:flex h-7 w-7 items-center justify-center text-xs font-medium rounded-full hover:bg-black/5 cursor-pointer"
             style={{
-              backgroundColor: comfortOpen ? 'var(--bg-paper)' : 'transparent',
-              borderColor: comfortOpen ? 'var(--border-subtle)' : 'transparent',
-              color: 'var(--text-ink)',
+              backgroundColor: comfortOpen
+                ? 'color-mix(in srgb, var(--accent) 14%, transparent)'
+                : 'transparent',
+              color: comfortOpen ? 'var(--accent)' : 'var(--text-muted)',
             }}
             title="Paper Look & Comfort"
+            aria-label="Paper Look and Comfort"
           >
             Aa
           </button>
 
-          <button
-            type="button"
-            onClick={() => setScreen('settings')}
-            className="h-7 w-7 flex items-center justify-center folio-radius-ui cursor-pointer"
-            style={{ color: 'var(--text-muted)' }}
-            title="Settings (Ctrl+,)"
-            aria-label="Settings"
-          >
-            <Settings size={14} />
-          </button>
+          {/* Progressive-Disclosure Overflow Menu (Export, Snip, Scan Text, Settings) */}
+          <div ref={moreWrapRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setMoreOpen((v) => !v)}
+              aria-haspopup="menu"
+              aria-expanded={moreOpen}
+              aria-label="Document tools and export"
+              title="Tools & Export"
+              className="folio-tactile-btn h-7 w-7 flex items-center justify-center rounded-full hover:bg-black/5 cursor-pointer"
+              style={{
+                backgroundColor: moreOpen
+                  ? 'color-mix(in srgb, var(--text-ink) 8%, transparent)'
+                  : 'transparent',
+                color: moreOpen ? 'var(--text-ink)' : 'var(--text-muted)',
+              }}
+            >
+              <MoreHorizontal size={15} />
+            </button>
 
-          <button
-            type="button"
-            disabled={exporting}
-            onClick={onExportPdf}
-            className="h-7 px-2.5 flex items-center gap-1.5 text-xs font-medium border folio-radius-ui transition-colors cursor-pointer"
-            style={{
-              backgroundColor:
-                mode === 'edit' ? 'var(--accent)' : 'var(--bg-paper)',
-              borderColor:
-                mode === 'edit' ? 'var(--accent)' : 'var(--border-subtle)',
-              color: mode === 'edit' ? '#FCFBF8' : 'var(--text-ink)',
-            }}
-            title="Export PDF, password-protect, images, or notes backup"
-          >
-            <Download size={13} />
-            <span className="hidden sm:inline">
-              {exporting ? 'Exporting…' : 'Export PDF'}
-            </span>
-          </button>
+            {moreOpen && (
+              <div
+                role="menu"
+                aria-label="Document tools"
+                className="folio-popover-enter absolute right-0 top-[calc(100%+6px)] w-56 py-1.5 border rounded-xl z-50 select-none"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  borderColor: 'var(--border-subtle)',
+                  boxShadow: 'var(--shadow-float)',
+                  color: 'var(--text-ink)',
+                }}
+              >
+                {!isEpub && (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={exporting}
+                      onClick={() => {
+                        setMoreOpen(false);
+                        onExportPdf();
+                      }}
+                      className="folio-menu-item w-full px-3 py-1.5 text-xs flex items-center justify-between gap-2 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2 font-medium">
+                        <Download size={13.5} style={{ color: 'var(--accent)' }} />
+                        <span>{exporting ? 'Exporting…' : 'Export PDF…'}</span>
+                      </span>
+                      <span className="text-[10px] font-mono opacity-55">Ctrl+E</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        const next = !screenshotMode;
+                        setScreenshotMode(next);
+                        if (next) showToast('Drag a box on any page to screenshot');
+                      }}
+                      className="folio-menu-item w-full px-3 py-1.5 text-xs flex items-center justify-between gap-2 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Camera size={13.5} style={{ color: 'var(--text-muted)' }} />
+                        <span>{screenshotMode ? 'Cancel Region Snip' : 'Snip Region'}</span>
+                      </span>
+                      <span className="text-[10px] font-mono opacity-55">Ctrl+Shift+X</span>
+                    </button>
+
+                    {onOpenBatchOcr && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreOpen(false);
+                          onOpenBatchOcr();
+                        }}
+                        className="folio-menu-item w-full px-3 py-1.5 text-xs flex items-center justify-between gap-2 cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2">
+                          <ScanText size={13.5} style={{ color: 'var(--text-muted)' }} />
+                          <span>Scan Book Text (OCR)</span>
+                        </span>
+                      </button>
+                    )}
+
+                    <div
+                      role="separator"
+                      className="my-1 h-[1px]"
+                      style={{ backgroundColor: 'var(--divider-hairline)' }}
+                    />
+                  </>
+                )}
+
+                {isEpub && (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        setScratchpadOpen(!scratchpadOpen);
+                      }}
+                      className="folio-menu-item w-full px-3 py-1.5 text-xs flex items-center justify-between gap-2 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2">
+                        <NotebookPen size={13.5} style={{ color: 'var(--text-muted)' }} />
+                        <span>{scratchpadOpen ? 'Hide Notes' : 'Notes & Highlights'}</span>
+                      </span>
+                      <span className="text-[10px] font-mono opacity-55">S</span>
+                    </button>
+                    <div
+                      role="separator"
+                      className="my-1 h-[1px]"
+                      style={{ backgroundColor: 'var(--divider-hairline)' }}
+                    />
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    setScreen('settings');
+                  }}
+                  className="folio-menu-item w-full px-3 py-1.5 text-xs flex items-center justify-between gap-2 cursor-pointer"
+                >
+                  <span className="flex items-center gap-2">
+                    <Settings size={13.5} style={{ color: 'var(--text-muted)' }} />
+                    <span>Settings</span>
+                  </span>
+                  <span className="text-[10px] font-mono opacity-55">Ctrl+,</span>
+                </button>
+              </div>
+            )}
+          </div>
 
           <WindowControls />
         </div>

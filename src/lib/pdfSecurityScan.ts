@@ -1,4 +1,5 @@
 import { isTauriRuntime, loadDocumentBinary } from '@/lib/storage';
+import { SieveCache } from '@/lib/sieveCache';
 
 export type PdfSecuritySeverity = 'high' | 'warning' | 'info';
 export type PdfSecurityRiskLevel = 'safe' | 'caution' | 'high';
@@ -26,7 +27,7 @@ export interface PdfSecurityReport {
 }
 
 const HEADER_PROBE_BYTES = 1024;
-const TAIL_PROBE_BYTES = 4096;
+const TAIL_PROBE_BYTES = 64 * 1024;
 
 const FILE_SCHEME_BYTES = [0x66, 0x69, 0x6c, 0x65, 0x3a, 0x2f, 0x2f]; // file://
 const LOCALHOST_BYTES = [0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x68, 0x6f, 0x73, 0x74]; // localhost
@@ -134,7 +135,11 @@ function detectPolyglotPrefix(prefix: Uint8Array): string | null {
   return null;
 }
 
-function findTrailingAfterEof(tail: Uint8Array): { hasEof: boolean; trailingBytes: number } {
+function findTrailingAfterEof(tail: Uint8Array): {
+  hasEof: boolean;
+  trailingBytes: number;
+  trailingExecReason: string | null;
+} {
   const marker = [0x25, 0x25, 0x45, 0x4f, 0x46]; // %%EOF
   for (let i = tail.length - marker.length; i >= 0; i -= 1) {
     let matched = true;
@@ -145,6 +150,17 @@ function findTrailingAfterEof(tail: Uint8Array): { hasEof: boolean; trailingByte
       }
     }
     if (matched) {
+      let firstNonWs = i + marker.length;
+      while (firstNonWs < tail.length) {
+        const b = tail[firstNonWs];
+        if (b === 0 || b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d || b === 0x0c) {
+          firstNonWs += 1;
+        } else {
+          break;
+        }
+      }
+      const trimmed = tail.subarray(firstNonWs, Math.min(tail.length, firstNonWs + 64));
+      const trailingExecReason = trimmed.length >= 4 ? detectPolyglotPrefix(trimmed) : null;
       let nonWs = 0;
       for (let j = i + marker.length; j < tail.length; j += 1) {
         const b = tail[j];
@@ -152,10 +168,10 @@ function findTrailingAfterEof(tail: Uint8Array): { hasEof: boolean; trailingByte
           nonWs += 1;
         }
       }
-      return { hasEof: true, trailingBytes: nonWs };
+      return { hasEof: true, trailingBytes: nonWs, trailingExecReason };
     }
   }
-  return { hasEof: false, trailingBytes: 0 };
+  return { hasEof: false, trailingBytes: 0, trailingExecReason: null };
 }
 
 function isPdfWs(b: number): boolean {
@@ -418,6 +434,168 @@ interface ScanCoreResult {
   pendingFlateMathml: Uint8Array[];
 }
 
+const MAX_OPEN_ACTION_REFS = 16;
+const MAX_OBJ_GOTO_MAP_ENTRIES = 65_536;
+const BENIGN_DEST_MODES = new Set([
+  'Fit',
+  'FitH',
+  'FitV',
+  'FitR',
+  'FitB',
+  'FitBH',
+  'FitBV',
+  'XYZ',
+]);
+
+function parsePdfIndirectRef(bytes: Uint8Array, start: number): string | null {
+  const len = bytes.length;
+  let p = start;
+  while (p < len && isPdfWs(bytes[p])) p += 1;
+  const objStart = p;
+  let objNum = 0;
+  while (p < len && bytes[p] >= 0x30 && bytes[p] <= 0x39 && p - objStart < 9) {
+    objNum = objNum * 10 + (bytes[p] - 0x30);
+    p += 1;
+  }
+  if (p === objStart || p >= len || !isPdfWs(bytes[p])) return null;
+  while (p < len && isPdfWs(bytes[p])) p += 1;
+  const genStart = p;
+  let genNum = 0;
+  while (p < len && bytes[p] >= 0x30 && bytes[p] <= 0x39 && p - genStart < 5) {
+    genNum = genNum * 10 + (bytes[p] - 0x30);
+    p += 1;
+  }
+  if (p === genStart || p >= len || !isPdfWs(bytes[p])) return null;
+  while (p < len && isPdfWs(bytes[p])) p += 1;
+  if (p < len && bytes[p] === 0x52 && (p + 1 === len || isPdfBoundary(bytes[p + 1]))) {
+    return `${objNum}:${genNum}`;
+  }
+  return null;
+}
+
+function parsePdfObjHeader(
+  bytes: Uint8Array,
+  start: number
+): { id: string; endIdx: number } | null {
+  const len = bytes.length;
+  let p = start;
+  const objStart = p;
+  let objNum = 0;
+  while (p < len && bytes[p] >= 0x30 && bytes[p] <= 0x39 && p - objStart < 9) {
+    objNum = objNum * 10 + (bytes[p] - 0x30);
+    p += 1;
+  }
+  if (p === objStart || p >= len || !isPdfWs(bytes[p])) return null;
+  while (p < len && isPdfWs(bytes[p])) p += 1;
+  const genStart = p;
+  let genNum = 0;
+  while (p < len && bytes[p] >= 0x30 && bytes[p] <= 0x39 && p - genStart < 5) {
+    genNum = genNum * 10 + (bytes[p] - 0x30);
+    p += 1;
+  }
+  if (p === genStart || p >= len || !isPdfWs(bytes[p])) return null;
+  while (p < len && isPdfWs(bytes[p])) p += 1;
+  if (
+    p + 3 <= len &&
+    bytes[p] === 0x6f &&
+    bytes[p + 1] === 0x62 &&
+    bytes[p + 2] === 0x6a &&
+    (p + 3 === len || isPdfBoundary(bytes[p + 3]))
+  ) {
+    return { id: `${objNum}:${genNum}`, endIdx: p + 3 };
+  }
+  return null;
+}
+
+function isInlineBenignGotoDict(bytes: Uint8Array, start: number): boolean {
+  const len = bytes.length;
+  if (start + 2 > len || bytes[start] !== 0x3c || bytes[start + 1] !== 0x3c) return false;
+  const limit = Math.min(len, start + 512);
+  let i = start + 2;
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let escaped = false;
+  let expectS = false;
+  let expectType = false;
+  let hasGotoS = false;
+  let hasDestD = false;
+
+  while (i < limit) {
+    const b = bytes[i];
+    if (parenDepth > 0) {
+      if (escaped) escaped = false;
+      else if (b === 0x5c) escaped = true;
+      else if (b === 0x28) parenDepth += 1;
+      else if (b === 0x29) parenDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (b === 0x28) {
+      parenDepth = 1;
+      escaped = false;
+      expectS = false;
+      expectType = false;
+      i += 1;
+      continue;
+    }
+    if (b === 0x3c && i + 1 < limit && bytes[i + 1] === 0x3c) return false;
+    if (b === 0x3e && i + 1 < limit && bytes[i + 1] === 0x3e) {
+      return bracketDepth === 0 && hasGotoS && hasDestD;
+    }
+    if (b === 0x5b) {
+      bracketDepth += 1;
+      expectS = false;
+      expectType = false;
+      i += 1;
+      continue;
+    }
+    if (b === 0x5d) {
+      if (bracketDepth === 0) return false;
+      bracketDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (b === 0x2f) {
+      let j = i + 1;
+      let name = '';
+      while (j < limit && name.length < 32) {
+        const c = bytes[j];
+        if (c === 0x23) return false;
+        if (isAsciiAlnum(c) || c === 0x5f || c === 0x2d || c === 0x2e || c === 0x2b) {
+          name += String.fromCharCode(c);
+          j += 1;
+        } else {
+          break;
+        }
+      }
+      if (!name) return false;
+      if (expectS) {
+        expectS = false;
+        if (name === 'GoTo') hasGotoS = true;
+        else return false;
+      } else if (expectType) {
+        expectType = false;
+        if (name !== 'Action') return false;
+      } else if (bracketDepth === 0) {
+        if (name === 'S') expectS = true;
+        else if (name === 'Type') expectType = true;
+        else if (name === 'D') hasDestD = true;
+        else return false;
+      } else if (!BENIGN_DEST_MODES.has(name)) {
+        return false;
+      }
+      i = j;
+      continue;
+    }
+    if (!isPdfWs(b)) {
+      expectS = false;
+      expectType = false;
+    }
+    i += 1;
+  }
+  return false;
+}
+
 function scanPdfBytesSecurityCore(
   bytes: Uint8Array,
   collectFlateMathml: boolean
@@ -429,7 +607,9 @@ function scanPdfBytesSecurityCore(
     header.offset > 0 ? detectPolyglotPrefix(bytes.subarray(0, header.offset)) : null;
 
   const tailStart = Math.max(0, totalBytes - TAIL_PROBE_BYTES);
-  const { hasEof, trailingBytes } = findTrailingAfterEof(bytes.subarray(tailStart));
+  const { hasEof, trailingBytes, trailingExecReason } = findTrailingAfterEof(
+    bytes.subarray(tailStart)
+  );
 
   const counts = new Map<string, number>();
   const pendingFlateMathml: Uint8Array[] = [];
@@ -472,6 +652,27 @@ function scanPdfBytesSecurityCore(
   let capturingFilespecName = false;
   let filespecName = '';
   let filespecNameOverflowed = false;
+  let currentObjId: string | null = null;
+  let objHasDict = false;
+  let objTopIsArray = false;
+  let objHasGotoS = false;
+  let objHasDestD = false;
+  let objHasNonGotoToken = false;
+  let expectActionS = false;
+  let expectActionType = false;
+  const openActionRefs: string[] = [];
+  const objBenignGoto = new Map<string, boolean>();
+
+  const recordObjGotoVerdict = (id: string, isBenign: boolean) => {
+    const existing = objBenignGoto.get(id);
+    if (existing !== undefined) {
+      if (!isBenign) objBenignGoto.set(id, false);
+      return;
+    }
+    if (objBenignGoto.size < MAX_OBJ_GOTO_MAP_ENTRIES) {
+      objBenignGoto.set(id, isBenign);
+    }
+  };
 
   const finalizeFilespecObj = () => {
     if (!objHasFilespec) return;
@@ -553,9 +754,23 @@ function scanPdfBytesSecurityCore(
     capturingFilespecName = false;
     filespecName = '';
     filespecNameOverflowed = false;
+    currentObjId = null;
+    objHasDict = false;
+    objTopIsArray = false;
+    objHasGotoS = false;
+    objHasDestD = false;
+    objHasNonGotoToken = false;
+    expectActionS = false;
+    expectActionType = false;
   };
 
   const finalizeCurrentObj = () => {
+    if (currentObjId !== null) {
+      const isBenign =
+        !objHasNonGotoToken &&
+        ((objHasDict && objHasGotoS && objHasDestD) || (objTopIsArray && !objHasDict));
+      recordObjGotoVerdict(currentObjId, isBenign);
+    }
     if (inMathmlStream) {
       inMathmlStream = false;
       bump('embedded_file');
@@ -756,6 +971,7 @@ function scanPdfBytesSecurityCore(
       continue;
     }
     if (cur === 0x3c && i + 1 < len && bytes[i + 1] === 0x3c) {
+      objHasDict = true;
       containerDepth += 1;
       if (containerDepth === 97) bump('nesting_bomb');
       prevByte = 0x3c;
@@ -769,6 +985,7 @@ function scanPdfBytesSecurityCore(
       continue;
     }
     if (cur === 0x5b) {
+      if (containerDepth === 0 && !objHasDict) objTopIsArray = true;
       containerDepth += 1;
       if (containerDepth === 97) bump('nesting_bomb');
     }
@@ -813,7 +1030,24 @@ function scanPdfBytesSecurityCore(
       if (cur !== 0x2f) {
         expectSubtypeValue = false;
         expectAfRelValue = false;
+        expectActionS = false;
+        expectActionType = false;
         pendingStringCtx = 'none';
+      }
+    }
+    if (
+      cur >= 0x30 &&
+      cur <= 0x39 &&
+      containerDepth === 0 &&
+      (prevByte === 0 || isPdfBoundary(prevByte))
+    ) {
+      const objHdr = parsePdfObjHeader(bytes, i);
+      if (objHdr) {
+        finalizeCurrentObj();
+        currentObjId = objHdr.id;
+        prevByte = 0x6a;
+        i = objHdr.endIdx;
+        continue;
       }
     }
     if (
@@ -850,6 +1084,9 @@ function scanPdfBytesSecurityCore(
           embedProbeStart = nextI;
         }
       }
+      if (currentObjId !== null) {
+        recordObjGotoVerdict(currentObjId, false);
+      }
       finalizeFilespecObj();
       resetObjTracking();
       prevByte = 0x0a;
@@ -860,8 +1097,12 @@ function scanPdfBytesSecurityCore(
     if (cur === 0x2f) {
       const prevExpectSubtype = expectSubtypeValue;
       const prevExpectAfRel = expectAfRelValue;
+      const prevExpectActionS = expectActionS;
+      const prevExpectActionType = expectActionType;
       expectSubtypeValue = false;
       expectAfRelValue = false;
+      expectActionS = false;
+      expectActionType = false;
       // '/' PDF name token with #XX hex-escape decoding
       const start = i + 1;
       let j = start;
@@ -884,6 +1125,24 @@ function scanPdfBytesSecurityCore(
           j += 1;
         } else {
           break;
+        }
+      }
+
+      if (currentObjId !== null && name.length > 0) {
+        if (hadEscape) {
+          objHasNonGotoToken = true;
+        } else if (prevExpectActionS) {
+          if (name === 'GoTo') objHasGotoS = true;
+          else objHasNonGotoToken = true;
+        } else if (prevExpectActionType) {
+          if (name !== 'Action') objHasNonGotoToken = true;
+        } else if (containerDepth <= 1 && objHasDict) {
+          if (name === 'S') expectActionS = true;
+          else if (name === 'Type') expectActionType = true;
+          else if (name === 'D') objHasDestD = true;
+          else objHasNonGotoToken = true;
+        } else if (!BENIGN_DEST_MODES.has(name)) {
+          objHasNonGotoToken = true;
         }
       }
 
@@ -913,7 +1172,17 @@ function scanPdfBytesSecurityCore(
       else if (name === 'OpenAction') {
         let p = j;
         while (p < len && isPdfWs(bytes[p])) p += 1;
-        canonical = p < len && bytes[p] === 0x5b ? 'open_action_dest' : 'open_action';
+        if (p < len && bytes[p] === 0x5b) {
+          canonical = 'open_action_dest';
+        } else if (!hadEscape && isInlineBenignGotoDict(bytes, p)) {
+          canonical = 'open_action_dest';
+        } else if (!hadEscape && openActionRefs.length < MAX_OPEN_ACTION_REFS) {
+          const refId = parsePdfIndirectRef(bytes, p);
+          if (refId) openActionRefs.push(refId);
+          else canonical = 'open_action';
+        } else {
+          canonical = 'open_action';
+        }
       } else if (name === 'AA') canonical = 'additional_actions';
       else if (name === 'XFA') canonical = 'xfa';
       else if (name === 'SubmitForm' || name === 'ImportData') canonical = 'submit_form';
@@ -948,6 +1217,10 @@ function scanPdfBytesSecurityCore(
     i += 1;
   }
   finalizeCurrentObj();
+  for (const refId of openActionRefs) {
+    if (objBenignGoto.get(refId) === true) bump('open_action_dest');
+    else bump('open_action');
+  }
 
   const findings: PdfSecurityFinding[] = [];
   const push = (
@@ -960,6 +1233,15 @@ function scanPdfBytesSecurityCore(
 
   if (polyglotReason) {
     push('polyglot_prefix', 'high', 'Polyglot Header Detected', polyglotReason, 1);
+  }
+  if (trailingExecReason) {
+    push(
+      'trailing_executable_payload',
+      'high',
+      'Executable / Archive Appended After %%EOF',
+      trailingExecReason,
+      trailingBytes
+    );
   }
   if (counts.has('launch')) {
     push(
@@ -1036,10 +1318,19 @@ function scanPdfBytesSecurityCore(
   if (obfuscatedNames > 0) {
     push(
       'obfuscated_name',
-      'warning',
+      'high',
       'Hex-Obfuscated PDF Keywords',
-      'Dangerous dictionary keys use #XX hex encoding, a technique often used to evade scanners.',
+      'Dangerous dictionary keys use #XX hex encoding, a technique used to evade security scanners.',
       obfuscatedNames
+    );
+  }
+  if (counts.has('jbig2') && (!header.version || !hasEof || trailingBytes > 1024 || obfuscatedNames > 0)) {
+    push(
+      'jbig2_suspicious_structure',
+      'high',
+      'JBIG2 Stream with Malformed Structure',
+      'Combines /JBIG2Decode compression with structural anomalies (missing header/EOF, trailing payload, or hex-obfuscated keys).',
+      counts.get('jbig2') ?? 1
     );
   }
   if (counts.has('xfa')) {
@@ -1108,9 +1399,9 @@ function scanPdfBytesSecurityCore(
   if (counts.has('jbig2')) {
     push(
       'jbig2',
-      'warning',
+      'info',
       'JBIG2 Image Stream',
-      'Uses /JBIG2Decode compression, which has historically carried parser risks.',
+      'Uses /JBIG2Decode scanned-page compression (standard in scanned books; rendered inside Folio\'s OS sandbox).',
       counts.get('jbig2') ?? 1
     );
   }
@@ -1269,18 +1560,14 @@ export async function scanPdfBytesSecurityAsync(bytes: Uint8Array): Promise<PdfS
   return { ...report, riskLevel, findings };
 }
 
-const securityReportCache = new Map<string, PdfSecurityReport>();
 const MAX_SECURITY_CACHE = 48;
+const securityReportCache = new SieveCache<string, PdfSecurityReport>(MAX_SECURITY_CACHE);
 
 export function getCachedSecurityReport(docHash: string): PdfSecurityReport | null {
   return securityReportCache.get(docHash) ?? null;
 }
 
 export function setCachedSecurityReport(docHash: string, report: PdfSecurityReport): void {
-  if (securityReportCache.size >= MAX_SECURITY_CACHE && !securityReportCache.has(docHash)) {
-    const oldest = securityReportCache.keys().next().value;
-    if (oldest) securityReportCache.delete(oldest);
-  }
   securityReportCache.set(docHash, report);
 }
 
@@ -1335,7 +1622,24 @@ export async function scanDocumentSecurity(
   }
   const bytes = await loadDocumentBinary(docHash);
   if (!bytes) return null;
-  const report = await scanPdfBytesSecurityAsync(bytes);
+  const isZipEpub =
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    bytes[2] === 0x03 &&
+    bytes[3] === 0x04 &&
+    !bytes.subarray(0, Math.min(bytes.byteLength, 1024)).some(
+      (_, i, a) =>
+        i + 4 < a.length &&
+        a[i] === 0x25 &&
+        a[i + 1] === 0x50 &&
+        a[i + 2] === 0x44 &&
+        a[i + 3] === 0x46 &&
+        a[i + 4] === 0x2d
+    );
+  const report = isZipEpub
+    ? await (await import('@/lib/epubEngine')).scanEpubBytesSecurityAsync(bytes)
+    : await scanPdfBytesSecurityAsync(bytes);
   setCachedSecurityReport(docHash, report);
   return report;
 }

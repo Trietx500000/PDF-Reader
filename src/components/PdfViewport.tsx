@@ -41,6 +41,8 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
   scrollToPageRef,
 }) => {
   const mode = useFolioStore((s) => s.mode);
+  const bookZenMode = useFolioStore((s) => s.bookZenMode);
+  const hudVisible = useFolioStore((s) => s.hudVisible);
   const preferences = useFolioStore((s) => s.preferences);
   const sidecar = useFolioStore((s) => s.sidecars[docHash]);
   const scrollRestoreNonce = useFolioStore((s) => s.scrollRestoreNonce);
@@ -878,7 +880,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
         </div>
       </div>
 
-      {/* Single / Spread Page Turn Controls */}
+      {/* Quiet Edge-Hover Page Turn Controls (Single / Spread) */}
       {(isSinglePage || isSpread) && (
         <div className="pointer-events-none fixed inset-y-0 left-0 right-0 flex items-center justify-between px-3 z-20">
           <button
@@ -891,10 +893,10 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
                 pageEntries.length
               )
             }
-            className="pointer-events-auto w-9 h-9 flex items-center justify-center border folio-tray-shadow folio-radius-ui disabled:opacity-25 cursor-pointer"
+            className="folio-tactile-btn pointer-events-auto w-9 h-9 flex items-center justify-center rounded-full opacity-35 hover:opacity-100 focus-visible:opacity-100 disabled:!opacity-0 disabled:pointer-events-none cursor-pointer transition-opacity"
             style={{
-              backgroundColor: 'var(--bg-surface)',
-              borderColor: 'var(--border-subtle)',
+              backgroundColor: 'color-mix(in srgb, var(--bg-surface) 88%, transparent)',
+              boxShadow: 'var(--shadow-paper)',
               color: 'var(--text-ink)',
             }}
             aria-label="Previous page"
@@ -912,10 +914,10 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
                 pageEntries.length
               )
             }
-            className="pointer-events-auto w-9 h-9 flex items-center justify-center border folio-tray-shadow folio-radius-ui disabled:opacity-25 cursor-pointer"
+            className="folio-tactile-btn pointer-events-auto w-9 h-9 flex items-center justify-center rounded-full opacity-35 hover:opacity-100 focus-visible:opacity-100 disabled:!opacity-0 disabled:pointer-events-none cursor-pointer transition-opacity"
             style={{
-              backgroundColor: 'var(--bg-surface)',
-              borderColor: 'var(--border-subtle)',
+              backgroundColor: 'color-mix(in srgb, var(--bg-surface) 88%, transparent)',
+              boxShadow: 'var(--shadow-paper)',
               color: 'var(--text-ink)',
             }}
             aria-label="Next page"
@@ -925,28 +927,35 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
         </div>
       )}
 
-      {/* Subtle Bottom-Right Zoom Pill (Desktop) */}
+      {/* Whisper-Quiet Bottom-Right Zoom Pill (fades into background during focused reading) */}
       <div
-        className="hidden md:flex fixed right-5 z-20 items-center gap-1 px-1.5 py-1 border folio-tray-shadow folio-radius-ui text-xs tabular-nums"
+        className={`hidden md:flex fixed right-4 z-20 items-center gap-0.5 px-1.5 py-0.5 border rounded-full folio-tray-shadow text-[11px] tabular-nums transition-opacity duration-200 ${
+          bookZenMode
+            ? 'opacity-0 pointer-events-none'
+            : mode === 'read' && !hudVisible && Math.abs(zoom - 1) < 0.02
+              ? 'opacity-25 hover:opacity-100 focus-within:opacity-100'
+              : 'opacity-65 hover:opacity-100 focus-within:opacity-100'
+        }`}
         style={{
           bottom: 'calc(16px + var(--safe-bottom))',
           backgroundColor: 'var(--bg-surface)',
-          borderColor: 'var(--border-subtle)',
+          borderColor: 'var(--divider-hairline)',
           color: 'var(--text-muted)',
         }}
       >
         <button
           type="button"
           onClick={() => adjustZoom(docHash, -0.15)}
-          className="w-6 h-6 flex items-center justify-center folio-radius-ui hover:bg-black/5 cursor-pointer"
+          className="folio-tactile-btn w-6 h-6 flex items-center justify-center rounded-full hover:bg-black/5 cursor-pointer"
           title="Zoom out"
+          aria-label="Zoom out"
         >
-          <Minus size={12} />
+          <Minus size={11.5} />
         </button>
         <button
           type="button"
           onClick={() => setZoom(docHash, 1)}
-          className="px-1.5 cursor-pointer"
+          className="px-1.5 font-medium cursor-pointer hover:text-[var(--text-ink)]"
           title="Reset zoom to 100%"
         >
           {Math.round(zoom * 100)}%
@@ -954,10 +963,11 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
         <button
           type="button"
           onClick={() => adjustZoom(docHash, 0.15)}
-          className="w-6 h-6 flex items-center justify-center folio-radius-ui hover:bg-black/5 cursor-pointer"
+          className="folio-tactile-btn w-6 h-6 flex items-center justify-center rounded-full hover:bg-black/5 cursor-pointer"
           title="Zoom in"
+          aria-label="Zoom in"
         >
-          <Plus size={12} />
+          <Plus size={11.5} />
         </button>
       </div>
 

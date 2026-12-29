@@ -203,10 +203,10 @@ export const EditToolbar: React.FC<EditToolbarProps> = ({ onInsertImageFile }) =
             if (tag !== 'SELECT' && tag !== 'OPTION') e.preventDefault();
           }}
           onPointerDown={(e) => e.stopPropagation()}
-          className="mb-2 mx-auto w-fit flex items-center gap-1.5 px-2.5 py-1 border folio-tray-shadow folio-radius-ui"
+          className="mb-2 mx-auto w-fit flex items-center gap-1.5 px-2.5 py-1 border rounded-xl folio-tray-shadow"
           style={{
             backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-subtle)',
+            borderColor: 'var(--divider-hairline)',
             color: 'var(--text-ink)',
           }}
         >
@@ -229,10 +229,10 @@ export const EditToolbar: React.FC<EditToolbarProps> = ({ onInsertImageFile }) =
       {/* Floating Scan Math / Text Hint */}
       {(editTool === 'ocr-math' || editTool === 'ocr-text') && (
         <div
-          className="mb-2 mx-auto w-fit flex items-center gap-2.5 px-3 py-1.5 border folio-tray-shadow folio-radius-ui text-[11px]"
+          className="mb-2 mx-auto w-fit flex items-center gap-2.5 px-3 py-1.5 border rounded-xl folio-tray-shadow text-[11px]"
           style={{
             backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-subtle)',
+            borderColor: 'var(--divider-hairline)',
             color: 'var(--text-ink)',
           }}
         >
@@ -260,10 +260,10 @@ export const EditToolbar: React.FC<EditToolbarProps> = ({ onInsertImageFile }) =
       {/* Floating Stamp Picker */}
       {stampPickerOpen && editTool === 'stamp' && (
         <div
-          className="mb-2 mx-auto w-fit flex items-center gap-1 p-1 border folio-tray-shadow folio-radius-ui"
+          className="folio-popover-enter mb-2 mx-auto w-fit flex items-center gap-1 p-1 border rounded-xl folio-tray-shadow"
           style={{
             backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-subtle)',
+            borderColor: 'var(--divider-hairline)',
             color: 'var(--text-ink)',
           }}
         >
@@ -307,69 +307,84 @@ export const EditToolbar: React.FC<EditToolbarProps> = ({ onInsertImageFile }) =
       />
 
       <div
-        className="flex items-center gap-1 px-2 py-1.5 border folio-tray-shadow folio-radius-ui overflow-x-auto"
+        role="toolbar"
+        aria-label="Edit and homework tools"
+        {...({ focusgroup: 'toolbar wrap' } as React.HTMLAttributes<HTMLDivElement>)}
+        className="flex items-center gap-0.5 p-1 border rounded-2xl folio-tray-shadow overflow-x-auto no-scrollbar"
         style={{
           backgroundColor: 'var(--bg-surface)',
-          borderColor: 'var(--border-subtle)',
+          borderColor: 'var(--divider-hairline)',
           color: 'var(--text-ink)',
         }}
       >
-        {/* Undo / Redo */}
-        <button
-          type="button"
-          disabled={!canUndo}
-          onClick={undo}
-          className="h-8 w-8 flex items-center justify-center folio-radius-ui hover:bg-black/5 disabled:opacity-30 disabled:cursor-default cursor-pointer shrink-0"
-          style={{ color: 'var(--text-ink)' }}
-          title="Undo (Ctrl+Z)"
-          aria-label="Undo"
-        >
-          <Undo2 size={14} />
-        </button>
-        <button
-          type="button"
-          disabled={!canRedo}
-          onClick={redo}
-          className="h-8 w-8 flex items-center justify-center folio-radius-ui hover:bg-black/5 disabled:opacity-30 disabled:cursor-default cursor-pointer shrink-0"
-          style={{ color: 'var(--text-ink)' }}
-          title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
-          aria-label="Redo"
-        >
-          <Redo2 size={14} />
-        </button>
+        {/* History Group */}
+        <div role="group" aria-label="History" className="flex items-center gap-0.5">
+          <button
+            type="button"
+            disabled={!canUndo}
+            onClick={undo}
+            className="folio-tactile-btn h-8 w-8 flex items-center justify-center rounded-xl hover:bg-black/5 disabled:opacity-25 disabled:cursor-default cursor-pointer shrink-0"
+            style={{ color: 'var(--text-muted)' }}
+            title="Undo (Ctrl+Z)"
+            aria-label="Undo"
+          >
+            <Undo2 size={14.5} />
+          </button>
+          <button
+            type="button"
+            disabled={!canRedo}
+            onClick={redo}
+            className="folio-tactile-btn h-8 w-8 flex items-center justify-center rounded-xl hover:bg-black/5 disabled:opacity-25 disabled:cursor-default cursor-pointer shrink-0"
+            style={{ color: 'var(--text-muted)' }}
+            title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
+            aria-label="Redo"
+          >
+            <Redo2 size={14.5} />
+          </button>
+        </div>
 
-        <div
-          className="w-[1px] h-5 mx-1 shrink-0"
+        <span
+          role="separator"
+          aria-orientation="vertical"
+          className="w-[1px] h-4 mx-1 shrink-0"
           style={{ backgroundColor: 'var(--divider-hairline)' }}
         />
 
-        {tools.map((t) => {
-          const active = editTool === t.id;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={t.onClick}
-              className="h-8 px-2.5 flex items-center gap-1.5 text-xs font-medium whitespace-nowrap transition-colors folio-radius-ui cursor-pointer"
-              style={{
-                backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
-                color: active ? 'var(--ink-homework)' : 'var(--text-muted)',
-                border: active
-                  ? '1px solid var(--border-subtle)'
-                  : '1px solid transparent',
-              }}
-              title={t.hotkey ? `${t.label} (${t.hotkey})` : t.label}
-            >
-              {t.icon}
-              <span className="hidden sm:inline">{t.label}</span>
-              {t.hotkey && (
-                <span className="hidden lg:inline text-[10px] opacity-55 tabular-nums">
-                  {t.hotkey}
-                </span>
-              )}
-            </button>
-          );
-        })}
+        {/* Compact Icon-First Edit Tools */}
+        <div role="group" aria-label="Authoring tools" className="flex items-center gap-0.5">
+          {tools.map((t) => {
+            const isAction = t.id === 'pages' || t.id === 'image';
+            const active = !isAction && editTool === t.id;
+            const showDividerBefore = t.id === 'ocr-math';
+            return (
+              <React.Fragment key={t.id}>
+                {showDividerBefore && (
+                  <span
+                    role="separator"
+                    aria-orientation="vertical"
+                    className="w-[1px] h-4 mx-1 shrink-0"
+                    style={{ backgroundColor: 'var(--divider-hairline)' }}
+                  />
+                )}
+                <button
+                  type="button"
+                  {...(!isAction ? { 'aria-pressed': active } : {})}
+                  aria-label={t.label}
+                  onClick={t.onClick}
+                  className="folio-tactile-btn h-8 w-8 flex items-center justify-center rounded-xl hover:bg-black/5 cursor-pointer shrink-0"
+                  style={{
+                    backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
+                    color: active ? 'var(--ink-homework)' : 'var(--text-muted)',
+                    boxShadow: active ? '0 1px 3px rgba(0,0,0,0.08)' : 'none',
+                  }}
+                  title={t.hotkey ? `${t.label} (${t.hotkey})` : t.label}
+                >
+                  {t.icon}
+                </button>
+              </React.Fragment>
+            );
+          })}
+        </div>
       </div>
     </FloatingBottomTray>
   );

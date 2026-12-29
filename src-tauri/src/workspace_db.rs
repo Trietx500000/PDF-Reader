@@ -504,13 +504,15 @@ pub fn resolve_linked_pdf_in(db_path: &Path, doc_hash: &str) -> Result<Option<(P
             return Ok(None);
         }
     }
-    // Verify %PDF- header within first 1 KB so equal-sized non-PDF file swaps are rejected
+    // Verify %PDF- header (within first 1 KB) or EPUB ZIP magic (PK\x03\x04) so swapped files are rejected
     let Ok(mut f) = fs::File::open(&canonical) else {
         return Ok(None);
     };
     let mut probe = [0u8; 1024];
     let n = std::io::Read::read(&mut f, &mut probe).unwrap_or(0);
-    if n < 5 || !probe[..n].windows(5).any(|w| w == b"%PDF-") {
+    let is_pdf = n >= 5 && probe[..n].windows(5).any(|w| w == b"%PDF-");
+    let is_zip_epub = n >= 4 && probe[..n].starts_with(b"PK\x03\x04");
+    if !is_pdf && !is_zip_epub {
         return Ok(None);
     }
     Ok(Some((canonical, meta.len())))

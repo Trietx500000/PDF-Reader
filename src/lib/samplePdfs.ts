@@ -4,7 +4,13 @@ import {
   computeDocumentFingerprint,
   computeLegacyDocumentFingerprint,
 } from '@/lib/fingerprint';
-const loadPdfEngine = () => import('@/lib/pdfEngine');
+import {
+  isNativeEngineAvailable,
+  PDF_MAX_INDEX_PAGES,
+  PDF_MAX_WEB_INDEX_PAGES,
+  pdfEngine,
+} from '@/lib/pdfEngine';
+const loadEpubEngine = () => import('@/lib/epubEngine');
 import type { ImportedPdfPayload } from '@/lib/fileBridge';
 import { hasOpfsSupport, writeBlobToOpfs } from '@/lib/opfsStore';
 import {
@@ -452,18 +458,50 @@ function cleanPdfTitle(fileName: string, overrideTitle?: string): string {
   return (
     (overrideTitle ??
       fileName
-        .replace(/\.pdf$/i, '')
+        .replace(/\.(pdf|epub)$/i, '')
         .replace(/[_-]+/g, ' ')
         .trim()) ||
     'Untitled Document'
   );
 }
 
+async function indexEpubChaptersBackground(
+  docHash: string,
+  meta: FolioDocumentMeta,
+  spineCount: number
+): Promise<void> {
+  const { epubEngine } = await loadEpubEngine();
+  const searchableTitle = formatSearchableTitle(meta);
+  if (isTauriRuntime()) {
+    const handled = await epubEngine.indexSearchNative(docHash, searchableTitle);
+    if (handled !== null) return;
+  }
+  const indexed: IndexedPageText[] = [];
+  for (let i = 0; i < Math.min(spineCount, 500); i++) {
+    try {
+      const body = await epubEngine.extractChapterPlainText(docHash, i);
+      if (body) {
+        indexed.push({
+          docHash,
+          title: meta.title,
+          collection: meta.collection,
+          pageNum: i + 1,
+          body,
+        });
+      }
+    } catch {
+      // Skip unreadable chapter during background indexing
+    }
+  }
+  if (indexed.length > 0) {
+    await saveSearchPages(docHash, searchableTitle, indexed, { replaceExisting: true });
+  }
+}
+
 async function indexDocumentSearchPages(
   docHash: string,
   meta: FolioDocumentMeta
 ): Promise<void> {
-  const { pdfEngine, PDF_MAX_INDEX_PAGES } = await loadPdfEngine();
   const searchableTitle = formatSearchableTitle(meta);
   if (pdfEngine.indexDocumentSearchNative) {
     const handled = await pdfEngine.indexDocumentSearchNative(
@@ -489,7 +527,6 @@ async function indexDocumentSearchPagesCooperative(
   meta: FolioDocumentMeta,
   totalPages: number
 ): Promise<void> {
-  const { pdfEngine, PDF_MAX_WEB_INDEX_PAGES } = await loadPdfEngine();
   const searchableTitle = formatSearchableTitle(meta);
   const maxPages = isTauriRuntime()
     ? totalPages
@@ -556,13 +593,16 @@ export async function importPdfBytes(
       `PDF exceeds the maximum supported size (${Math.round(MAX_IMPORT_PDF_BYTES / (1024 * 1024))} MB).`
     );
   }
-  if (!hasPdfHeader(bytes)) {
-    throw new Error('Invalid PDF file (missing %PDF- signature).');
+  const { isZipEpubBytes, scanEpubBytesSecurityAsync } = await loadEpubEngine();
+  const isEpub = /\.epub$/i.test(opts.fileName) || isZipEpubBytes(bytes);
+
+  if (!isEpub && !hasPdfHeader(bytes)) {
+    throw new Error('Invalid document file (missing %PDF- or EPUB signature).');
   }
 
   const docHash = await computeDocumentFingerprint(bytes);
 
-  // Fast path: if this exact PDF is already stored locally, skip re-writing,
+  // Fast path: if this exact document is already stored locally, skip re-writing,
   // re-thumbnailing, and re-indexing so opening from File Explorer is instant.
   const [existingMeta, existingBinary] = await Promise.all([
     loadDocumentMeta(docHash),
@@ -575,6 +615,87 @@ export async function importPdfBytes(
     };
     void saveDocumentMeta(touched);
     return touched;
+  }
+
+  if (isEpub) {
+    const persistEpub = () => {
+      if (!isTauriRuntime() && hasOpfsSupport() && bytes.byteLength > 16 * 1024 * 1024) {
+        const copy = bytes.buffer.slice(
+          bytes.byteOffset,
+          bytes.byteOffset + bytes.byteLength
+        ) as ArrayBuffer;
+        return writeBlobToOpfs(docHash, new Blob([copy])).then(() => undefined);
+      }
+      return saveDocumentBinary(docHash, bytes);
+    };
+
+    const epubReport = await scanEpubBytesSecurityAsync(bytes);
+    setCachedSecurityReport(docHash, epubReport);
+    await persistEpub();
+
+    if (epubReport.riskLevel === 'high') {
+      const quarantinedMeta: FolioDocumentMeta = {
+        docHash,
+        format: 'epub',
+        title: cleanPdfTitle(opts.fileName, opts.title),
+        fileName: opts.fileName || 'Book.epub',
+        collection: opts.collection ?? 'Books',
+        pageCount: 0,
+        aspectRatio: 0.67,
+        fileSize: bytes.byteLength,
+        lastOpenedAt: Date.now(),
+        addedAt: Date.now(),
+        currentPage: 1,
+        progress: 0,
+      };
+      await saveDocumentMeta(quarantinedMeta);
+      if (!(await hasSidecar(docHash))) {
+        await saveSidecar(createEmptySidecar(docHash));
+      }
+      return quarantinedMeta;
+    }
+
+    const { epubEngine } = await loadEpubEngine();
+    const pkg = await epubEngine.loadPackage(docHash, bytes);
+    const meta: FolioDocumentMeta = {
+      docHash,
+      format: 'epub',
+      title: opts.title?.trim() || pkg.title || cleanPdfTitle(opts.fileName),
+      author: pkg.author || undefined,
+      fileName: opts.fileName || 'Book.epub',
+      collection: opts.collection ?? 'Books',
+      pageCount: Math.max(1, pkg.spine.length),
+      aspectRatio: 0.67,
+      fileSize: bytes.byteLength,
+      lastOpenedAt: Date.now(),
+      addedAt: Date.now(),
+      currentPage: 1,
+      progress: Number((1 / Math.max(1, pkg.spine.length)).toFixed(2)),
+    };
+    await saveDocumentMeta(meta);
+    if (!(await hasSidecar(docHash))) {
+      await saveSidecar(createEmptySidecar(docHash));
+    }
+
+    void (async () => {
+      try {
+        const thumb = await epubEngine.renderCoverThumbnail(docHash, 220);
+        if (thumb) {
+          const updated: FolioDocumentMeta = { ...meta, thumbnailDataUrl: thumb };
+          await saveDocumentMeta(updated);
+          opts.onMetaUpdated?.(updated);
+        }
+      } catch {
+        // Non-fatal cover extraction error
+      }
+      try {
+        await indexEpubChaptersBackground(docHash, meta, pkg.spine.length);
+      } catch {
+        // Non-fatal chapter indexing error
+      }
+    })();
+
+    return meta;
   }
 
   // Upgrade path: if previously opened under a 64 KB prefix hash with identical bytes,
@@ -598,13 +719,15 @@ export async function importPdfBytes(
   );
   if (migratedMeta) {
     opts.onMigrated?.(legacyHash, migratedMeta);
-    void loadPdfEngine()
-      .then(async ({ pdfEngine, isNativeEngineAvailable }) => {
+    void (async () => {
+      try {
         const useNative = await isNativeEngineAvailable();
         await pdfEngine.loadDocument(docHash, useNative ? undefined : bytes);
         await indexDocumentSearchPages(docHash, migratedMeta);
-      })
-      .catch(() => {});
+      } catch {
+        // Non-fatal background re-index
+      }
+    })();
     return migratedMeta;
   }
 
@@ -651,7 +774,6 @@ export async function importPdfBytes(
     }
   }
 
-  const { pdfEngine, isNativeEngineAvailable } = await loadPdfEngine();
   const useNative = isTauriRuntime() && (await isNativeEngineAvailable());
   let doc: { numPages: number } | null = null;
   let alreadyPersisted = false;
@@ -765,17 +887,20 @@ export async function importDiskPdfRecord(opts: {
     return touched;
   }
 
-  // Pre-parse security gate: scan on-disk PDF BEFORE PDFium / PDF.js parses the file
+  // Pre-parse security gate: scan on-disk document BEFORE PDFium / PDF.js / EPUB parser runs
   const securityReport = await scanDocumentSecurity(opts.docHash);
+  const isEpub =
+    /\.epub$/i.test(opts.fileName) || securityReport?.pdfVersion === 'EPUB';
   if (securityReport && securityReport.riskLevel === 'high') {
     const cleanTitle = cleanPdfTitle(opts.fileName, opts.title);
     const quarantinedMeta: FolioDocumentMeta = {
       docHash: opts.docHash,
+      format: isEpub ? 'epub' : 'pdf',
       title: cleanTitle,
-      fileName: opts.fileName || 'Untitled.pdf',
+      fileName: opts.fileName || (isEpub ? 'Book.epub' : 'Untitled.pdf'),
       collection: opts.collection ?? 'Books',
       pageCount: 0,
-      aspectRatio: 0.77,
+      aspectRatio: isEpub ? 0.67 : 0.77,
       fileSize: opts.byteLength,
       lastOpenedAt: Date.now(),
       addedAt: Date.now(),
@@ -790,7 +915,50 @@ export async function importDiskPdfRecord(opts: {
     return quarantinedMeta;
   }
 
-  const { pdfEngine } = await loadPdfEngine();
+  if (isEpub) {
+    const { epubEngine } = await loadEpubEngine();
+    const pkg = await epubEngine.loadPackage(opts.docHash);
+    const meta: FolioDocumentMeta = {
+      docHash: opts.docHash,
+      format: 'epub',
+      title: opts.title?.trim() || pkg.title || cleanPdfTitle(opts.fileName),
+      author: pkg.author || undefined,
+      fileName: opts.fileName || 'Book.epub',
+      collection: opts.collection ?? 'Books',
+      pageCount: Math.max(1, pkg.spine.length),
+      aspectRatio: 0.67,
+      fileSize: opts.byteLength,
+      lastOpenedAt: Date.now(),
+      addedAt: Date.now(),
+      currentPage: 1,
+      progress: Number((1 / Math.max(1, pkg.spine.length)).toFixed(2)),
+    };
+    await saveDocumentMeta(meta);
+    if (!(await hasSidecar(opts.docHash))) {
+      await saveSidecar(createEmptySidecar(opts.docHash));
+    }
+
+    void (async () => {
+      try {
+        const thumb = await epubEngine.renderCoverThumbnail(opts.docHash, 220);
+        if (thumb) {
+          const updated: FolioDocumentMeta = { ...meta, thumbnailDataUrl: thumb };
+          await saveDocumentMeta(updated);
+          opts.onMetaUpdated?.(updated);
+        }
+      } catch {
+        // Non-fatal cover extraction error
+      }
+      try {
+        await indexEpubChaptersBackground(opts.docHash, meta, pkg.spine.length);
+      } catch {
+        // Non-fatal chapter indexing error
+      }
+    })();
+
+    return meta;
+  }
+
   const doc = await pdfEngine.loadDocument(opts.docHash, undefined, opts.byteLength);
   if (!doc || doc.numPages < 1) {
     pdfEngine.evictDocument(opts.docHash);

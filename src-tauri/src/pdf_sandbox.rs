@@ -16,13 +16,11 @@
 
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "pdfium")]
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 #[cfg(feature = "pdfium")]
 use std::fs::File;
 #[cfg(any(feature = "pdfium", test))]
-use std::io::{self, Read, Write};
-#[cfg(feature = "pdfium")]
-use std::io::{Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(feature = "pdfium")]
 use std::path::{Path, PathBuf};
 
@@ -35,10 +33,18 @@ use crate::pdf_native::{
 pub const SANDBOX_WORKER_ARG: &str = "--pdf-sandbox-worker";
 #[cfg(any(feature = "pdfium", test))]
 const MAX_FRAME_BYTES: usize = 96 * 1024 * 1024;
-#[cfg(feature = "pdfium")]
+#[cfg(any(feature = "pdfium", test))]
 const MAX_BROKER_READ_BYTES: usize = 256 * 1024;
+#[cfg(any(feature = "pdfium", test))]
+const READER_BLOCK_BYTES: usize = 64 * 1024;
+#[cfg(any(feature = "pdfium", test))]
+const READER_CACHE_SLOTS: usize = 8;
+#[cfg(any(feature = "pdfium", test))]
+const READER_DIRECT_BYPASS_BYTES: usize = 128 * 1024;
 #[cfg(feature = "pdfium")]
-const READER_CACHE_BYTES: usize = 64 * 1024;
+const MAX_BROKER_OPEN_FILES: usize = 4;
+#[cfg(feature = "pdfium")]
+const MAX_CRASH_RETRIES_PER_DOC: u8 = 2;
 
 #[cfg(feature = "pdfium")]
 const CMD_DOC_INFO: u8 = 1;
@@ -206,6 +212,11 @@ mod win_os {
     const STARTF_USESTDHANDLES: DWORD = 0x0000_0100;
     const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
     const CREATE_SUSPENDED: DWORD = 0x0000_0004;
+    const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
+    const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x0008_0000;
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+    const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
+    const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
 
     const TOKEN_ASSIGN_PRIMARY: DWORD = 0x0001;
     const TOKEN_DUPLICATE: DWORD = 0x0002;
@@ -224,8 +235,11 @@ mod win_os {
     const JOB_OBJECT_UILIMIT_ALL: DWORD = 0x0000_00FF;
 
     const PROCESS_DYNAMIC_CODE_POLICY: i32 = 2;
+    const PROCESS_STRICT_HANDLE_CHECK_POLICY: i32 = 3;
     const PROCESS_EXTENSION_POINT_DISABLE_POLICY: i32 = 6;
+    const PROCESS_FONT_DISABLE_POLICY: i32 = 7;
     const PROCESS_IMAGE_LOAD_POLICY: i32 = 10;
+    const PROCESS_CHILD_PROCESS_POLICY: i32 = 13;
 
     #[repr(C)]
     struct SECURITY_ATTRIBUTES {
@@ -270,6 +284,20 @@ mod win_os {
         h_std_input: HANDLE,
         h_std_output: HANDLE,
         h_std_error: HANDLE,
+    }
+
+    #[repr(C)]
+    struct STARTUPINFOEXW {
+        startup_info: STARTUPINFOW,
+        lp_attribute_list: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct SECURITY_CAPABILITIES {
+        app_container_sid: *mut c_void,
+        capabilities: *mut SID_AND_ATTRIBUTES,
+        capability_count: DWORD,
+        reserved: DWORD,
     }
 
     #[repr(C)]
@@ -360,6 +388,50 @@ mod win_os {
             lp_buffer: *const c_void,
             dw_length: usize,
         ) -> BOOL;
+        fn InitializeProcThreadAttributeList(
+            lp_attribute_list: *mut c_void,
+            dw_attribute_count: DWORD,
+            dw_flags: DWORD,
+            lp_size: *mut usize,
+        ) -> BOOL;
+        fn UpdateProcThreadAttribute(
+            lp_attribute_list: *mut c_void,
+            dw_flags: DWORD,
+            attribute: usize,
+            lp_value: *const c_void,
+            cb_size: usize,
+            lp_previous_value: *mut c_void,
+            lp_return_size: *mut usize,
+        ) -> BOOL;
+        fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
+        fn CreateProcessW(
+            lp_application_name: LPCWSTR,
+            lp_command_line: LPWSTR,
+            lp_process_attributes: *const SECURITY_ATTRIBUTES,
+            lp_thread_attributes: *const SECURITY_ATTRIBUTES,
+            b_inherit_handles: BOOL,
+            dw_creation_flags: DWORD,
+            lp_environment: *const c_void,
+            lp_current_directory: LPCWSTR,
+            lp_startup_info: *const STARTUPINFOEXW,
+            lp_process_information: *mut PROCESS_INFORMATION,
+        ) -> BOOL;
+    }
+
+    #[link(name = "userenv")]
+    unsafe extern "system" {
+        fn CreateAppContainerProfile(
+            psz_app_container_name: LPCWSTR,
+            psz_display_name: LPCWSTR,
+            psz_description: LPCWSTR,
+            p_capabilities: *const SID_AND_ATTRIBUTES,
+            dw_capability_count: DWORD,
+            pp_sid_app_container_sid: *mut *mut c_void,
+        ) -> i32;
+        fn DeriveAppContainerSidFromAppContainerName(
+            psz_app_container_name: LPCWSTR,
+            pp_sid_app_container_sid: *mut *mut c_void,
+        ) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -410,7 +482,7 @@ mod win_os {
             dw_creation_flags: DWORD,
             lp_environment: *const c_void,
             lp_current_directory: LPCWSTR,
-            lp_startup_info: *const STARTUPINFOW,
+            lp_startup_info: *const STARTUPINFOEXW,
             lp_process_information: *mut PROCESS_INFORMATION,
         ) -> BOOL;
     }
@@ -582,16 +654,77 @@ mod win_os {
         }
     }
 
-    pub fn spawn_sandboxed_worker(
+    fn build_minimal_env_block() -> (Vec<u16>, Vec<u16>) {
+        let sys_root = std::env::var("SystemRoot")
+            .or_else(|_| std::env::var("WINDIR"))
+            .unwrap_or_else(|_| format!("{}:\\{}", 'C', "Windows"));
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| sys_root.clone());
+        let mut env: Vec<u16> = Vec::new();
+        for entry in [
+            format!("SystemRoot={}", sys_root),
+            format!("WINDIR={}", windir),
+        ] {
+            env.extend(OsStr::new(&entry).encode_wide());
+            env.push(0);
+        }
+        env.push(0);
+        let cwd = to_wide_nul(OsStr::new(&sys_root));
+        (env, cwd)
+    }
+
+    fn derive_appcontainer_sid() -> Result<*mut c_void, String> {
+        let name = to_wide_nul(OsStr::new("folio.pdfium.sandbox"));
+        let display = to_wide_nul(OsStr::new("Folio PDF Sandbox"));
+        let desc = to_wide_nul(OsStr::new("Zero-capability PDFium renderer sandbox"));
+        unsafe {
+            let mut sid: *mut c_void = ptr::null_mut();
+            let hr = CreateAppContainerProfile(
+                name.as_ptr(),
+                display.as_ptr(),
+                desc.as_ptr(),
+                ptr::null(),
+                0,
+                &mut sid,
+            );
+            if hr >= 0 && !sid.is_null() {
+                return Ok(sid);
+            }
+            if hr == HRESULT_ALREADY_EXISTS {
+                let hr2 = DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid);
+                if hr2 >= 0 && !sid.is_null() {
+                    return Ok(sid);
+                }
+                return Err(format!(
+                    "DeriveAppContainerSidFromAppContainerName failed: 0x{:08x}",
+                    hr2 as u32
+                ));
+            }
+            Err(format!("CreateAppContainerProfile failed: 0x{:08x}", hr as u32))
+        }
+    }
+
+    fn spawn_worker_inner(
         exe_path: &Path,
         lib_path: &Path,
+        use_appcontainer: bool,
     ) -> Result<SpawnedSandboxProcess, String> {
         unsafe {
-            let token = create_low_il_restricted_token()?;
+            let mut token: HANDLE = ptr::null_mut();
+            let mut ac_sid: *mut c_void = ptr::null_mut();
+            if use_appcontainer {
+                ac_sid = derive_appcontainer_sid()?;
+            } else {
+                token = create_low_il_restricted_token()?;
+            }
             let h_job = match create_hardened_job() {
                 Ok(j) => j,
                 Err(e) => {
-                    let _ = CloseHandle(token);
+                    if !token.is_null() {
+                        let _ = CloseHandle(token);
+                    }
+                    if !ac_sid.is_null() {
+                        let _ = FreeSid(ac_sid);
+                    }
                     return Err(e);
                 }
             };
@@ -608,7 +741,12 @@ mod win_os {
 
             if CreatePipe(&mut child_stdin_r, &mut parent_stdin_w, &sa, 128 * 1024) == 0 {
                 let err = GetLastError();
-                let _ = CloseHandle(token);
+                if !token.is_null() {
+                    let _ = CloseHandle(token);
+                }
+                if !ac_sid.is_null() {
+                    let _ = FreeSid(ac_sid);
+                }
                 let _ = CloseHandle(h_job);
                 return Err(format!("CreatePipe(stdin) failed: {}", err));
             }
@@ -616,7 +754,12 @@ mod win_os {
                 let err = GetLastError();
                 let _ = CloseHandle(child_stdin_r);
                 let _ = CloseHandle(parent_stdin_w);
-                let _ = CloseHandle(token);
+                if !token.is_null() {
+                    let _ = CloseHandle(token);
+                }
+                if !ac_sid.is_null() {
+                    let _ = FreeSid(ac_sid);
+                }
                 let _ = CloseHandle(h_job);
                 return Err(format!("CreatePipe(stdout) failed: {}", err));
             }
@@ -624,6 +767,73 @@ mod win_os {
             // Ensure ONLY the child ends are inheritable
             let _ = SetHandleInformation(parent_stdin_w, HANDLE_FLAG_INHERIT, 0);
             let _ = SetHandleInformation(parent_stdout_r, HANDLE_FLAG_INHERIT, 0);
+
+            let attr_count: DWORD = if use_appcontainer { 2 } else { 1 };
+            let mut attr_size: usize = 0;
+            let _ = InitializeProcThreadAttributeList(ptr::null_mut(), attr_count, 0, &mut attr_size);
+            let mut attr_buf = vec![0u8; attr_size.max(64)];
+            let attr_list = attr_buf.as_mut_ptr().cast::<c_void>();
+            if InitializeProcThreadAttributeList(attr_list, attr_count, 0, &mut attr_size) == 0 {
+                let err = GetLastError();
+                let _ = CloseHandle(child_stdin_r);
+                let _ = CloseHandle(child_stdout_w);
+                let _ = CloseHandle(parent_stdin_w);
+                let _ = CloseHandle(parent_stdout_r);
+                if !token.is_null() {
+                    let _ = CloseHandle(token);
+                }
+                if !ac_sid.is_null() {
+                    let _ = FreeSid(ac_sid);
+                }
+                let _ = CloseHandle(h_job);
+                return Err(format!("InitializeProcThreadAttributeList failed: {}", err));
+            }
+
+            let mut inherit_handles = [child_stdin_r, child_stdout_w];
+            let ok_hl = UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                inherit_handles.as_mut_ptr().cast(),
+                std::mem::size_of_val(&inherit_handles),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            let sec_caps = SECURITY_CAPABILITIES {
+                app_container_sid: ac_sid,
+                capabilities: ptr::null_mut(),
+                capability_count: 0,
+                reserved: 0,
+            };
+            let ok_ac = if use_appcontainer {
+                UpdateProcThreadAttribute(
+                    attr_list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                    (&sec_caps as *const SECURITY_CAPABILITIES).cast(),
+                    std::mem::size_of::<SECURITY_CAPABILITIES>(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            } else {
+                1
+            };
+            if ok_hl == 0 || ok_ac == 0 {
+                let err = GetLastError();
+                DeleteProcThreadAttributeList(attr_list);
+                let _ = CloseHandle(child_stdin_r);
+                let _ = CloseHandle(child_stdout_w);
+                let _ = CloseHandle(parent_stdin_w);
+                let _ = CloseHandle(parent_stdout_r);
+                if !token.is_null() {
+                    let _ = CloseHandle(token);
+                }
+                if !ac_sid.is_null() {
+                    let _ = FreeSid(ac_sid);
+                }
+                let _ = CloseHandle(h_job);
+                return Err(format!("UpdateProcThreadAttribute failed: {}", err));
+            }
 
             let mut cmdline = quote_win_arg(exe_path.as_os_str());
             cmdline.push(b' ' as u16);
@@ -633,29 +843,57 @@ mod win_os {
             cmdline.push(0);
 
             let app_wide = to_wide_nul(exe_path.as_os_str());
-            let mut si: STARTUPINFOW = std::mem::zeroed();
-            si.cb = std::mem::size_of::<STARTUPINFOW>() as DWORD;
-            si.dw_flags = STARTF_USESTDHANDLES;
-            si.h_std_input = child_stdin_r;
-            si.h_std_output = child_stdout_w;
-            si.h_std_error = INVALID_HANDLE_VALUE;
+            let (env_block, cwd_wide) = build_minimal_env_block();
+            let mut si_ex: STARTUPINFOEXW = std::mem::zeroed();
+            si_ex.startup_info.cb = std::mem::size_of::<STARTUPINFOEXW>() as DWORD;
+            si_ex.startup_info.dw_flags = STARTF_USESTDHANDLES;
+            si_ex.startup_info.h_std_input = child_stdin_r;
+            si_ex.startup_info.h_std_output = child_stdout_w;
+            si_ex.startup_info.h_std_error = INVALID_HANDLE_VALUE;
+            si_ex.lp_attribute_list = attr_list;
+
+            let flags = CREATE_NO_WINDOW
+                | CREATE_SUSPENDED
+                | CREATE_UNICODE_ENVIRONMENT
+                | EXTENDED_STARTUPINFO_PRESENT;
 
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
-            let ok = CreateProcessAsUserW(
-                token,
-                app_wide.as_ptr(),
-                cmdline.as_mut_ptr(),
-                ptr::null(),
-                ptr::null(),
-                1,
-                CREATE_NO_WINDOW | CREATE_SUSPENDED,
-                ptr::null(),
-                ptr::null(),
-                &si,
-                &mut pi,
-            );
+            let ok = if use_appcontainer {
+                CreateProcessW(
+                    app_wide.as_ptr(),
+                    cmdline.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    1,
+                    flags,
+                    env_block.as_ptr().cast(),
+                    cwd_wide.as_ptr(),
+                    &si_ex,
+                    &mut pi,
+                )
+            } else {
+                CreateProcessAsUserW(
+                    token,
+                    app_wide.as_ptr(),
+                    cmdline.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    1,
+                    flags,
+                    env_block.as_ptr().cast(),
+                    cwd_wide.as_ptr(),
+                    &si_ex,
+                    &mut pi,
+                )
+            };
             let err_create = GetLastError();
-            let _ = CloseHandle(token);
+            DeleteProcThreadAttributeList(attr_list);
+            if !token.is_null() {
+                let _ = CloseHandle(token);
+            }
+            if !ac_sid.is_null() {
+                let _ = FreeSid(ac_sid);
+            }
             let _ = CloseHandle(child_stdin_r);
             let _ = CloseHandle(child_stdout_w);
 
@@ -663,7 +901,15 @@ mod win_os {
                 let _ = CloseHandle(parent_stdin_w);
                 let _ = CloseHandle(parent_stdout_r);
                 let _ = CloseHandle(h_job);
-                return Err(format!("CreateProcessAsUserW failed: {}", err_create));
+                return Err(format!(
+                    "{} failed: {}",
+                    if use_appcontainer {
+                        "CreateProcessW(AppContainer)"
+                    } else {
+                        "CreateProcessAsUserW(Low-IL)"
+                    },
+                    err_create
+                ));
             }
 
             if AssignProcessToJobObject(h_job, pi.h_process) == 0 {
@@ -687,6 +933,20 @@ mod win_os {
                 h_job,
             })
         }
+    }
+
+    pub fn spawn_appcontainer_worker(
+        exe_path: &Path,
+        lib_path: &Path,
+    ) -> Result<SpawnedSandboxProcess, String> {
+        spawn_worker_inner(exe_path, lib_path, true)
+    }
+
+    pub fn spawn_low_il_worker(
+        exe_path: &Path,
+        lib_path: &Path,
+    ) -> Result<SpawnedSandboxProcess, String> {
+        spawn_worker_inner(exe_path, lib_path, false)
     }
 
     /// Detaches private IPC stdin/stdout handles from Win32 standard handles so no C++
@@ -741,9 +1001,8 @@ mod win_os {
     /// Enforces irreversible Windows process mitigations after `pdfium.dll` is loaded.
     pub fn apply_child_mitigations() -> Vec<String> {
         let mut applied = vec![
-            "Restricted Token (DISABLE_MAX_PRIVILEGE)".to_string(),
-            "Low Integrity Level (S-1-16-4096, No-Write-Up)".to_string(),
             "Win32 Job Object (No Child Processes, UI Isolation, 1.5 GiB Cap)".to_string(),
+            "Explicit Handle Whitelist & Minimal Environment Block".to_string(),
             "Brokered Pipe-Only PDF Reads (No File Paths Exposed)".to_string(),
         ];
         unsafe {
@@ -756,6 +1015,15 @@ mod win_os {
             {
                 applied.push("ACG (ProhibitDynamicCode / No RWX Shellcode)".to_string());
             }
+            let strict_handle: DWORD = 0x3; // RaiseExceptionOnInvalidHandleReference | HandleExceptionsPermanentlyEnabled
+            if SetProcessMitigationPolicy(
+                PROCESS_STRICT_HANDLE_CHECK_POLICY,
+                (&strict_handle as *const DWORD).cast(),
+                std::mem::size_of::<DWORD>(),
+            ) != 0
+            {
+                applied.push("Strict Handle Checks Enabled".to_string());
+            }
             let ext_disable: DWORD = 0x1; // DisableExtensionPoints
             if SetProcessMitigationPolicy(
                 PROCESS_EXTENSION_POINT_DISABLE_POLICY,
@@ -765,6 +1033,15 @@ mod win_os {
             {
                 applied.push("Extension Points Disabled".to_string());
             }
+            let font_disable: DWORD = 0x1; // DisableNonSystemFonts
+            if SetProcessMitigationPolicy(
+                PROCESS_FONT_DISABLE_POLICY,
+                (&font_disable as *const DWORD).cast(),
+                std::mem::size_of::<DWORD>(),
+            ) != 0
+            {
+                applied.push("Non-System Font Loading Disabled".to_string());
+            }
             let img_load: DWORD = 0x3; // NoRemoteImages | NoLowMandatoryLabelImages
             if SetProcessMitigationPolicy(
                 PROCESS_IMAGE_LOAD_POLICY,
@@ -773,6 +1050,15 @@ mod win_os {
             ) != 0
             {
                 applied.push("Image Load Hardening (No Remote / Low-IL DLLs)".to_string());
+            }
+            let no_child: DWORD = 0x1; // NoChildProcessCreation
+            if SetProcessMitigationPolicy(
+                PROCESS_CHILD_PROCESS_POLICY,
+                (&no_child as *const DWORD).cast(),
+                std::mem::size_of::<DWORD>(),
+            ) != 0
+            {
+                applied.push("Kernel Child-Process Creation Blocked".to_string());
             }
         }
         applied
@@ -1022,6 +1308,173 @@ mod linux_os {
 }
 
 // ---------------------------------------------------------------------------
+// Aligned 8-Slot SIEVE BlockCachedReader (fail-closed for PDFium FPDF_FILEACCESS)
+// ---------------------------------------------------------------------------
+
+#[cfg(any(feature = "pdfium", test))]
+trait RangeFetcher: Send {
+    fn fetch_range(&mut self, offset: u64, want: usize) -> io::Result<Vec<u8>>;
+}
+
+#[cfg(any(feature = "pdfium", test))]
+#[derive(Default)]
+struct ReaderCacheSlot {
+    occupied: bool,
+    block_idx: u64,
+    visited: bool,
+    data: Vec<u8>,
+}
+
+/// Fail-closed `Read + Seek` adapter for PDFium's `FPDF_FILEACCESS` callback.
+///
+/// Key invariants:
+/// - `pdfium-render` calls `reader.read(buf)` once per `m_GetBlock` and returns the
+///   byte count directly; PDFium treats any non-zero return as "entire `buf` filled".
+///   This reader therefore loops until `buf` is filled or exact `file_len` EOF, and
+///   returns `Err(UnexpectedEof)` (never a partial `Ok`) if the broker truncates early.
+/// - Normal reads (< 128 KiB) use 8 fixed `64 KiB`-aligned SIEVE slots (`512 KiB`) so
+///   xref tables, `/Pages` tree nodes, shared fonts, and active page streams stay hot.
+/// - Large streaming reads (>= 128 KiB) bypass the block cache so giant images never
+///   evict hot structural blocks.
+#[cfg(any(feature = "pdfium", test))]
+struct BlockCachedReader<F: RangeFetcher> {
+    file_len: u64,
+    pos: u64,
+    slots: [ReaderCacheSlot; READER_CACHE_SLOTS],
+    hand: usize,
+    fetcher: F,
+}
+
+#[cfg(any(feature = "pdfium", test))]
+impl<F: RangeFetcher> BlockCachedReader<F> {
+    fn new(file_len: u64, fetcher: F) -> Self {
+        Self {
+            file_len,
+            pos: 0,
+            slots: std::array::from_fn(|_| ReaderCacheSlot::default()),
+            hand: 0,
+            fetcher,
+        }
+    }
+
+    fn find_slot(&self, block_idx: u64) -> Option<usize> {
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.occupied && slot.block_idx == block_idx {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn insert_sieve(&mut self, block_idx: u64, data: Vec<u8>) {
+        for slot in &mut self.slots {
+            if !slot.occupied {
+                slot.occupied = true;
+                slot.block_idx = block_idx;
+                slot.visited = false;
+                slot.data = data;
+                return;
+            }
+        }
+        loop {
+            let idx = self.hand;
+            self.hand = (self.hand + 1) % READER_CACHE_SLOTS;
+            if !self.slots[idx].visited {
+                self.slots[idx].block_idx = block_idx;
+                self.slots[idx].visited = false;
+                self.slots[idx].data = data;
+                return;
+            }
+            self.slots[idx].visited = false;
+        }
+    }
+}
+
+#[cfg(any(feature = "pdfium", test))]
+impl<F: RangeFetcher> Read for BlockCachedReader<F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.file_len {
+            return Ok(0);
+        }
+        let mut filled = 0usize;
+        while filled < buf.len() && self.pos < self.file_len {
+            let remaining = buf.len() - filled;
+            let block_idx = self.pos / (READER_BLOCK_BYTES as u64);
+            let rel = (self.pos % (READER_BLOCK_BYTES as u64)) as usize;
+
+            if let Some(slot_i) = self.find_slot(block_idx) {
+                let slot = &mut self.slots[slot_i];
+                slot.visited = true;
+                if rel >= slot.data.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Truncated cached block in PDF reader",
+                    ));
+                }
+                let avail = (slot.data.len() - rel).min(remaining);
+                buf[filled..filled + avail].copy_from_slice(&slot.data[rel..rel + avail]);
+                self.pos += avail as u64;
+                filled += avail;
+                continue;
+            }
+
+            // Large streaming read bypass: avoids evicting hot structural blocks
+            if remaining >= READER_DIRECT_BYPASS_BYTES {
+                let want = remaining
+                    .min(MAX_BROKER_READ_BYTES)
+                    .min((self.file_len - self.pos).min(MAX_BROKER_READ_BYTES as u64) as usize);
+                let data = self.fetcher.fetch_range(self.pos, want)?;
+                if data.len() < want {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Short direct range read from PDF broker before EOF",
+                    ));
+                }
+                buf[filled..filled + want].copy_from_slice(&data[..want]);
+                self.pos += want as u64;
+                filled += want;
+                continue;
+            }
+
+            let block_start = block_idx * (READER_BLOCK_BYTES as u64);
+            let want = (self.file_len - block_start).min(READER_BLOCK_BYTES as u64) as usize;
+            let data = self.fetcher.fetch_range(block_start, want)?;
+            if data.len() < want || rel >= data.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Short aligned block read from PDF broker before EOF",
+                ));
+            }
+            let avail = (data.len() - rel).min(remaining);
+            buf[filled..filled + avail].copy_from_slice(&data[rel..rel + avail]);
+            self.pos += avail as u64;
+            filled += avail;
+            self.insert_sieve(block_idx, data);
+        }
+        Ok(filled)
+    }
+}
+
+#[cfg(any(feature = "pdfium", test))]
+impl<F: RangeFetcher> Seek for BlockCachedReader<F> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let next: i128 = match pos {
+            SeekFrom::Start(o) => i128::from(o),
+            SeekFrom::End(d) => i128::from(self.file_len) + i128::from(d),
+            SeekFrom::Current(d) => i128::from(self.pos) + i128::from(d),
+        };
+        if next < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid negative seek in PDF reader",
+            ));
+        }
+        self.pos = (next as u64).min(self.file_len);
+        Ok(self.pos)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Brokered PipeRangeReader (inside sandbox child)
 // ---------------------------------------------------------------------------
 
@@ -1041,40 +1494,18 @@ mod child_worker {
         writer: File,
     }
 
-    struct PipeRangeReader {
+    struct PipeBrokerFetcher {
         doc_id: u64,
-        file_len: u64,
-        pos: u64,
-        cache_start: u64,
-        cache: Vec<u8>,
         channel: Arc<Mutex<PipeChannel>>,
     }
 
-    impl PipeRangeReader {
-        fn new(doc_id: u64, file_len: u64, channel: Arc<Mutex<PipeChannel>>) -> Self {
-            Self {
-                doc_id,
-                file_len,
-                pos: 0,
-                cache_start: 0,
-                cache: Vec::new(),
-                channel,
-            }
-        }
-
-        fn fetch_window(&mut self, offset: u64, min_len: usize) -> io::Result<()> {
-            if offset >= self.file_len {
-                self.cache_start = offset;
-                self.cache.clear();
-                return Ok(());
-            }
-            let want = min_len
-                .clamp(READER_CACHE_BYTES, MAX_BROKER_READ_BYTES)
-                .min((self.file_len - offset) as usize);
+    impl RangeFetcher for PipeBrokerFetcher {
+        fn fetch_range(&mut self, offset: u64, want: usize) -> io::Result<Vec<u8>> {
+            let capped = want.min(MAX_BROKER_READ_BYTES);
             let mut req = [0u8; 20];
             req[0..8].copy_from_slice(&self.doc_id.to_le_bytes());
             req[8..16].copy_from_slice(&offset.to_le_bytes());
-            req[16..20].copy_from_slice(&(want as u32).to_le_bytes());
+            req[16..20].copy_from_slice(&(capped as u32).to_le_bytes());
 
             let mut ch = self.channel.lock().unwrap_or_else(|e| e.into_inner());
             write_frame(&mut ch.writer, TAG_READ_RANGE, &req)?;
@@ -1085,47 +1516,7 @@ mod child_worker {
                     "Unexpected broker read response tag",
                 ));
             }
-            self.cache_start = offset;
-            self.cache = data;
-            Ok(())
-        }
-    }
-
-    impl Read for PipeRangeReader {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if buf.is_empty() || self.pos >= self.file_len {
-                return Ok(0);
-            }
-            let cache_end = self.cache_start.saturating_add(self.cache.len() as u64);
-            if self.pos < self.cache_start || self.pos >= cache_end {
-                self.fetch_window(self.pos, buf.len())?;
-            }
-            let rel = (self.pos - self.cache_start) as usize;
-            if rel >= self.cache.len() {
-                return Ok(0);
-            }
-            let avail = (self.cache.len() - rel).min(buf.len());
-            buf[..avail].copy_from_slice(&self.cache[rel..rel + avail]);
-            self.pos += avail as u64;
-            Ok(avail)
-        }
-    }
-
-    impl Seek for PipeRangeReader {
-        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-            let next: i128 = match pos {
-                SeekFrom::Start(o) => i128::from(o),
-                SeekFrom::End(d) => i128::from(self.file_len) + i128::from(d),
-                SeekFrom::Current(d) => i128::from(self.pos) + i128::from(d),
-            };
-            if next < 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Invalid negative seek in PDF reader",
-                ));
-            }
-            self.pos = (next as u64).min(self.file_len);
-            Ok(self.pos)
+            Ok(data)
         }
     }
 
@@ -1170,7 +1561,13 @@ mod child_worker {
             while let Some(old) = ord.pop_front() {
                 docs.remove(&old);
             }
-            let reader = PipeRangeReader::new(doc_id, file_len, Arc::clone(&channel));
+            let reader = BlockCachedReader::new(
+                file_len,
+                PipeBrokerFetcher {
+                    doc_id,
+                    channel: Arc::clone(&channel),
+                },
+            );
             let doc = pdfium
                 .load_pdf_from_reader(reader, None)
                 .map_err(|e| format!("Sandboxed PDFium open failed: {:?}", e))?;
@@ -1365,7 +1762,11 @@ pub struct SandboxClient {
     next_doc_id: u64,
     hash_to_id: HashMap<String, u64>,
     open_files: HashMap<u64, (File, u64)>,
+    open_order: VecDeque<u64>,
+    crash_retries: HashMap<u64, u8>,
     read_buf: Vec<u8>,
+    touched_safe_mode: bool,
+    pub mode: String,
     pub mitigations: Vec<String>,
 }
 
@@ -1386,11 +1787,24 @@ impl SandboxClient {
             next_doc_id: 1,
             hash_to_id: HashMap::new(),
             open_files: HashMap::new(),
+            open_order: VecDeque::new(),
+            crash_retries: HashMap::new(),
             read_buf: vec![0u8; MAX_BROKER_READ_BYTES],
+            touched_safe_mode: false,
+            mode: "os-sandbox".to_string(),
             mitigations: Vec::new(),
         };
         client.ensure_spawned()?;
         Ok(client)
+    }
+
+    pub fn recycle(&mut self) {
+        self.proc = None;
+        self.open_files.clear();
+        self.open_order.clear();
+        self.hash_to_id.clear();
+        self.crash_retries.clear();
+        self.touched_safe_mode = false;
     }
 
     fn ensure_spawned(&mut self) -> Result<(), String> {
@@ -1398,21 +1812,58 @@ impl SandboxClient {
             return Ok(());
         }
         #[cfg(target_os = "windows")]
-        let spawned = win_os::spawn_sandboxed_worker(&self.exe_path, &self.lib_path)?;
+        {
+            // Attempt Zero-Capability AppContainer first (blocks network + %USERPROFILE% reads).
+            // If exe/lib resides in a dev directory lacking ALL APPLICATION PACKAGES read ACL,
+            // fall back cleanly to the hardened Low-IL Restricted Token worker.
+            if let Ok(spawned) = win_os::spawn_appcontainer_worker(&self.exe_path, &self.lib_path) {
+                self.proc = Some(spawned);
+                if let Ok(reply) = self.call_raw_inner(CMD_PING, &[]) {
+                    if let Ok(parsed) = serde_json::from_slice::<PingReply>(&reply) {
+                        let mut details = vec![
+                            "Zero-Capability AppContainer (No Network / No User-File Reads)"
+                                .to_string(),
+                        ];
+                        details.extend(parsed.details);
+                        self.mode = "os-sandbox-appcontainer".to_string();
+                        self.mitigations = details;
+                        return Ok(());
+                    }
+                }
+                self.proc = None;
+            }
+            let spawned = win_os::spawn_low_il_worker(&self.exe_path, &self.lib_path)?;
+            self.proc = Some(spawned);
+            let reply = self.call_raw(CMD_PING, &[], None)?;
+            let parsed: PingReply = serde_json::from_slice(&reply)
+                .map_err(|e| format!("Sandbox handshake failed: {}", e))?;
+            let mut details = vec![
+                "Restricted Token (DISABLE_MAX_PRIVILEGE)".to_string(),
+                "Low Integrity Level (S-1-16-4096, No-Write-Up)".to_string(),
+            ];
+            details.extend(parsed.details);
+            self.mode = "os-sandbox-low-il".to_string();
+            self.mitigations = details;
+            Ok(())
+        }
         #[cfg(target_os = "linux")]
-        let spawned = linux_os::spawn_sandboxed_worker(&self.exe_path, &self.lib_path)?;
-
-        self.proc = Some(spawned);
-        let reply = self.call_raw(CMD_PING, &[])?;
-        let parsed: PingReply =
-            serde_json::from_slice(&reply).map_err(|e| format!("Sandbox handshake failed: {}", e))?;
-        self.mitigations = parsed.details;
-        Ok(())
+        {
+            let spawned = linux_os::spawn_sandboxed_worker(&self.exe_path, &self.lib_path)?;
+            self.proc = Some(spawned);
+            let reply = self.call_raw(CMD_PING, &[], None)?;
+            let parsed: PingReply = serde_json::from_slice(&reply)
+                .map_err(|e| format!("Sandbox handshake failed: {}", e))?;
+            self.mode = "os-sandbox".to_string();
+            self.mitigations = parsed.details;
+            Ok(())
+        }
     }
 
     fn register_doc(&mut self, doc_hash: &str, path: &Path) -> Result<(u64, u64), String> {
         if let Some(&id) = self.hash_to_id.get(doc_hash) {
             if let Some((_, len)) = self.open_files.get(&id) {
+                self.open_order.retain(|&x| x != id);
+                self.open_order.push_back(id);
                 return Ok((id, *len));
             }
         }
@@ -1423,24 +1874,52 @@ impl SandboxClient {
             .len();
         let id = self.next_doc_id;
         self.next_doc_id = self.next_doc_id.saturating_add(1);
-        // Mirror child LRU cap (keep at most 2 open brokered handles)
-        if self.open_files.len() >= 2 {
-            self.open_files.clear();
-            self.hash_to_id.clear();
+        // Evict only the oldest inactive handle instead of wiping active handles
+        while self.open_files.len() >= MAX_BROKER_OPEN_FILES {
+            let Some(old_id) = self.open_order.pop_front() else {
+                break;
+            };
+            self.open_files.remove(&old_id);
+            self.crash_retries.remove(&old_id);
+            self.hash_to_id.retain(|_, v| *v != old_id);
         }
         self.hash_to_id.insert(doc_hash.to_string(), id);
         self.open_files.insert(id, (file, len));
+        self.open_order.push_back(id);
         Ok((id, len))
     }
 
-    fn call_raw(&mut self, cmd: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
+    fn call_raw(
+        &mut self,
+        cmd: u8,
+        payload: &[u8],
+        retryable_doc_id: Option<u64>,
+    ) -> Result<Vec<u8>, String> {
         if self.proc.is_none() {
             self.ensure_spawned()?;
         }
         let res = self.call_raw_inner(cmd, payload);
-        if res.is_err() && self.proc.is_none() {
-            // Child died/crashed — already dropped; next request auto-respawns cleanly
+        if res.is_ok() {
+            if let Some(doc_id) = retryable_doc_id {
+                self.crash_retries.remove(&doc_id);
+            }
             return res;
+        }
+        // Bounded 1x auto-respawn recovery on actual worker process crash for self-contained commands.
+        // Guarded by a per-doc_id circuit breaker so adversarial crashing PDFs cannot amplify spawns.
+        if self.proc.is_none() {
+            if let Some(doc_id) = retryable_doc_id {
+                let count = self.crash_retries.entry(doc_id).or_insert(0);
+                if *count < MAX_CRASH_RETRIES_PER_DOC {
+                    *count += 1;
+                    self.ensure_spawned()?;
+                    let retry_res = self.call_raw_inner(cmd, payload);
+                    if retry_res.is_ok() {
+                        self.crash_retries.remove(&doc_id);
+                    }
+                    return retry_res;
+                }
+            }
         }
         res
     }
@@ -1532,7 +2011,7 @@ impl SandboxClient {
     pub fn doc_info(&mut self, doc_hash: &str, path: &Path) -> Result<NativeDocInfo, String> {
         let (doc_id, file_len) = self.register_doc(doc_hash, path)?;
         let req = serde_json::to_vec(&DocOpenArgs { doc_id, file_len }).map_err(|e| e.to_string())?;
-        let resp = self.call_raw(CMD_DOC_INFO, &req)?;
+        let resp = self.call_raw(CMD_DOC_INFO, &req, Some(doc_id))?;
         serde_json::from_slice(&resp).map_err(|e| e.to_string())
     }
 
@@ -1549,7 +2028,7 @@ impl SandboxClient {
             page_num,
         })
         .map_err(|e| e.to_string())?;
-        let resp = self.call_raw(CMD_PAGE_META, &req)?;
+        let resp = self.call_raw(CMD_PAGE_META, &req, Some(doc_id))?;
         serde_json::from_slice(&resp).map_err(|e| e.to_string())
     }
 
@@ -1566,6 +2045,9 @@ impl SandboxClient {
         max_pixels: Option<i64>,
         safe_mode: bool,
     ) -> Result<Vec<u8>, String> {
+        if safe_mode {
+            self.touched_safe_mode = true;
+        }
         let (doc_id, file_len) = self.register_doc(doc_hash, path)?;
         let req = serde_json::to_vec(&RenderRgbaArgs {
             doc_id,
@@ -1579,7 +2061,7 @@ impl SandboxClient {
             safe_mode,
         })
         .map_err(|e| e.to_string())?;
-        self.call_raw(CMD_RENDER_RGBA, &req)
+        self.call_raw(CMD_RENDER_RGBA, &req, Some(doc_id))
     }
 
     pub fn text_spans(
@@ -1597,14 +2079,14 @@ impl SandboxClient {
             rotation_deg,
         })
         .map_err(|e| e.to_string())?;
-        let resp = self.call_raw(CMD_TEXT_SPANS, &req)?;
+        let resp = self.call_raw(CMD_TEXT_SPANS, &req, Some(doc_id))?;
         serde_json::from_slice(&resp).map_err(|e| e.to_string())
     }
 
     pub fn outline(&mut self, doc_hash: &str, path: &Path) -> Result<Vec<NativeOutlineEntry>, String> {
         let (doc_id, file_len) = self.register_doc(doc_hash, path)?;
         let req = serde_json::to_vec(&DocOpenArgs { doc_id, file_len }).map_err(|e| e.to_string())?;
-        let resp = self.call_raw(CMD_OUTLINE, &req)?;
+        let resp = self.call_raw(CMD_OUTLINE, &req, Some(doc_id))?;
         serde_json::from_slice(&resp).map_err(|e| e.to_string())
     }
 
@@ -1615,20 +2097,38 @@ impl SandboxClient {
     ) -> Option<NativeExtractedPageText> {
         let &doc_id = self.hash_to_id.get(doc_hash)?;
         let req = serde_json::to_vec(&ExtractPageTextArgs { doc_id, page_num }).ok()?;
-        let resp = self.call_raw(CMD_EXTRACT_PAGE_TEXT, &req).ok()?;
+        let resp = self.call_raw(CMD_EXTRACT_PAGE_TEXT, &req, None).ok()?;
         serde_json::from_slice(&resp).ok().flatten()
     }
 
     pub fn evict(&mut self, doc_hash: &str) {
+        if self.touched_safe_mode {
+            // Recycle the sandbox process after any Safe View (high-risk) PDF closes
+            // so a compromised worker cannot inspect subsequent clean documents.
+            self.recycle();
+            return;
+        }
         if let Some(doc_id) = self.hash_to_id.remove(doc_hash) {
             self.open_files.remove(&doc_id);
+            self.open_order.retain(|&id| id != doc_id);
+            self.crash_retries.remove(&doc_id);
             if let Ok(req) = serde_json::to_vec(&EvictArgs { doc_id }) {
-                let _ = self.call_raw(CMD_EVICT, &req);
+                let _ = self.call_raw(CMD_EVICT, &req, None);
             }
         }
     }
 
     pub fn prune(&mut self, keep_hashes: &[String], max_keep: usize) {
+        if self.touched_safe_mode {
+            let still_kept = keep_hashes
+                .iter()
+                .take(max_keep)
+                .any(|h| self.hash_to_id.contains_key(h));
+            if !still_kept {
+                self.recycle();
+                return;
+            }
+        }
         let keep_ids: Vec<u64> = keep_hashes
             .iter()
             .take(max_keep)
@@ -1637,8 +2137,10 @@ impl SandboxClient {
         let keep_set: std::collections::HashSet<u64> = keep_ids.iter().copied().collect();
         self.hash_to_id.retain(|_, id| keep_set.contains(id));
         self.open_files.retain(|id, _| keep_set.contains(id));
+        self.open_order.retain(|id| keep_set.contains(id));
+        self.crash_retries.retain(|id, _| keep_set.contains(id));
         if let Ok(req) = serde_json::to_vec(&PruneArgs { keep_ids, max_keep }) {
-            let _ = self.call_raw(CMD_PRUNE, &req);
+            let _ = self.call_raw(CMD_PRUNE, &req, None);
         }
     }
 }
@@ -1709,8 +2211,13 @@ mod tests {
         assert!(!client.mitigations.is_empty());
         #[cfg(target_os = "windows")]
         {
-            assert!(client.mitigations.iter().any(|m| m.contains("Low Integrity")));
+            assert!(
+                client.mode == "os-sandbox-appcontainer" || client.mode == "os-sandbox-low-il",
+                "unexpected sandbox mode: {}",
+                client.mode
+            );
             assert!(client.mitigations.iter().any(|m| m.contains("Win32 Job Object")));
+            assert!(client.mitigations.iter().any(|m| m.contains("Explicit Handle Whitelist")));
             assert!(client.mitigations.iter().any(|m| m.contains("ProhibitDynamicCode")));
             assert!(client.mitigations.iter().any(|m| m.contains("Image Load Hardening")));
         }
@@ -1741,7 +2248,7 @@ trailer << /Size 6 /Root 1 0 R >>\nstartxref\n403\n%%EOF\n";
         assert_eq!((w, h), (200, 200));
         assert_eq!(frame.len(), 8 + 200 * 200 * 4);
         // Must have rendered dark text pixels on white background (proves fonts + Skia work under Low IL + ACG!)
-        assert!(frame[8..].chunks_exact(4).any(|px| px[0] < 128 && px[1] < 128 && px[2] < 128));
+        assert!(frame[8..].as_chunks::<4>().0.iter().any(|px| px[0] < 128 && px[1] < 128 && px[2] < 128));
 
         let spans = client.text_spans("sb_e2e", &tmp, 1, 0).unwrap();
         assert!(spans.iter().any(|s| s.str.contains("SANDBOX")));
@@ -1751,7 +2258,250 @@ trailer << /Size 6 /Root 1 0 R >>\nstartxref\n403\n%%EOF\n";
 
         let _ = client.outline("sb_e2e", &tmp).unwrap();
         client.prune(&["sb_e2e".to_string()], 1);
+        // Evicting after safe_mode=true must recycle (terminate & clear) the worker process
         client.evict("sb_e2e");
+        assert!(client.proc.is_none());
+        // Subsequent call must transparently respawn a fresh clean worker
+        let info2 = client.doc_info("sb_e2e_2", &tmp).unwrap();
+        assert_eq!(info2.num_pages, 1);
+        client.evict("sb_e2e_2");
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    struct MemRangeFetcher {
+        data: Vec<u8>,
+        fetches: usize,
+        truncate_after: Option<usize>,
+    }
+
+    impl RangeFetcher for MemRangeFetcher {
+        fn fetch_range(&mut self, offset: u64, want: usize) -> io::Result<Vec<u8>> {
+            self.fetches += 1;
+            if let Some(limit) = self.truncate_after {
+                if self.fetches > limit {
+                    return Ok(Vec::new()); // Simulate mid-file broker truncation
+                }
+            }
+            let start = (offset as usize).min(self.data.len());
+            let end = start.saturating_add(want.min(MAX_BROKER_READ_BYTES)).min(self.data.len());
+            Ok(self.data[start..end].to_vec())
+        }
+    }
+
+    #[test]
+    fn block_cached_reader_handles_boundaries_large_reads_sieve_and_truncation() {
+        // 1 MiB deterministic byte pattern
+        let total = 1024 * 1024usize;
+        let data: Vec<u8> = (0..total).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let mut reader = BlockCachedReader::new(
+            total as u64,
+            MemRangeFetcher {
+                data: data.clone(),
+                fetches: 0,
+                truncate_after: None,
+            },
+        );
+
+        // 1. Read straddling a 64 KiB boundary must fill the entire buffer (no short read!)
+        let cross_off = READER_BLOCK_BYTES - 1_500;
+        let mut cross_buf = vec![0u8; 16_000];
+        reader.seek(SeekFrom::Start(cross_off as u64)).unwrap();
+        let got = reader.read(&mut cross_buf).unwrap();
+        assert_eq!(got, 16_000);
+        assert_eq!(cross_buf, data[cross_off..cross_off + 16_000]);
+
+        // 2. Pin block 0 (hot xref/header) by reading it twice
+        let mut tiny = [0u8; 64];
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        assert_eq!(reader.read(&mut tiny).unwrap(), 64);
+        reader.seek(SeekFrom::Start(128)).unwrap();
+        assert_eq!(reader.read(&mut tiny).unwrap(), 64);
+        assert_eq!(tiny, data[128..192]);
+
+        // 3. Large 400 KiB read (> 256 KiB broker frame) bypasses SIEVE cache and fills completely
+        let fetches_before_big = reader.fetcher.fetches;
+        let big_off = 300_000usize;
+        let mut big_buf = vec![0u8; 400_000];
+        reader.seek(SeekFrom::Start(big_off as u64)).unwrap();
+        let big_got = reader.read(&mut big_buf).unwrap();
+        assert_eq!(big_got, 400_000);
+        assert_eq!(big_buf, data[big_off..big_off + 400_000]);
+        assert_eq!(reader.fetcher.fetches - fetches_before_big, 2); // 256 KiB + 144 KiB
+
+        // Hot block 0 must STILL be cached (zero extra fetches on revisit!)
+        let fetches_before_hot = reader.fetcher.fetches;
+        reader.seek(SeekFrom::Start(32)).unwrap();
+        assert_eq!(reader.read(&mut tiny).unwrap(), 64);
+        assert_eq!(reader.fetcher.fetches, fetches_before_hot);
+
+        // 4. Exact EOF read returns exact remaining bytes
+        let eof_off = total - 123;
+        let mut eof_buf = vec![0u8; 500];
+        reader.seek(SeekFrom::Start(eof_off as u64)).unwrap();
+        let eof_got = reader.read(&mut eof_buf).unwrap();
+        assert_eq!(eof_got, 123);
+        assert_eq!(&eof_buf[..123], &data[eof_off..]);
+
+        // 5. Mid-file broker truncation MUST fail closed with UnexpectedEof (never partial Ok!)
+        let mut trunc_reader = BlockCachedReader::new(
+            total as u64,
+            MemRangeFetcher {
+                data,
+                fetches: 0,
+                truncate_after: Some(1), // 1st block succeeds, 2nd block returns empty
+            },
+        );
+        let mut fail_buf = vec![0u8; 16_000];
+        trunc_reader.seek(SeekFrom::Start(cross_off as u64)).unwrap();
+        let err = trunc_reader.read(&mut fail_buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[cfg(feature = "pdfium")]
+    #[test]
+    fn pdfium_jumps_across_10000_page_pdf_via_block_cached_reader() {
+        use crate::pdf_native::worker::{
+            extract_page_text_body, get_or_init_pdfium, render_page_rgba_into_frame,
+            resolve_verified_pdfium_path,
+        };
+        use std::fmt::Write as _;
+
+        const PAGE_COUNT: usize = 10_000;
+        let total_objs = 7 + PAGE_COUNT; // 1..=10007
+        let mut pdf = Vec::<u8>::with_capacity(2 * 1024 * 1024);
+        let mut offsets = vec![0usize; total_objs + 1];
+
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+
+        // Obj 1: Catalog
+        offsets[1] = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+
+        // Obj 2: Pages root with 10,000 Kids
+        offsets[2] = pdf.len();
+        let mut kids = String::with_capacity(PAGE_COUNT * 10 + 64);
+        kids.push_str("2 0 obj << /Type /Pages /Kids [");
+        for p in 1..=PAGE_COUNT {
+            let _ = write!(kids, "{} 0 R ", 7 + p);
+        }
+        let _ = writeln!(kids, "] /Count {} >> endobj", PAGE_COUNT);
+        pdf.extend_from_slice(kids.as_bytes());
+
+        // Obj 3: Font
+        offsets[3] = pdf.len();
+        pdf.extend_from_slice(
+            b"3 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        );
+
+        // Obj 4: Generic page content
+        offsets[4] = pdf.len();
+        let generic_stream = b"BT /F1 18 Tf 20 100 Td (FOLIO_OK) Tj ET";
+        pdf.extend_from_slice(
+            format!("4 0 obj << /Length {} >>\nstream\n", generic_stream.len()).as_bytes(),
+        );
+        pdf.extend_from_slice(generic_stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        // Obj 5: Unique content for page 59
+        offsets[5] = pdf.len();
+        let p59_stream = b"BT /F1 18 Tf 20 100 Td (PAGE_59) Tj ET";
+        pdf.extend_from_slice(
+            format!("5 0 obj << /Length {} >>\nstream\n", p59_stream.len()).as_bytes(),
+        );
+        pdf.extend_from_slice(p59_stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        // Obj 6: Unique content for page 10,000
+        offsets[6] = pdf.len();
+        let p10k_stream = b"BT /F1 18 Tf 20 100 Td (PAGE_10000) Tj ET";
+        pdf.extend_from_slice(
+            format!("6 0 obj << /Length {} >>\nstream\n", p10k_stream.len()).as_bytes(),
+        );
+        pdf.extend_from_slice(p10k_stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        // Pages 1..=59
+        for p in 1..=59 {
+            let obj_id = 7 + p;
+            let content_ref = if p == 59 { 5 } else { 4 };
+            offsets[obj_id] = pdf.len();
+            pdf.extend_from_slice(
+                format!(
+                    "{} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >> endobj\n",
+                    obj_id, content_ref
+                )
+                .as_bytes(),
+            );
+        }
+
+        // Obj 7: 320 KiB padding object between page 59 and page 60 to force multi-block seeks
+        offsets[7] = pdf.len();
+        let pad_len = 320 * 1024;
+        pdf.extend_from_slice(format!("7 0 obj << /Length {} >>\nstream\n", pad_len).as_bytes());
+        pdf.resize(pdf.len() + pad_len, b' ');
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        // Pages 60..=10,000
+        for p in 60..=PAGE_COUNT {
+            let obj_id = 7 + p;
+            let content_ref = if p == PAGE_COUNT { 6 } else { 4 };
+            offsets[obj_id] = pdf.len();
+            pdf.extend_from_slice(
+                format!(
+                    "{} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >> endobj\n",
+                    obj_id, content_ref
+                )
+                .as_bytes(),
+            );
+        }
+
+        // Xref table + trailer
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", total_objs + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets[1..=total_objs] {
+            pdf.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer << /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+                total_objs + 1,
+                xref_offset
+            )
+            .as_bytes(),
+        );
+
+        let lib_path = resolve_verified_pdfium_path(None).unwrap();
+        let pdfium = get_or_init_pdfium(&lib_path).unwrap();
+        let reader = BlockCachedReader::new(
+            pdf.len() as u64,
+            MemRangeFetcher {
+                data: pdf,
+                fetches: 0,
+                truncate_after: None,
+            },
+        );
+        let doc = pdfium
+            .load_pdf_from_reader(reader, None)
+            .expect("10,000-page PDF must open via BlockCachedReader");
+        assert_eq!(doc.pages().len(), PAGE_COUNT as i32);
+
+        // Stress random jumps across 10,000 pages
+        for &target in &[1usize, 59, 10_000, 500, 9_999, 59, 10_000, 1] {
+            let frame =
+                render_page_rgba_into_frame(&doc, target, 160, 0, None, None, None, false)
+                    .unwrap_or_else(|e| panic!("Jump to page {} failed: {}", target, e));
+            assert_eq!(frame.len(), 8 + 160 * 160 * 4);
+            assert!(
+                frame[8..].as_chunks::<4>().0.iter().any(|px| px[0] < 128 && px[1] < 128 && px[2] < 128),
+                "Page {} rendered blank",
+                target
+            );
+        }
+
+        let p59 = doc.pages().get(58).unwrap();
+        assert!(extract_page_text_body(&p59).contains("PAGE_59"));
+        let p10k = doc.pages().get(9_999).unwrap();
+        assert!(extract_page_text_body(&p10k).contains("PAGE_10000"));
     }
 }

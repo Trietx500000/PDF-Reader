@@ -721,6 +721,15 @@ pub(crate) mod worker {
         Ok(())
     }
 
+    pub(crate) fn get_or_init_pdfium(lib_path: &Path) -> Result<&'static Pdfium, String> {
+        static SHARED_PDFIUM: OnceLock<Result<&'static Pdfium, String>> = OnceLock::new();
+        SHARED_PDFIUM
+            .get_or_init(|| create_pdfium_instance(lib_path).map(|p| &*Box::leak(Box::new(p))))
+            .as_ref()
+            .copied()
+            .map_err(|e| e.clone())
+    }
+
     pub(crate) fn create_pdfium_instance(lib_path: &Path) -> Result<Pdfium, String> {
         let bindings = Pdfium::bind_to_library(lib_path)
             .map_err(|e| format!("PDFium bind failed: {:?}", e))?;
@@ -1050,7 +1059,7 @@ pub(crate) mod worker {
                         Ok(mut sandbox) => {
                             let status = PdfSandboxStatus {
                                 active: true,
-                                mode: "os-sandbox".to_string(),
+                                mode: sandbox.mode.clone(),
                                 details: sandbox.mitigations.clone(),
                             };
                             let _ = init_tx.send(Ok(status));
@@ -1120,8 +1129,8 @@ pub(crate) mod worker {
                     #[cfg(not(all(any(target_os = "windows", target_os = "linux"), not(test))))]
                     let fallback_reason: Option<String> = None;
 
-                    let pdfium: &'static Pdfium = match create_pdfium_instance(&lib_path) {
-                        Ok(p) => Box::leak(Box::new(p)),
+                    let pdfium: &'static Pdfium = match get_or_init_pdfium(&lib_path) {
+                        Ok(p) => p,
                         Err(e) => {
                             let _ = init_tx.send(Err(e));
                             return;
@@ -1276,20 +1285,27 @@ pub(crate) mod worker {
                                 slot_key: _,
                                 reply,
                             } => {
-                                let res = ensure_open(&mut docs, &mut doc_order, &doc_hash, &path)
-                                    .and_then(|_| {
-                                        let doc = docs.get(&doc_hash).expect("opened");
-                                        render_page_rgba_into_frame(
-                                            doc,
-                                            page_num,
-                                            target_width_px,
-                                            rotation_deg,
-                                            clip,
-                                            optical,
-                                            max_pixels,
-                                            safe_mode,
-                                        )
-                                    });
+                                let res = if safe_mode
+                                    && !cfg!(test)
+                                    && !cfg!(target_os = "android")
+                                {
+                                    Err("SAFE_MODE_REQUIRES_SANDBOX: Refusing to render high-risk PDF in unsandboxed in-process PDFium".to_string())
+                                } else {
+                                    ensure_open(&mut docs, &mut doc_order, &doc_hash, &path)
+                                        .and_then(|_| {
+                                            let doc = docs.get(&doc_hash).expect("opened");
+                                            render_page_rgba_into_frame(
+                                                doc,
+                                                page_num,
+                                                target_width_px,
+                                                rotation_deg,
+                                                clip,
+                                                optical,
+                                                max_pixels,
+                                                safe_mode,
+                                            )
+                                        })
+                                };
                                 let _ = reply.send(res);
                             }
                             JobPayload::TextSpans {

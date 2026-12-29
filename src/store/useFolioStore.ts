@@ -45,9 +45,10 @@ import {
   saveSidecar,
   sortLibraryDocs,
 } from '@/lib/storage';
-import { pdfEngine } from '@/lib/pdfEngine';
+import { pdfEngine, setForcePdfJsForDocument } from '@/lib/pdfEngine';
 import {
   clearCachedSecurityReport,
+  getPdfSandboxStatus,
   scanDocumentSecurity,
   type PdfSecurityReport,
 } from '@/lib/pdfSecurityScan';
@@ -78,6 +79,12 @@ function collectActiveAssetUrls(state: {
     for (const sc of h.future) collectSidecar(sc);
   }
   return urls;
+}
+
+function evictEpubDoc(docHash: string): void {
+  void import('@/lib/epubEngine')
+    .then(({ epubEngine }) => epubEngine.evictDocument(docHash))
+    .catch(() => {});
 }
 
 const MAX_HISTORY = 40;
@@ -188,6 +195,7 @@ interface FolioState {
     totalPages?: number,
     scrollPageOffset?: number
   ) => void;
+  setScrollPageOffset: (docHash: string, scrollPageOffset: number) => void;
   setZoom: (docHash: string, zoom: number) => void;
   adjustZoom: (docHash: string, delta: number) => void;
   toggleBookmark: (docHash: string, pdfPageNum: number) => void;
@@ -510,6 +518,7 @@ export const useFolioStore = create<FolioState>((set, get) => ({
   replaceMigratedDoc: (oldDocHash, migratedDoc) => {
     cancelPendingSave(oldDocHash);
     pdfEngine.evictDocument(oldDocHash);
+    evictEpubDoc(oldDocHash);
     set((s) => {
       const nextLib = sortLibraryDocs([
         migratedDoc,
@@ -546,6 +555,7 @@ export const useFolioStore = create<FolioState>((set, get) => ({
   removeLibraryDoc: async (docHash) => {
     cancelPendingSave(docHash);
     pdfEngine.evictDocument(docHash);
+    evictEpubDoc(docHash);
     await deleteDocumentCompletely(docHash);
     set((s) => {
       const openTabs = s.openTabs.filter((h) => h !== docHash);
@@ -599,8 +609,9 @@ export const useFolioStore = create<FolioState>((set, get) => ({
     const alreadyApprovedSafe = Boolean(get().safeModeDocs[docHash]);
     const shouldQuarantine = Boolean(report && report.riskLevel === 'high' && !alreadyApprovedSafe);
 
-    // Smart Auto-Mode Detection: landscape slide decks open in Study mode; portrait books in Read mode
-    const isSlideDeck = meta ? meta.aspectRatio > 1.15 : false;
+    // Smart Auto-Mode Detection: EPUBs always open in Read mode; landscape slide decks in Study mode; portrait books in Read mode
+    const isEpub = meta?.format === 'epub';
+    const isSlideDeck = !isEpub && meta ? meta.aspectRatio > 1.15 : false;
     const autoMode: AppMode = isSlideDeck ? 'study' : 'read';
 
     const updatedMeta: FolioDocumentMeta | undefined = meta
@@ -642,9 +653,12 @@ export const useFolioStore = create<FolioState>((set, get) => ({
     if (prevActive && prevActive !== docHash) {
       pdfEngine.cleanupDocument(prevActive, true);
     }
-    if (shouldQuarantine) {
+    if (shouldQuarantine || isEpub) {
       pdfEngine.evictDocument(docHash);
       pdfEngine.pruneInactiveDocuments([], 0);
+      if (shouldQuarantine && isEpub) {
+        evictEpubDoc(docHash);
+      }
     } else {
       pdfEngine.pruneInactiveDocuments([docHash], 1);
     }
@@ -653,6 +667,7 @@ export const useFolioStore = create<FolioState>((set, get) => ({
   closeTab: (docHash) => {
     const flushPromise = flushPendingSaves();
     pdfEngine.evictDocument(docHash);
+    evictEpubDoc(docHash);
     set((s) => {
       const nextTabs = s.openTabs.filter((t) => t !== docHash);
       const nextHistory = { ...s.history };
@@ -839,6 +854,20 @@ export const useFolioStore = create<FolioState>((set, get) => ({
         library: st.library.map((d) => (d.docHash === docHash ? updated : d)),
       }));
     }
+  },
+
+  setScrollPageOffset: (docHash, scrollPageOffset) => {
+    if (!Number.isFinite(scrollPageOffset)) return;
+    const clamped = Math.max(0, Math.min(1, Number(scrollPageOffset.toFixed(3))));
+    get().mutateSidecar(
+      docHash,
+      (prev) => {
+        const prevOffset = prev.scrollPageOffset ?? 0;
+        if (Math.abs(prevOffset - clamped) < 0.005) return prev;
+        return { ...prev, scrollPageOffset: clamped };
+      },
+      false
+    );
   },
 
   setZoom: (docHash, zoom) => {
@@ -1508,30 +1537,67 @@ export const useFolioStore = create<FolioState>((set, get) => ({
   approveSafeViewOpen: async (docHash) => {
     const state = get();
     const meta = state.library.find((d) => d.docHash === docHash);
+    const isEpub = meta?.format === 'epub';
     let updatedMeta = meta;
 
-    // Hydrate page count & aspect ratio on demand if pre-parse quarantine skipped initial load
-    if (meta && meta.pageCount < 1) {
-      try {
-        const doc = await pdfEngine.loadDocument(docHash, undefined, meta.fileSize);
-        if (!doc || doc.numPages < 1) {
-          pdfEngine.evictDocument(docHash);
-          get().showToast('Could not open PDF: file contains zero readable pages.');
+    if (isEpub) {
+      if (meta && meta.pageCount < 1) {
+        try {
+          const { epubEngine } = await import('@/lib/epubEngine');
+          const pkg = await epubEngine.loadPackage(docHash);
+          if (!pkg || pkg.spine.length < 1) {
+            epubEngine.evictDocument(docHash);
+            get().showToast('Could not open EPUB: book contains zero readable chapters.');
+            return;
+          }
+          updatedMeta = {
+            ...meta,
+            title: pkg.title || meta.title,
+            author: pkg.author || meta.author,
+            pageCount: pkg.spine.length,
+            progress: Number((1 / Math.max(1, pkg.spine.length)).toFixed(2)),
+            lastOpenedAt: Date.now(),
+          };
+          await saveDocumentMeta(updatedMeta);
+        } catch (err) {
+          get().showToast(`Could not open EPUB in Safe View: ${String(err)}`);
           return;
         }
-        const firstPage = await pdfEngine.getPageMeta(docHash, 1);
-        updatedMeta = {
-          ...meta,
-          pageCount: doc.numPages,
-          aspectRatio: firstPage.aspectRatio,
-          progress: Number((1 / Math.max(1, doc.numPages)).toFixed(2)),
-          lastOpenedAt: Date.now(),
-        };
-        await saveDocumentMeta(updatedMeta);
-      } catch (err) {
-        pdfEngine.evictDocument(docHash);
-        get().showToast(`Could not open PDF in Safe View: ${String(err)}`);
-        return;
+      }
+    } else {
+      // Fail-closed: if desktop native PDFium fell back to in-process, route Safe View
+      // through the memory-safe PDF.js Web Worker inside WebView2's sandbox instead.
+      const sandboxStatus = await getPdfSandboxStatus().catch(() => null);
+      if (sandboxStatus && sandboxStatus.mode === 'in-process-fallback') {
+        setForcePdfJsForDocument(docHash, true);
+        get().showToast(
+          'OS PDF sandbox unavailable — routing Safe View through WebView2 PDF.js isolation.'
+        );
+      }
+
+      // Hydrate page count & aspect ratio on demand if pre-parse quarantine skipped initial load
+      if (meta && meta.pageCount < 1) {
+        try {
+          const doc = await pdfEngine.loadDocument(docHash, undefined, meta.fileSize);
+          if (!doc || doc.numPages < 1) {
+            pdfEngine.evictDocument(docHash);
+            get().showToast('Could not open PDF: file contains zero readable pages.');
+            return;
+          }
+          const firstPage = await pdfEngine.getPageMeta(docHash, 1);
+          updatedMeta = {
+            ...meta,
+            pageCount: doc.numPages,
+            aspectRatio: firstPage.aspectRatio,
+            progress: Number((1 / Math.max(1, doc.numPages)).toFixed(2)),
+            lastOpenedAt: Date.now(),
+          };
+          await saveDocumentMeta(updatedMeta);
+        } catch (err) {
+          pdfEngine.evictDocument(docHash);
+          get().showToast(`Could not open PDF in Safe View: ${String(err)}`);
+          return;
+        }
       }
     }
 
@@ -1550,7 +1616,7 @@ export const useFolioStore = create<FolioState>((set, get) => ({
   },
   rejectQuarantinedDocument: async (docHash) => {
     await get().removeLibraryDoc(docHash);
-    get().showToast('Removed high-risk PDF without opening it');
+    get().showToast('Removed high-risk document without opening it');
   },
   setSelectedTextBoxId: (selectedTextBoxId) => set({ selectedTextBoxId }),
   setSelectedElement: (selectedElement) =>

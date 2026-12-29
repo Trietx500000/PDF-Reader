@@ -11,6 +11,7 @@ import {
 } from '@/lib/fileBridge';
 import { ensureSampleLibrary, importPdfPayload } from '@/lib/samplePdfs';
 import { flushPendingSaves, useFolioStore } from '@/store/useFolioStore';
+import { pdfEngine } from '@/lib/pdfEngine';
 import { ComfortPopover } from '@/components/ComfortPopover';
 import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts';
 
@@ -197,14 +198,8 @@ export function App() {
           if (document.visibilityState !== 'hidden') return;
           window.dispatchEvent(new CustomEvent('folio://release-gpu-surfaces'));
           const active = useFolioStore.getState().activeDocHash;
-          if (active) {
-            void import('@/lib/pdfEngine')
-              .then(({ pdfEngine }) => {
-                if (pdfEngine.hasLoadedDocument(active)) {
-                  pdfEngine.cleanupDocument(active, false);
-                }
-              })
-              .catch(() => {});
+          if (active && pdfEngine.hasLoadedDocument(active)) {
+            pdfEngine.cleanupDocument(active, false);
           }
           setNativeMemoryLevel(true);
         }, 5_000);

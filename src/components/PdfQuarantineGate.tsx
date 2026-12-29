@@ -195,8 +195,10 @@ export const PdfQuarantineGate: React.FC<PdfQuarantineGateProps> = ({ docHash, f
           Safe View disables PDF form &amp; annotation rendering, scripts, XFA, high-zoom tiling, and
           background search indexing.
           {sandboxStatus?.active
-            ? ` Native PDFium also runs inside an OS-isolated sandbox (${sandboxStatus.details.slice(0, 3).join(' · ')}).`
-            : ''}
+            ? ` Native PDFium also runs inside an OS-isolated sandbox (${sandboxStatus.mode === 'os-sandbox-appcontainer' ? 'AppContainer' : sandboxStatus.mode === 'os-sandbox-low-il' ? 'Low-IL' : sandboxStatus.mode}: ${sandboxStatus.details.slice(0, 3).join(' · ')}).`
+            : sandboxStatus?.mode === 'in-process-fallback'
+              ? ' Native OS sandbox is unavailable, so Safe View will route this PDF through the memory-safe PDF.js Web Worker instead of in-process PDFium.'
+              : ''}
         </p>
       </div>
     </div>

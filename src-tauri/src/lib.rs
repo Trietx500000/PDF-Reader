@@ -1,3 +1,4 @@
+mod epub_native;
 mod ocr_engine;
 mod ocr_models;
 mod ocr_text;
@@ -11,6 +12,7 @@ mod workspace_db;
 
 pub use pdf_sandbox::maybe_run_pdf_sandbox_worker;
 
+use epub_native::{epub_index_search, epub_inspect_package, epub_read_entry};
 use ocr_engine::{
     download_onnx_runtime, get_ocr_runtime_status, recognize_formula_latex, test_ocr_endpoint,
     OcrEngineState,
@@ -150,12 +152,12 @@ fn validate_local_pdf_path_with_cap(path: &Path, max_bytes: u64) -> Option<PathB
     if is_unsafe_unc_or_network_path(path) {
         return None;
     }
-    let has_pdf_ext = path
+    let has_doc_ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("pdf"))
+        .map(|e| e.eq_ignore_ascii_case("pdf") || e.eq_ignore_ascii_case("epub"))
         .unwrap_or(false);
-    if !has_pdf_ext {
+    if !has_doc_ext {
         return None;
     }
 
@@ -792,6 +794,9 @@ pub fn run() {
             list_ocr_page_nums,
             delete_doc_ocr,
             scan_pdf_security,
+            epub_inspect_package,
+            epub_read_entry,
+            epub_index_search,
             begin_pdf_ingest,
             append_pdf_ingest_chunk,
             finish_pdf_ingest,
@@ -1011,7 +1016,7 @@ mod tests {
             parsed.paths
         });
 
-        let forwarded = try_forward_to_existing_instance(&lock_path, &[pdf_path.clone()]);
+        let forwarded = try_forward_to_existing_instance(&lock_path, std::slice::from_ref(&pdf_path));
         assert!(forwarded);
         let received = server.join().unwrap();
         assert_eq!(received, vec![pdf_path.to_string_lossy().to_string()]);

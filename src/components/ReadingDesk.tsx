@@ -126,7 +126,7 @@ export const ReadingDesk: React.FC = () => {
         }
       }
       if (importedCount > 1) {
-        showToast(`Imported ${importedCount} PDF documents`);
+        showToast(`Imported ${importedCount} documents`);
       }
     } finally {
       setImporting(false);
@@ -142,10 +142,13 @@ export const ReadingDesk: React.FC = () => {
     let skipped = 0;
     let oversizedName: string | null = null;
     for (const file of Array.from(files)) {
-      if (
-        !file.name.toLowerCase().endsWith('.pdf') &&
-        file.type !== 'application/pdf'
-      ) {
+      const lowerName = file.name.toLowerCase();
+      const isSupported =
+        lowerName.endsWith('.pdf') ||
+        lowerName.endsWith('.epub') ||
+        file.type === 'application/pdf' ||
+        file.type === 'application/epub+zip';
+      if (!isSupported) {
         skipped++;
         continue;
       }
@@ -191,7 +194,7 @@ export const ReadingDesk: React.FC = () => {
       );
     }
     if (payloads.length === 0 && skipped > 0 && !oversizedName) {
-      showToast('Only PDF files (.pdf) can be imported onto your desk');
+      showToast('Only PDF (.pdf) and EPUB (.epub) files can be imported onto your desk');
       return;
     }
     await importPayloads(payloads);
@@ -271,7 +274,7 @@ export const ReadingDesk: React.FC = () => {
             }}
           >
             <FileUp size={26} style={{ color: 'var(--accent)' }} />
-            <p className="text-sm font-medium">Drop PDF onto your desk</p>
+            <p className="text-sm font-medium">Drop PDF or EPUB onto your desk</p>
             <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
               Original file stays untouched · Notes saved alongside
             </p>
@@ -279,62 +282,89 @@ export const ReadingDesk: React.FC = () => {
         </div>
       )}
 
-      {/* Seamless Integrated Top Header */}
+      {/* Seamless Borderless Minimalist Top Header */}
       <header
         {...dragProps}
-        className="w-full shrink-0 min-h-11 px-4 sm:px-8 border-b flex items-center justify-between gap-3"
+        className="w-full shrink-0 min-h-12 px-5 sm:px-10 flex items-center justify-between gap-3"
         style={{
-          backgroundColor: 'var(--bg-chrome)',
-          borderColor: 'var(--divider-hairline)',
           paddingTop: 'var(--safe-top)',
-          minHeight: 'calc(44px + var(--safe-top))',
+          minHeight: 'calc(48px + var(--safe-top))',
         }}
       >
         <div className="flex items-center gap-2.5" {...dragProps}>
           <div
-            className="w-6 h-6 flex items-center justify-center folio-radius-ui"
+            className="w-6 h-6 flex items-center justify-center rounded-md"
             style={{
-              backgroundColor: 'var(--accent)',
-              color: '#FCFBF8',
+              backgroundColor: 'color-mix(in srgb, var(--accent) 14%, transparent)',
+              color: 'var(--accent)',
             }}
           >
             <BookOpen size={13} strokeWidth={2} />
           </div>
           <h1
-            className="text-sm font-semibold tracking-tight leading-none"
+            className="text-[14px] font-semibold tracking-tight leading-none"
             {...dragProps}
           >
             Folio
           </h1>
         </div>
 
-        {/* Quiet Header Actions + Native Window Controls */}
+        {/* Quiet Header Actions + Single Primary CTA + Native Window Controls */}
         <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={() => openSearch(true)}
-            className="h-7 px-2.5 flex items-center gap-1.5 text-xs border transition-colors folio-radius-ui cursor-pointer"
+            className="folio-tactile-btn h-7 px-2.5 flex items-center gap-2 text-xs rounded-full cursor-pointer hover:opacity-85"
             style={{
-              backgroundColor: 'var(--bg-paper)',
-              borderColor: 'var(--border-subtle)',
+              backgroundColor: 'color-mix(in srgb, var(--bg-surface) 78%, transparent)',
               color: 'var(--text-muted)',
             }}
-            title="Search across all lectures and books (Ctrl+Shift+F)"
+            title="Search across all lectures and books (/ or Ctrl+Shift+F)"
           >
-            <Search size={13} />
-            <span className="hidden sm:inline">Search lectures…</span>
+            <Search size={12.5} />
+            <span className="hidden sm:inline">Search…</span>
             <kbd
-              className="hidden md:inline text-[10px] px-1 border folio-radius-ui tabular-nums"
-              style={{ borderColor: 'var(--border-subtle)' }}
+              className="hidden md:inline text-[10px] px-1.5 py-0.2 rounded-full tabular-nums opacity-70"
+              style={{
+                backgroundColor: 'color-mix(in srgb, var(--bg-desk) 80%, transparent)',
+              }}
             >
               /
             </kbd>
           </button>
 
+          <button
+            type="button"
+            onClick={() => setComfortOpen(!comfortOpen)}
+            className="folio-tactile-btn h-7 w-7 flex items-center justify-center text-xs font-medium rounded-full cursor-pointer"
+            style={{
+              backgroundColor: comfortOpen
+                ? 'color-mix(in srgb, var(--accent) 14%, transparent)'
+                : 'transparent',
+              color: comfortOpen ? 'var(--accent)' : 'var(--text-muted)',
+            }}
+            title="Paper Look & Comfort"
+            aria-label="Paper Look and Comfort"
+            aria-pressed={comfortOpen}
+          >
+            Aa
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setScreen('settings')}
+            className="folio-tactile-btn h-7 w-7 flex items-center justify-center rounded-full cursor-pointer hover:opacity-80"
+            style={{ color: 'var(--text-muted)' }}
+            title="Settings (Ctrl+,)"
+            aria-label="Settings"
+          >
+            <Settings size={14} />
+          </button>
+
           <input
             ref={fileInputRef}
             type="file"
-            accept=".pdf,application/pdf"
+            accept=".pdf,.epub,application/pdf,application/epub+zip"
             multiple
             className="hidden"
             onChange={(e) => void handleFiles(e.target.files)}
@@ -343,39 +373,14 @@ export const ReadingDesk: React.FC = () => {
             type="button"
             onClick={() => void handleOpenPdfClick()}
             disabled={importing}
-            className="h-7 px-2.5 flex items-center gap-1 text-xs font-medium border folio-radius-ui transition-colors hover:bg-black/5 cursor-pointer"
+            className="folio-tactile-btn h-7 px-3 ml-1 flex items-center gap-1.5 text-xs font-medium rounded-full cursor-pointer hover:opacity-90"
             style={{
-              backgroundColor: 'var(--bg-chrome)',
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-ink)',
+              backgroundColor: 'var(--accent)',
+              color: '#FCFBF8',
             }}
           >
-            <Plus size={13} />
-            <span>{importing ? 'Opening…' : 'Open PDF'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setComfortOpen(!comfortOpen)}
-            className="h-7 px-2 text-xs font-medium folio-radius-ui hover:bg-black/5 cursor-pointer"
-            style={{
-              backgroundColor: comfortOpen ? 'var(--bg-paper)' : 'transparent',
-              color: 'var(--text-ink)',
-            }}
-            title="Paper Look & Comfort"
-          >
-            Aa
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setScreen('settings')}
-            className="h-7 w-7 flex items-center justify-center folio-radius-ui hover:bg-black/5 cursor-pointer"
-            style={{ color: 'var(--text-muted)' }}
-            title="Settings (Ctrl+,)"
-            aria-label="Settings"
-          >
-            <Settings size={14} />
+            <Plus size={13} strokeWidth={2.2} />
+            <span>{importing ? 'Opening…' : 'Open'}</span>
           </button>
 
           <WindowControls />
@@ -383,209 +388,204 @@ export const ReadingDesk: React.FC = () => {
       </header>
 
       {/* Main Desk Surface */}
-      <main className="flex-1 overflow-y-scroll">
-        <div className="w-full max-w-6xl mx-auto px-5 sm:px-10 pt-7 pb-14">
-          {/* Clean Borderless Underline Course / Collection Tabs */}
-          <div
-            className="flex items-center gap-6 overflow-x-auto border-b mb-7"
-            style={{ borderColor: 'var(--divider-hairline)' }}
-          >
-            {allTabs.map((col) => {
-              const active = activeCollection === col;
-              const isAll = col === 'All';
+      <main className="flex-1 overflow-y-auto">
+        <div className="w-full max-w-6xl mx-auto px-5 sm:px-10 pt-5 pb-16">
+          {/* Unified Minimalist Shelf Filter Row (Collections + Count in one calm line) */}
+          <div className="flex items-center justify-between gap-4 mb-8">
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+              {allTabs.map((col) => {
+                const active = activeCollection === col;
+                const isAll = col === 'All';
 
-              if (renamingCol === col) {
+                if (renamingCol === col) {
+                  return (
+                    <form
+                      key={col}
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        commitRenameCollection();
+                      }}
+                      className="shrink-0"
+                    >
+                      <input
+                        autoFocus
+                        type="text"
+                        value={renameValue}
+                        onChange={(e) => setRenameValue(e.target.value)}
+                        onBlur={commitRenameCollection}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            setRenamingCol(null);
+                            setRenameValue('');
+                          }
+                        }}
+                        className="h-7 px-2.5 text-xs border rounded-full outline-none w-32"
+                        style={{
+                          backgroundColor: 'var(--bg-paper)',
+                          borderColor: 'var(--accent)',
+                        }}
+                      />
+                    </form>
+                  );
+                }
+
                 return (
-                  <form
+                  <div
                     key={col}
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      commitRenameCollection();
-                    }}
-                    className="pb-2 shrink-0"
-                  >
-                    <input
-                      autoFocus
-                      type="text"
-                      value={renameValue}
-                      onChange={(e) => setRenameValue(e.target.value)}
-                      onBlur={commitRenameCollection}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Escape') {
-                          setRenamingCol(null);
-                          setRenameValue('');
-                        }
-                      }}
-                      className="h-6 px-1.5 text-xs border folio-radius-ui outline-none w-32"
-                      style={{
-                        backgroundColor: 'var(--bg-paper)',
-                        borderColor: 'var(--accent)',
-                      }}
-                    />
-                  </form>
-                );
-              }
-
-              return (
-                <div
-                  key={col}
-                  className={`group relative flex items-center gap-1 pb-2.5 shrink-0 px-1 folio-radius-ui transition-colors ${
-                    dragOverCol === col ? 'bg-black/5 ring-1 ring-[var(--accent)]' : ''
-                  }`}
-                  onDragOver={(e) => {
-                    if (!draggingDocHash) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    e.dataTransfer.dropEffect = 'move';
-                    setDragOverCol(col);
-                  }}
-                  onDragLeave={() => {
-                    if (dragOverCol === col) setDragOverCol(null);
-                  }}
-                  onDrop={(e) => {
-                    if (!draggingDocHash) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const targetCol = isAll ? '' : col;
-                    moveDocumentToCollection(draggingDocHash, targetCol);
-                    showToast(isAll ? 'Moved to All (Unassigned)' : `Moved to "${col}"`);
-                    setDraggingDocHash(null);
-                    setDragOverDocHash(null);
-                    setDragOverCol(null);
-                  }}
-                  onContextMenu={(e) => {
-                    if (isAll) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setDocMenu(null);
-                    setColMenu({ name: col, x: e.clientX, y: e.clientY });
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => setActiveCollection(col)}
-                    className="text-xs font-medium whitespace-nowrap transition-colors cursor-pointer"
+                    className={`group relative flex items-center gap-1 h-7 px-3 rounded-full shrink-0 transition-colors ${
+                      dragOverCol === col ? 'ring-1 ring-[var(--accent)]' : ''
+                    }`}
                     style={{
-                      color: active ? 'var(--text-ink)' : 'var(--text-muted)',
+                      backgroundColor: active
+                        ? 'var(--bg-paper)'
+                        : dragOverCol === col
+                          ? 'color-mix(in srgb, var(--accent) 10%, transparent)'
+                          : 'transparent',
+                      boxShadow: active ? '0 1px 3px rgba(0,0,0,0.05)' : 'none',
+                    }}
+                    onDragOver={(e) => {
+                      if (!draggingDocHash) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = 'move';
+                      setDragOverCol(col);
+                    }}
+                    onDragLeave={() => {
+                      if (dragOverCol === col) setDragOverCol(null);
+                    }}
+                    onDrop={(e) => {
+                      if (!draggingDocHash) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const targetCol = isAll ? '' : col;
+                      moveDocumentToCollection(draggingDocHash, targetCol);
+                      showToast(isAll ? 'Moved to All (Unassigned)' : `Moved to "${col}"`);
+                      setDraggingDocHash(null);
+                      setDragOverDocHash(null);
+                      setDragOverCol(null);
+                    }}
+                    onContextMenu={(e) => {
+                      if (isAll) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDocMenu(null);
+                      setColMenu({ name: col, x: e.clientX, y: e.clientY });
                     }}
                   >
-                    {col}
-                  </button>
-
-                  {!isAll && (
                     <button
                       type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        deleteCollection(col);
-                        showToast(`Removed "${col}" tab (PDFs kept in All)`);
+                      onClick={() => setActiveCollection(col)}
+                      className="text-xs font-medium whitespace-nowrap transition-colors cursor-pointer"
+                      style={{
+                        color: active ? 'var(--text-ink)' : 'var(--text-muted)',
                       }}
-                      className="opacity-0 group-hover:opacity-100 transition-opacity w-4 h-4 flex items-center justify-center rounded-full hover:bg-black/8 cursor-pointer"
-                      style={{ color: 'var(--text-muted)' }}
-                      title={`Delete collection "${col}"`}
-                      aria-label={`Delete collection ${col}`}
                     >
-                      <X size={11} />
+                      {col}
                     </button>
-                  )}
 
-                  {active && (
-                    <span
-                      className="absolute bottom-0 left-0 right-0 h-[2px]"
-                      style={{ backgroundColor: 'var(--accent)' }}
-                    />
-                  )}
-                </div>
-              );
-            })}
+                    {!isAll && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteCollection(col);
+                          showToast(`Removed "${col}" tab (PDFs kept in All)`);
+                        }}
+                        className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity w-4 h-4 -mr-1 flex items-center justify-center rounded-full hover:bg-black/8 cursor-pointer"
+                        style={{ color: 'var(--text-muted)' }}
+                        title={`Delete collection "${col}"`}
+                        aria-label={`Delete collection ${col}`}
+                      >
+                        <X size={10} />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
 
-            {/* Subtle '+' inline collection creator */}
-            {creatingCol ? (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  commitNewCollection();
-                }}
-                className="pb-2 shrink-0"
-              >
-                <input
-                  autoFocus
-                  type="text"
-                  placeholder="Course name…"
-                  value={newColName}
-                  onChange={(e) => setNewColName(e.target.value)}
-                  onBlur={commitNewCollection}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape') {
-                      setNewColName('');
-                      setCreatingCol(false);
-                    }
+              {/* Subtle '+' inline collection creator */}
+              {creatingCol ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    commitNewCollection();
                   }}
-                  className="h-6 px-2 text-xs border folio-radius-ui outline-none w-32"
-                  style={{
-                    backgroundColor: 'var(--bg-paper)',
-                    borderColor: 'var(--accent)',
-                  }}
-                />
-              </form>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setCreatingCol(true)}
-                className="pb-2.5 flex items-center gap-1 text-xs transition-colors hover:opacity-80 cursor-pointer shrink-0"
-                style={{ color: 'var(--text-muted)' }}
-                title="Create new course or collection"
-                aria-label="Add collection"
-              >
-                <Plus size={13} />
-              </button>
-            )}
-          </div>
-
-          {/* Hero Shelf: Pick up where you left off */}
-          <section>
-            <div className="flex items-baseline justify-between mb-5">
-              <h2 className="text-sm font-semibold tracking-tight">
-                Pick up where you left off
-              </h2>
-              <span className="text-xs tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                {filteredDocs.length} {filteredDocs.length === 1 ? 'folio' : 'folios'}
-              </span>
+                  className="shrink-0"
+                >
+                  <input
+                    autoFocus
+                    type="text"
+                    placeholder="Collection…"
+                    value={newColName}
+                    onChange={(e) => setNewColName(e.target.value)}
+                    onBlur={commitNewCollection}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setNewColName('');
+                        setCreatingCol(false);
+                      }
+                    }}
+                    className="h-7 px-2.5 text-xs border rounded-full outline-none w-32"
+                    style={{
+                      backgroundColor: 'var(--bg-paper)',
+                      borderColor: 'var(--accent)',
+                    }}
+                  />
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setCreatingCol(true)}
+                  className="folio-tactile-btn h-7 w-7 flex items-center justify-center rounded-full hover:bg-black/5 cursor-pointer shrink-0"
+                  style={{ color: 'var(--text-muted)' }}
+                  title="New collection"
+                  aria-label="Add collection"
+                >
+                  <Plus size={13} />
+                </button>
+              )}
             </div>
 
+            <span
+              className="hidden sm:inline text-[11px] tabular-nums shrink-0"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              {filteredDocs.length} {filteredDocs.length === 1 ? 'document' : 'documents'}
+            </span>
+          </div>
+
+          {/* Shelf Grid */}
+          <section>
             {filteredDocs.length === 0 ? (
               <div
-                className="py-16 px-6 border border-dashed flex flex-col items-center text-center gap-3 folio-radius-ui"
+                className="py-20 px-6 flex flex-col items-center text-center gap-3 rounded-2xl"
                 style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  borderColor: 'var(--border-subtle)',
+                  backgroundColor: 'color-mix(in srgb, var(--bg-surface) 55%, transparent)',
                 }}
               >
-                <FolderOpen size={24} style={{ color: 'var(--text-muted)' }} />
+                <FolderOpen size={22} strokeWidth={1.6} style={{ color: 'var(--text-muted)' }} />
                 <p className="text-sm font-medium">
                   {activeCollection === 'All'
-                    ? 'Your reading desk is empty'
-                    : `No documents in "${activeCollection}"`}
+                    ? 'Your desk is clear'
+                    : `Nothing in "${activeCollection}" yet`}
                 </p>
-                <p className="text-xs max-w-sm" style={{ color: 'var(--text-muted)' }}>
-                  Drag and drop any lecture slide deck, worksheet, or book PDF anywhere onto
-                  the desk to begin studying.
+                <p className="text-xs max-w-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                  Drop a PDF or EPUB anywhere on the desk, or open one from your files.
                 </p>
                 <button
                   type="button"
                   onClick={() => void handleOpenPdfClick()}
-                  className="mt-1 px-3.5 h-8 text-xs font-medium border folio-radius-ui cursor-pointer"
+                  className="folio-tactile-btn mt-2 px-4 h-8 text-xs font-medium rounded-full cursor-pointer hover:opacity-90"
                   style={{
-                    backgroundColor: 'var(--bg-chrome)',
-                    borderColor: 'var(--border-subtle)',
-                    color: 'var(--text-ink)',
+                    backgroundColor: 'var(--accent)',
+                    color: '#FCFBF8',
                   }}
                 >
-                  + Open PDF
+                  Open Book or PDF
                 </button>
               </div>
             ) : (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-6 sm:gap-8">
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-x-7 gap-y-10">
                 {filteredDocs.map((doc) => {
                   const pct = Math.round(doc.progress * 100);
                   const isDragging = draggingDocHash === doc.docHash;
@@ -668,6 +668,49 @@ export const ReadingDesk: React.FC = () => {
                               draggable={false}
                               className="max-h-full max-w-full object-contain folio-radius-paper"
                             />
+                          ) : doc.format === 'epub' ? (
+                            <div
+                              className="w-full h-full flex flex-col justify-between p-4 pl-5 text-left relative folio-radius-paper"
+                              style={{
+                                backgroundColor: 'color-mix(in srgb, var(--bg-surface) 88%, var(--accent) 12%)',
+                                border: '1px solid var(--border-subtle)',
+                              }}
+                            >
+                              <div
+                                aria-hidden="true"
+                                className="absolute left-2.5 top-0 bottom-0 w-[1px]"
+                                style={{ backgroundColor: 'var(--divider-hairline)' }}
+                              />
+                              <span
+                                className="text-[9.5px] font-medium uppercase tracking-[0.14em]"
+                                style={{ color: 'var(--accent)' }}
+                              >
+                                EPUB
+                              </span>
+                              <div className="min-w-0">
+                                <p
+                                  className="text-[13px] font-medium leading-snug line-clamp-4"
+                                  style={{
+                                    color: 'var(--text-ink)',
+                                    fontFamily: "'Literata', Georgia, serif",
+                                  }}
+                                >
+                                  {doc.title}
+                                </p>
+                                {doc.author && (
+                                  <p
+                                    className="mt-1.5 text-[10.5px] truncate"
+                                    style={{ color: 'var(--text-muted)' }}
+                                  >
+                                    {doc.author}
+                                  </p>
+                                )}
+                              </div>
+                              <div
+                                className="w-8 h-[1.5px] rounded-full opacity-50"
+                                style={{ backgroundColor: 'var(--accent)' }}
+                              />
+                            </div>
                           ) : (
                             <span
                               className="text-xs"
@@ -688,7 +731,7 @@ export const ReadingDesk: React.FC = () => {
                           )}
                         </div>
 
-                        {/* Subtle '...' Hover Menu Trigger */}
+                        {/* Subtle '...' Action Trigger (hover, keyboard focus, and coarse touch) */}
                         <button
                           type="button"
                           onClick={(e) => {
@@ -701,12 +744,12 @@ export const ReadingDesk: React.FC = () => {
                               y: r.bottom + 4,
                             });
                           }}
-                          className="opacity-0 group-hover:opacity-100 transition-opacity absolute top-2 right-2 w-6 h-6 flex items-center justify-center folio-radius-ui cursor-pointer"
+                          className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity absolute top-2 right-2 w-6 h-6 flex items-center justify-center rounded-full cursor-pointer"
                           style={{
                             backgroundColor:
                               'color-mix(in srgb, var(--bg-surface) 92%, transparent)',
                             color: 'var(--text-ink)',
-                            border: '1px solid var(--border-subtle)',
+                            boxShadow: '0 1px 4px rgba(0,0,0,0.08)',
                           }}
                           title="Document actions"
                           aria-label={`Actions for ${doc.title}`}
@@ -715,24 +758,28 @@ export const ReadingDesk: React.FC = () => {
                         </button>
                       </div>
 
-                      {/* Whisper-Thin 2px Warm-Amber Reading Progress Bar */}
+                      {/* Whisper-Thin Theme-Harmonious Reading Progress Line */}
                       <div
-                        className="w-full h-[2px] mt-3 overflow-hidden"
+                        className="w-full h-[1.5px] mt-2.5 overflow-hidden rounded-full"
                         style={{
                           backgroundColor:
-                            'color-mix(in srgb, var(--border-subtle) 55%, transparent)',
+                            pct > 0
+                              ? 'color-mix(in srgb, var(--border-subtle) 45%, transparent)'
+                              : 'transparent',
                         }}
                       >
-                        <div
-                          className="h-full transition-all"
-                          style={{
-                            width: `${Math.max(5, pct)}%`,
-                            backgroundColor: '#D4963A',
-                          }}
-                        />
+                        {pct > 0 && (
+                          <div
+                            className="h-full transition-all rounded-full"
+                            style={{
+                              width: `${Math.max(4, pct)}%`,
+                              backgroundColor: 'var(--accent)',
+                            }}
+                          />
+                        )}
                       </div>
 
-                      {/* Title & Meta */}
+                      {/* Title & Quiet Single-Line Meta */}
                       <button
                         type="button"
                         onClick={() => void openDocument(doc.docHash)}
@@ -741,13 +788,14 @@ export const ReadingDesk: React.FC = () => {
                         <p className="text-[13px] font-medium leading-snug line-clamp-2">
                           {doc.title}
                         </p>
-                        <div
-                          className="mt-1 flex items-center justify-between text-[11px] tabular-nums"
+                        <p
+                          className="mt-0.5 text-[11px] tabular-nums truncate"
                           style={{ color: 'var(--text-muted)' }}
                         >
-                          <span>{pct}% read</span>
-                          <span>{formatRelativeTime(doc.lastOpenedAt)}</span>
-                        </div>
+                          {doc.format === 'epub' && doc.author ? `${doc.author} · ` : ''}
+                          {pct > 0 ? `${pct}% · ` : ''}
+                          {formatRelativeTime(doc.lastOpenedAt)}
+                        </p>
                       </button>
                     </div>
                   );

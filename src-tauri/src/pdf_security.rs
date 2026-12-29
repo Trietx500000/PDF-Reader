@@ -12,7 +12,7 @@ use tauri::AppHandle;
 const SCAN_CHUNK_BYTES: usize = 256 * 1024;
 const SCAN_OVERLAP_BYTES: usize = 192;
 const HEADER_PROBE_BYTES: usize = 1024;
-const TAIL_PROBE_BYTES: usize = 4096;
+const TAIL_PROBE_BYTES: usize = 64 * 1024;
 /// Safety ceiling so multi-GB files still scan in bounded time (first + last sections scanned).
 const MAX_FULL_SCAN_BYTES: u64 = 128 * 1024 * 1024;
 /// Bounded inflation limits for PDF 1.5+ /ObjStm (/FlateDecode) object streams.
@@ -25,6 +25,8 @@ const MAX_MATHML_RAW_BYTES: usize = 64 * 1024;
 const MAX_MATHML_INFLATED_BYTES: usize = 256 * 1024;
 const MAX_EMBED_PROBE_BYTES: usize = 4096;
 const MAX_FILESPEC_NAME_BYTES: usize = 80;
+const MAX_OPEN_ACTION_REFS: usize = 16;
+const MAX_OBJ_GOTO_MAP_ENTRIES: usize = 65_536;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -162,6 +164,236 @@ struct TokenScanState {
     disable_objstm_inflate: bool,
     total_objstm_inflated: usize,
     objstm_streams_scanned: usize,
+    current_obj_id: Option<(u32, u16)>,
+    obj_has_dict: bool,
+    obj_top_is_array: bool,
+    obj_has_goto_s: bool,
+    obj_has_dest_d: bool,
+    obj_has_non_goto_token: bool,
+    expect_action_s: bool,
+    expect_action_type: bool,
+    open_action_refs: Vec<(u32, u16)>,
+    obj_benign_goto: HashMap<(u32, u16), bool>,
+}
+
+fn is_benign_dest_mode(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"Fit" | b"FitH" | b"FitV" | b"FitR" | b"FitB" | b"FitBH" | b"FitBV" | b"XYZ"
+    )
+}
+
+/// Verifies an inline `/OpenAction << ... >>` dictionary is strictly a benign
+/// local `/S /GoTo` view destination (only allowlisted keys `Type=Action`,
+/// `S=GoTo`, `D`, standard destination modes, no nested dicts, no `#XX` escapes).
+fn is_inline_benign_goto_dict(bytes: &[u8], start: usize) -> bool {
+    let len = bytes.len();
+    if start + 2 > len || bytes[start] != b'<' || bytes[start + 1] != b'<' {
+        return false;
+    }
+    let limit = (start + 512).min(len);
+    let mut i = start + 2;
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut escaped = false;
+    let mut expect_s = false;
+    let mut expect_type = false;
+    let mut has_goto_s = false;
+    let mut has_dest_d = false;
+    let mut name_buf = [0u8; 32];
+
+    while i < limit {
+        let b = bytes[i];
+        if paren_depth > 0 {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                paren_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            paren_depth = 1;
+            escaped = false;
+            expect_s = false;
+            expect_type = false;
+            i += 1;
+            continue;
+        }
+        if b == b'<' && i + 1 < limit && bytes[i + 1] == b'<' {
+            return false; // Disallow nested dictionaries (e.g. /Next << ... >>)
+        }
+        if b == b'>' && i + 1 < limit && bytes[i + 1] == b'>' {
+            return bracket_depth == 0 && has_goto_s && has_dest_d;
+        }
+        if b == b'[' {
+            bracket_depth += 1;
+            expect_s = false;
+            expect_type = false;
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            if bracket_depth == 0 {
+                return false;
+            }
+            bracket_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if b == b'/' {
+            let mut j = i + 1;
+            let mut nlen = 0usize;
+            while j < limit && nlen < name_buf.len() {
+                let c = bytes[j];
+                if c == b'#' {
+                    return false; // Reject hex-escaped names inside inline OpenAction
+                }
+                if c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'.' || c == b'+' {
+                    name_buf[nlen] = c;
+                    nlen += 1;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if nlen == 0 {
+                return false;
+            }
+            let name = &name_buf[..nlen];
+            if expect_s {
+                expect_s = false;
+                if name == b"GoTo" {
+                    has_goto_s = true;
+                } else {
+                    return false;
+                }
+            } else if expect_type {
+                expect_type = false;
+                if name != b"Action" {
+                    return false;
+                }
+            } else if bracket_depth == 0 {
+                match name {
+                    b"S" => expect_s = true,
+                    b"Type" => expect_type = true,
+                    b"D" => has_dest_d = true,
+                    _ => return false,
+                }
+            } else if !is_benign_dest_mode(name) {
+                return false;
+            }
+            i = j;
+            continue;
+        }
+        if !is_pdf_ws(b) {
+            expect_s = false;
+            expect_type = false;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn parse_pdf_indirect_ref(bytes: &[u8], start: usize) -> Option<(u32, u16)> {
+    let len = bytes.len();
+    let mut p = start;
+    while p < len && is_pdf_ws(bytes[p]) {
+        p += 1;
+    }
+    let obj_start = p;
+    let mut obj_num: u32 = 0;
+    while p < len && bytes[p].is_ascii_digit() && p - obj_start < 9 {
+        obj_num = obj_num.checked_mul(10)?.checked_add((bytes[p] - b'0') as u32)?;
+        p += 1;
+    }
+    if p == obj_start || p >= len || !is_pdf_ws(bytes[p]) {
+        return None;
+    }
+    while p < len && is_pdf_ws(bytes[p]) {
+        p += 1;
+    }
+    let gen_start = p;
+    let mut gen_num: u16 = 0;
+    while p < len && bytes[p].is_ascii_digit() && p - gen_start < 5 {
+        gen_num = gen_num.checked_mul(10)?.checked_add((bytes[p] - b'0') as u16)?;
+        p += 1;
+    }
+    if p == gen_start || p >= len || !is_pdf_ws(bytes[p]) {
+        return None;
+    }
+    while p < len && is_pdf_ws(bytes[p]) {
+        p += 1;
+    }
+    if p < len && bytes[p] == b'R' && (p + 1 == len || is_pdf_boundary(bytes[p + 1])) {
+        Some((obj_num, gen_num))
+    } else {
+        None
+    }
+}
+
+fn parse_pdf_obj_header(bytes: &[u8], start: usize) -> Option<(u32, u16, usize)> {
+    let len = bytes.len();
+    let mut p = start;
+    let obj_start = p;
+    let mut obj_num: u32 = 0;
+    while p < len && bytes[p].is_ascii_digit() && p - obj_start < 9 {
+        obj_num = obj_num.checked_mul(10)?.checked_add((bytes[p] - b'0') as u32)?;
+        p += 1;
+    }
+    if p == obj_start || p >= len || !is_pdf_ws(bytes[p]) {
+        return None;
+    }
+    while p < len && is_pdf_ws(bytes[p]) {
+        p += 1;
+    }
+    let gen_start = p;
+    let mut gen_num: u16 = 0;
+    while p < len && bytes[p].is_ascii_digit() && p - gen_start < 5 {
+        gen_num = gen_num.checked_mul(10)?.checked_add((bytes[p] - b'0') as u16)?;
+        p += 1;
+    }
+    if p == gen_start || p >= len || !is_pdf_ws(bytes[p]) {
+        return None;
+    }
+    while p < len && is_pdf_ws(bytes[p]) {
+        p += 1;
+    }
+    if p + 3 <= len
+        && &bytes[p..p + 3] == b"obj"
+        && (p + 3 == len || is_pdf_boundary(bytes[p + 3]))
+    {
+        Some((obj_num, gen_num, p + 3))
+    } else {
+        None
+    }
+}
+
+fn record_obj_goto_verdict(state: &mut TokenScanState, id: (u32, u16), is_benign: bool) {
+    if let Some(existing) = state.obj_benign_goto.get_mut(&id) {
+        if !is_benign {
+            *existing = false;
+        }
+        return;
+    }
+    if state.obj_benign_goto.len() < MAX_OBJ_GOTO_MAP_ENTRIES {
+        state.obj_benign_goto.insert(id, is_benign);
+    }
+}
+
+fn resolve_open_action_refs(state: &TokenScanState, counts: &mut HashMap<&'static str, usize>) {
+    for id in &state.open_action_refs {
+        if state.obj_benign_goto.get(id) == Some(&true) {
+            *counts.entry("open_action_dest").or_insert(0) += 1;
+        } else {
+            *counts.entry("open_action").or_insert(0) += 1;
+        }
+    }
 }
 
 fn is_safe_mathml_xml_filename(name: &[u8]) -> bool {
@@ -391,9 +623,23 @@ fn reset_obj_tracking(state: &mut TokenScanState) {
     state.capturing_filespec_name = false;
     state.filespec_name_overflowed = false;
     state.filespec_name_buf.clear();
+    state.current_obj_id = None;
+    state.obj_has_dict = false;
+    state.obj_top_is_array = false;
+    state.obj_has_goto_s = false;
+    state.obj_has_dest_d = false;
+    state.obj_has_non_goto_token = false;
+    state.expect_action_s = false;
+    state.expect_action_type = false;
 }
 
 fn finalize_current_obj(state: &mut TokenScanState, counts: &mut HashMap<&'static str, usize>) {
+    if let Some(id) = state.current_obj_id {
+        let is_benign = !state.obj_has_non_goto_token
+            && ((state.obj_has_dict && state.obj_has_goto_s && state.obj_has_dest_d)
+                || (state.obj_top_is_array && !state.obj_has_dict));
+        record_obj_goto_verdict(state, id, is_benign);
+    }
     if state.in_mathml_stream {
         state.in_mathml_stream = false;
         state.mathml_overflowed = false;
@@ -902,6 +1148,7 @@ fn scan_window_tokens(
             continue;
         }
         if cur == b'<' && i + 1 < len && chunk[i + 1] == b'<' {
+            state.obj_has_dict = true;
             state.container_depth = state.container_depth.saturating_add(1);
             if state.container_depth == 97 {
                 *counts.entry("nesting_bomb").or_insert(0) += 1;
@@ -917,6 +1164,9 @@ fn scan_window_tokens(
             continue;
         }
         if cur == b'[' {
+            if state.container_depth == 0 && !state.obj_has_dict {
+                state.obj_top_is_array = true;
+            }
             state.container_depth = state.container_depth.saturating_add(1);
             if state.container_depth == 97 {
                 *counts.entry("nesting_bomb").or_insert(0) += 1;
@@ -937,7 +1187,21 @@ fn scan_window_tokens(
             if cur != b'/' {
                 state.expect_subtype_value = false;
                 state.expect_af_rel_value = false;
+                state.expect_action_s = false;
+                state.expect_action_type = false;
                 state.pending_string_ctx = StringContext::None;
+            }
+        }
+        if cur.is_ascii_digit()
+            && state.container_depth == 0
+            && (state.prev_byte == 0 || is_pdf_boundary(state.prev_byte))
+        {
+            if let Some((obj_num, gen_num, end_idx)) = parse_pdf_obj_header(chunk, i) {
+                finalize_current_obj(state, counts);
+                state.current_obj_id = Some((obj_num, gen_num));
+                state.prev_byte = b'j';
+                i = end_idx;
+                continue;
             }
         }
         if cur == b'e'
@@ -982,6 +1246,9 @@ fn scan_window_tokens(
                     state.embed_probe_buf.clear();
                 }
             }
+            if let Some(id) = state.current_obj_id {
+                record_obj_goto_verdict(state, id, false);
+            }
             finalize_filespec_obj(state, counts);
             reset_obj_tracking(state);
             state.prev_byte = b'\n';
@@ -992,8 +1259,12 @@ fn scan_window_tokens(
         if cur == b'/' {
             let prev_expect_subtype = state.expect_subtype_value;
             let prev_expect_af_rel = state.expect_af_rel_value;
+            let prev_expect_action_s = state.expect_action_s;
+            let prev_expect_action_type = state.expect_action_type;
             state.expect_subtype_value = false;
             state.expect_af_rel_value = false;
+            state.expect_action_s = false;
+            state.expect_action_type = false;
             let start = i + 1;
             let mut name_len = 0usize;
             let mut had_escape = false;
@@ -1025,6 +1296,30 @@ fn scan_window_tokens(
 
             if name_len > 0 {
                 let name_slice = &name_buf[..name_len];
+                if state.current_obj_id.is_some() {
+                    if had_escape {
+                        state.obj_has_non_goto_token = true;
+                    } else if prev_expect_action_s {
+                        if name_slice == b"GoTo" {
+                            state.obj_has_goto_s = true;
+                        } else {
+                            state.obj_has_non_goto_token = true;
+                        }
+                    } else if prev_expect_action_type {
+                        if name_slice != b"Action" {
+                            state.obj_has_non_goto_token = true;
+                        }
+                    } else if state.container_depth <= 1 && state.obj_has_dict {
+                        match name_slice {
+                            b"S" => state.expect_action_s = true,
+                            b"Type" => state.expect_action_type = true,
+                            b"D" => state.obj_has_dest_d = true,
+                            _ => state.obj_has_non_goto_token = true,
+                        }
+                    } else if !is_benign_dest_mode(name_slice) {
+                        state.obj_has_non_goto_token = true;
+                    }
+                }
                 if state.in_filter_array {
                     state.filter_chain_len += 1;
                 }
@@ -1110,8 +1405,20 @@ fn scan_window_tokens(
                         while p < len && is_pdf_ws(chunk[p]) {
                             p += 1;
                         }
-                        if p < len && chunk[p] == b'[' {
+                        if p < len
+                            && (chunk[p] == b'['
+                                || (!had_escape && is_inline_benign_goto_dict(chunk, p)))
+                        {
                             Some("open_action_dest")
+                        } else if !had_escape
+                            && state.open_action_refs.len() < MAX_OPEN_ACTION_REFS
+                        {
+                            if let Some(ref_id) = parse_pdf_indirect_ref(chunk, p) {
+                                state.open_action_refs.push(ref_id);
+                                None
+                            } else {
+                                Some("open_action")
+                            }
                         } else {
                             Some("open_action")
                         }
@@ -1167,17 +1474,29 @@ fn scan_window_tokens(
     i
 }
 
-fn find_trailing_bytes_after_eof(tail: &[u8]) -> (bool, u64) {
+fn find_trailing_bytes_after_eof(tail: &[u8]) -> (bool, u64, Option<&'static str>) {
     let marker = b"%%EOF";
     if let Some(pos) = tail.windows(marker.len()).rposition(|w| w == marker) {
         let after = &tail[pos + marker.len()..];
+        let mut first_non_ws = 0usize;
+        while first_non_ws < after.len()
+            && (after[first_non_ws].is_ascii_whitespace() || after[first_non_ws] == 0)
+        {
+            first_non_ws += 1;
+        }
+        let trimmed = &after[first_non_ws..];
+        let trailing_exec = if trimmed.len() >= 4 {
+            detect_polyglot_prefix(&trimmed[..trimmed.len().min(64)])
+        } else {
+            None
+        };
         let non_ws_after = after
             .iter()
             .filter(|b| !b.is_ascii_whitespace() && **b != 0)
             .count();
-        (true, non_ws_after as u64)
+        (true, non_ws_after as u64, trailing_exec)
     } else {
-        (false, 0)
+        (false, 0, None)
     }
 }
 
@@ -1188,6 +1507,7 @@ struct ScanReportInput {
     has_eof: bool,
     leading_bytes: usize,
     trailing_bytes: u64,
+    trailing_exec_reason: Option<&'static str>,
     obfuscated_names: usize,
     risky_ext_hits: usize,
     unc_hits: usize,
@@ -1204,6 +1524,7 @@ fn build_report(input: ScanReportInput) -> PdfSecurityReport {
         has_eof,
         leading_bytes,
         trailing_bytes,
+        trailing_exec_reason,
         obfuscated_names,
         risky_ext_hits,
         unc_hits,
@@ -1229,6 +1550,15 @@ fn build_report(input: ScanReportInput) -> PdfSecurityReport {
             "Polyglot Header Detected",
             reason,
             1,
+        );
+    }
+    if let Some(reason) = trailing_exec_reason {
+        push(
+            "trailing_executable_payload",
+            "high",
+            "Executable / Archive Appended After %%EOF",
+            reason,
+            trailing_bytes as usize,
         );
     }
     if let Some(&c) = counts.get("launch") {
@@ -1325,11 +1655,22 @@ fn build_report(input: ScanReportInput) -> PdfSecurityReport {
     if obfuscated_names > 0 {
         push(
             "obfuscated_name",
-            "warning",
+            "high",
             "Hex-Obfuscated PDF Keywords",
-            "Dangerous dictionary keys use #XX hex encoding, a technique often used to evade scanners.",
+            "Dangerous dictionary keys use #XX hex encoding, a technique used to evade security scanners.",
             obfuscated_names,
         );
+    }
+    if let Some(&c) = counts.get("jbig2") {
+        if pdf_version.is_none() || !has_eof || trailing_bytes > 1024 || obfuscated_names > 0 {
+            push(
+                "jbig2_suspicious_structure",
+                "high",
+                "JBIG2 Stream with Malformed Structure",
+                "Combines /JBIG2Decode compression with structural anomalies (missing header/EOF, trailing payload, or hex-obfuscated keys).",
+                c,
+            );
+        }
     }
     if let Some(&c) = counts.get("xfa") {
         push(
@@ -1379,9 +1720,9 @@ fn build_report(input: ScanReportInput) -> PdfSecurityReport {
     if let Some(&c) = counts.get("objstm_overflow") {
         push(
             "objstm_overflow",
-            "warning",
+            "high",
             "Unscanned Compressed Object Stream",
-            "One or more /ObjStm streams exceeded inflation limits or failed zlib decoding.",
+            "One or more /ObjStm streams exceeded inflation limits or failed zlib decoding, preventing full inspection.",
             c,
         );
     }
@@ -1406,9 +1747,9 @@ fn build_report(input: ScanReportInput) -> PdfSecurityReport {
     if let Some(&c) = counts.get("jbig2") {
         push(
             "jbig2",
-            "warning",
+            "info",
             "JBIG2 Image Stream",
-            "Uses /JBIG2Decode compression, which has historically carried parser risks.",
+            "Uses /JBIG2Decode scanned-page compression (standard in scanned books; rendered inside Folio's OS sandbox).",
             c,
         );
     }
@@ -1535,7 +1876,8 @@ pub fn scan_pdf_bytes_security(bytes: &[u8]) -> PdfSecurityReport {
     };
 
     let tail_start = bytes.len().saturating_sub(TAIL_PROBE_BYTES);
-    let (has_eof, trailing_bytes) = find_trailing_bytes_after_eof(&bytes[tail_start..]);
+    let (has_eof, trailing_bytes, trailing_exec_reason) =
+        find_trailing_bytes_after_eof(&bytes[tail_start..]);
 
     let mut counts = HashMap::new();
     let mut obfuscated_names = 0usize;
@@ -1552,6 +1894,7 @@ pub fn scan_pdf_bytes_security(bytes: &[u8]) -> PdfSecurityReport {
         &mut unc_hits,
     );
     finalize_current_obj(&mut scan_state, &mut counts);
+    resolve_open_action_refs(&scan_state, &mut counts);
 
     build_report(ScanReportInput {
         counts,
@@ -1560,6 +1903,7 @@ pub fn scan_pdf_bytes_security(bytes: &[u8]) -> PdfSecurityReport {
         has_eof,
         leading_bytes,
         trailing_bytes,
+        trailing_exec_reason,
         obfuscated_names,
         risky_ext_hits,
         unc_hits,
@@ -1594,7 +1938,8 @@ pub fn scan_pdf_file_security(path: &Path) -> Result<PdfSecurityReport, String> 
         .map_err(|e| e.to_string())?;
     file.read_exact(&mut tail_buf)
         .map_err(|e| format!("Failed reading PDF tail: {}", e))?;
-    let (has_eof, trailing_bytes) = find_trailing_bytes_after_eof(&tail_buf);
+    let (has_eof, trailing_bytes, trailing_exec_reason) =
+        find_trailing_bytes_after_eof(&tail_buf);
 
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let mut counts = HashMap::new();
@@ -1647,6 +1992,7 @@ pub fn scan_pdf_file_security(path: &Path) -> Result<PdfSecurityReport, String> 
         }
     }
     finalize_current_obj(&mut scan_state, &mut counts);
+    resolve_open_action_refs(&scan_state, &mut counts);
 
     Ok(build_report(ScanReportInput {
         counts,
@@ -1655,6 +2001,7 @@ pub fn scan_pdf_file_security(path: &Path) -> Result<PdfSecurityReport, String> 
         has_eof,
         leading_bytes,
         trailing_bytes,
+        trailing_exec_reason,
         obfuscated_names,
         risky_ext_hits,
         unc_hits,
@@ -1664,6 +2011,339 @@ pub fn scan_pdf_file_security(path: &Path) -> Result<PdfSecurityReport, String> 
     }))
 }
 
+fn strip_code_and_pre_blocks(lower_text: &str) -> String {
+    let mut out = String::with_capacity(lower_text.len());
+    let mut i = 0usize;
+    while i < lower_text.len() {
+        let rest = &lower_text[i..];
+        if let Some(lt) = rest.find('<') {
+            out.push_str(&rest[..lt]);
+            let pos = i + lt;
+            let after = &lower_text[pos..];
+            let block_end_tag = if after.starts_with("<code")
+                && after
+                    .as_bytes()
+                    .get(5)
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+            {
+                Some("</code>")
+            } else if after.starts_with("<pre")
+                && after
+                    .as_bytes()
+                    .get(4)
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+            {
+                Some("</pre>")
+            } else {
+                None
+            };
+            if let Some(close_tag) = block_end_tag {
+                if let Some(close_rel) = after.find(close_tag) {
+                    out.push(' ');
+                    i = pos + close_rel + close_tag.len();
+                    continue;
+                }
+            }
+            out.push('<');
+            i = pos + 1;
+        } else {
+            out.push_str(rest);
+            break;
+        }
+    }
+    out
+}
+
+fn has_attr_url_prefix(lower_text: &str, scheme_prefixes: &[&str]) -> bool {
+    const ATTR_NAMES: &[&str] = &["href", "src", "action", "xlink:href", "formaction"];
+    let bytes = lower_text.as_bytes();
+    for attr in ATTR_NAMES {
+        let mut cursor = 0usize;
+        while let Some(rel) = lower_text[cursor..].find(attr) {
+            let pos = cursor + rel;
+            let prev_ok = pos == 0
+                || bytes[pos - 1].is_ascii_whitespace()
+                || bytes[pos - 1] == b'<'
+                || bytes[pos - 1] == b';';
+            let mut p = pos + attr.len();
+            if prev_ok {
+                while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if p < bytes.len() && bytes[p] == b'=' {
+                    p += 1;
+                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') {
+                        p += 1;
+                    }
+                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    let val_rest = &lower_text[p..];
+                    if scheme_prefixes.iter().any(|s| val_rest.starts_with(s)) {
+                        return true;
+                    }
+                }
+            }
+            cursor = (pos + attr.len()).max(cursor + 1);
+        }
+    }
+    false
+}
+
+fn has_active_script_or_js_uri(lower_text: &str) -> bool {
+    let without_code = strip_code_and_pre_blocks(lower_text);
+    let mut cursor = 0usize;
+    let bytes = without_code.as_bytes();
+    while let Some(rel) = without_code[cursor..].find("<script") {
+        let pos = cursor + rel;
+        let after = pos + 7;
+        if bytes
+            .get(after)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+        {
+            return true;
+        }
+        cursor = after;
+    }
+    has_attr_url_prefix(&without_code, &["javascript:"])
+}
+
+fn has_external_resource_url(lower_text: &str) -> bool {
+    if has_attr_url_prefix(lower_text, &["http://", "https://"]) {
+        return true;
+    }
+    let bytes = lower_text.as_bytes();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower_text[cursor..].find("url(") {
+        let mut p = cursor + rel + 4;
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') {
+            p += 1;
+        }
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        let rest = &lower_text[p..];
+        if rest.starts_with("http://") || rest.starts_with("https://") {
+            return true;
+        }
+        cursor = cursor + rel + 4;
+    }
+    false
+}
+
+pub fn scan_epub_file_security(path: &Path) -> Result<PdfSecurityReport, String> {
+    use zip::ZipArchive;
+    let start = Instant::now();
+    let file = File::open(path).map_err(|e| format!("Failed opening EPUB for scan: {}", e))?;
+    let total_bytes = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut archive =
+        ZipArchive::new(file).map_err(|e| format!("Invalid EPUB ZIP archive: {}", e))?;
+
+    let mut findings: Vec<PdfSecurityFinding> = Vec::new();
+    let mut push = |code: &str, severity: &str, title: &str, detail: &str, count: usize| {
+        findings.push(PdfSecurityFinding {
+            code: code.to_string(),
+            severity: severity.to_string(),
+            title: title.to_string(),
+            detail: detail.to_string(),
+            count,
+        });
+    };
+
+    const MAX_ENTRIES: usize = 10_000;
+    const MAX_TOTAL_UNCOMPRESSED: u64 = 512 * 1024 * 1024;
+    const MAX_ENTRY_PROBE: usize = 512 * 1024;
+
+    if archive.len() > MAX_ENTRIES {
+        push(
+            "epub_zip_bomb",
+            "high",
+            "Excessive Archive Entries",
+            "EPUB contains over 10,000 ZIP entries, matching a container DoS pattern.",
+            archive.len(),
+        );
+    }
+
+    let mut total_uncompressed = 0u64;
+    let mut traversal_hits = 0usize;
+    let mut exec_hits = 0usize;
+    let mut xxe_hits = 0usize;
+    let mut script_hits = 0usize;
+    let mut bomb_hits = 0usize;
+    let mut drm_hits = 0usize;
+    let mut external_uri_hits = 0usize;
+
+    for i in 0..archive.len().min(MAX_ENTRIES) {
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        let name = entry.name().to_string();
+        let compressed = entry.compressed_size();
+        let uncompressed = entry.size();
+        total_uncompressed = total_uncompressed.saturating_add(uncompressed);
+
+        if !crate::epub_native::is_safe_epub_entry_path(&name) && !name.ends_with('/') {
+            traversal_hits += 1;
+        }
+        if uncompressed >= 1024 * 1024 && uncompressed > compressed.saturating_mul(100) {
+            bomb_hits += 1;
+        }
+        let lower_name = name.to_ascii_lowercase();
+        let is_xml_or_html = lower_name.ends_with(".xhtml")
+            || lower_name.ends_with(".html")
+            || lower_name.ends_with(".htm")
+            || lower_name.ends_with(".xml")
+            || lower_name.ends_with(".opf")
+            || lower_name.ends_with(".ncx");
+        let is_encryption = lower_name == "meta-inf/encryption.xml";
+        let is_suspicious_ext = [
+            ".exe", ".dll", ".bat", ".cmd", ".ps1", ".vbs", ".hta", ".scr", ".msi", ".sh", ".js",
+        ]
+        .iter()
+        .any(|ext| lower_name.ends_with(ext));
+
+        if is_suspicious_ext && !lower_name.ends_with(".js") {
+            exec_hits += 1;
+        }
+        if lower_name.ends_with(".js") {
+            script_hits += 1;
+        }
+
+        if is_xml_or_html || is_encryption || !lower_name.ends_with('/') {
+            let mut probe = Vec::new();
+            let read_cap = if is_xml_or_html || is_encryption {
+                MAX_ENTRY_PROBE
+            } else {
+                256
+            };
+            let _ = entry.take(read_cap as u64).read_to_end(&mut probe);
+            if !probe.is_empty() {
+                if !is_xml_or_html && is_executable_or_script_payload(&probe) {
+                    exec_hits += 1;
+                }
+                if is_xml_or_html {
+                    let lower_text = String::from_utf8_lossy(&probe).to_ascii_lowercase();
+                    if lower_text.contains("<!entity")
+                        && (lower_text.contains("system") || lower_text.contains("public"))
+                    {
+                        xxe_hits += 1;
+                    }
+                    if has_active_script_or_js_uri(&lower_text) {
+                        script_hits += 1;
+                    }
+                    if has_external_resource_url(&lower_text) {
+                        external_uri_hits += 1;
+                    }
+                    if is_encryption {
+                        let only_font_obfuscation = lower_text.contains("idpf.org/2008/embedding")
+                            && !lower_text.contains(".xhtml")
+                            && !lower_text.contains(".html");
+                        if !only_font_obfuscation && lower_text.contains("<encrypteddata") {
+                            drm_hits += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if total_uncompressed > MAX_TOTAL_UNCOMPRESSED {
+        bomb_hits += 1;
+    }
+    if traversal_hits > 0 {
+        push(
+            "epub_path_traversal",
+            "high",
+            "Unsafe Archive Entry Path",
+            "EPUB archive contains path-traversal or absolute file paths (../ or /).",
+            traversal_hits,
+        );
+    }
+    if bomb_hits > 0 {
+        push(
+            "epub_zip_bomb",
+            "high",
+            "Decompression Bomb Suspected",
+            "EPUB entries expand beyond safe limits (>100x ratio or >512 MiB total).",
+            bomb_hits,
+        );
+    }
+    if xxe_hits > 0 {
+        push(
+            "epub_xxe",
+            "high",
+            "XML External Entity (XXE)",
+            "EPUB XML/XHTML declares external DTD entities that can target local files.",
+            xxe_hits,
+        );
+    }
+    if exec_hits > 0 {
+        push(
+            "embedded_executable_payload",
+            "high",
+            "Embedded Executable Payload",
+            "EPUB container includes executable binaries or unsafe script files.",
+            exec_hits,
+        );
+    }
+    if drm_hits > 0 {
+        push(
+            "epub_drm",
+            "warning",
+            "DRM-Protected Content",
+            "EPUB declares encrypted chapter content (META-INF/encryption.xml) that cannot be displayed without removing DRM.",
+            drm_hits,
+        );
+    }
+    if script_hits > 0 {
+        push(
+            "epub_scripts",
+            "warning",
+            "Embedded Scripts Stripped",
+            "EPUB contains <script> tags or JavaScript references. Folio strips all scripts and styles before rendering.",
+            script_hits,
+        );
+    }
+    if external_uri_hits > 0 {
+        push(
+            "external_uri",
+            "info",
+            "External Hyperlinks",
+            "Book chapters reference external web URLs. Remote tracking images are blocked.",
+            external_uri_hits,
+        );
+    }
+
+    let risk_level = if findings.iter().any(|f| f.severity == "high") {
+        "high"
+    } else if findings.iter().any(|f| f.severity == "warning") {
+        "caution"
+    } else {
+        "safe"
+    }
+    .to_string();
+
+    Ok(PdfSecurityReport {
+        risk_level,
+        pdf_version: Some("EPUB".to_string()),
+        has_eof: true,
+        leading_bytes: 0,
+        trailing_bytes: 0,
+        is_encrypted: drm_hits > 0,
+        obfuscated_names: 0,
+        scanned_bytes: total_bytes,
+        total_bytes,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+        findings,
+    })
+}
+
 #[tauri::command]
 pub async fn scan_pdf_security(
     app: AppHandle,
@@ -1671,11 +2351,23 @@ pub async fn scan_pdf_security(
 ) -> Result<PdfSecurityReport, String> {
     validate_doc_hash(&doc_hash)?;
     let Some((path, _)) = resolve_pdf_source_path(&app, &doc_hash)? else {
-        return Err("PDF file not found for security scan".to_string());
+        return Err("Document file not found for security scan".to_string());
     };
-    tauri::async_runtime::spawn_blocking(move || scan_pdf_file_security(&path))
-        .await
-        .map_err(|e| format!("PDF security scan task failed: {}", e))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut f = File::open(&path).map_err(|e| format!("Failed opening file for scan: {}", e))?;
+        let mut probe = [0u8; 1024];
+        let n = f.read(&mut probe).unwrap_or(0);
+        drop(f);
+        let starts_zip = n >= 4 && probe[..n].starts_with(b"PK\x03\x04");
+        let has_pdf_magic = n >= 5 && probe[..n].windows(5).any(|w| w == b"%PDF-");
+        if starts_zip && !has_pdf_magic {
+            scan_epub_file_security(&path)
+        } else {
+            scan_pdf_file_security(&path)
+        }
+    })
+    .await
+    .map_err(|e| format!("Document security scan task failed: {}", e))?
 }
 
 #[cfg(test)]
@@ -1891,5 +2583,143 @@ mod tests {
         let zbomb_report = scan_pdf_bytes_security(&zbomb);
         assert_eq!(zbomb_report.risk_level, "high");
         assert!(zbomb_report.findings.iter().any(|f| f.code == "decompression_bomb"));
+    }
+
+    #[test]
+    fn resolves_benign_indirect_open_action_goto_and_blocks_shadowing_and_escalations() {
+        // Adobe InDesign / Stewart Calculus pattern: indirect /OpenAction pointing to pure /S /GoTo
+        let stewart = b"%PDF-1.4\n\
+25020 0 obj<</Type/Catalog/OpenAction 25032 0 R/Pages 1570 0 R>>\nendobj\n\
+25032 0 obj<</D[ 25048 0 R/Fit]/S/GoTo>>\nendobj\n%%EOF\n";
+        let r_clean = scan_pdf_bytes_security(stewart);
+        assert_eq!(r_clean.risk_level, "safe");
+        assert!(r_clean
+            .findings
+            .iter()
+            .any(|f| f.code == "open_action_dest" && f.severity == "info"));
+        assert!(!r_clean.findings.iter().any(|f| f.code == "open_action"));
+
+        // Indirect /OpenAction with /Next chained action MUST stay flagged as warning
+        let chained = b"%PDF-1.4\n\
+1 0 obj<</Type/Catalog/OpenAction 2 0 R>>endobj\n\
+2 0 obj<</D[ 3 0 R/Fit]/S/GoTo/Next 4 0 R>>endobj\n%%EOF\n";
+        let r_chained = scan_pdf_bytes_security(chained);
+        assert_eq!(r_chained.risk_level, "caution");
+        assert!(r_chained.findings.iter().any(|f| f.code == "open_action"));
+
+        // Incremental-update shadowing attack: clean 2 0 obj followed by malicious 2 0 obj
+        let shadowed = b"%PDF-1.4\n\
+1 0 obj<</Type/Catalog/OpenAction 2 0 R>>endobj\n\
+2 0 obj<</D[ 3 0 R/Fit]/S/GoTo>>endobj\n\
+2 0 obj<</S/JavaScript/JS(app.alert(1))>>endobj\n%%EOF\n";
+        let r_shadowed = scan_pdf_bytes_security(shadowed);
+        assert_eq!(r_shadowed.risk_level, "high");
+        assert!(r_shadowed.findings.iter().any(|f| f.code == "open_action"));
+        assert!(r_shadowed.findings.iter().any(|f| f.code == "javascript"));
+
+        // Hex-obfuscated keyword alone escalates to high
+        let obf = b"%PDF-1.7\n1 0 obj << /O#70enAction << /S /GoTo /D [0 /Fit] >> >> endobj\n%%EOF\n";
+        let r_obf = scan_pdf_bytes_security(obf);
+        assert_eq!(r_obf.risk_level, "high");
+        assert!(r_obf
+            .findings
+            .iter()
+            .any(|f| f.code == "obfuscated_name" && f.severity == "high"));
+
+        // Inline benign /OpenAction << /S /GoTo /D [0 /Fit] >> is also safe info
+        let inline_goto =
+            b"%PDF-1.7\n1 0 obj << /Type /Catalog /OpenAction << /S /GoTo /D [0 /Fit] >> >> endobj\n%%EOF\n";
+        let r_inline = scan_pdf_bytes_security(inline_goto);
+        assert_eq!(r_inline.risk_level, "safe");
+        assert!(r_inline
+            .findings
+            .iter()
+            .any(|f| f.code == "open_action_dest" && f.severity == "info"));
+        assert!(!r_inline.findings.iter().any(|f| f.code == "open_action"));
+
+        // Standalone well-formed JBIG2 (scanned textbooks) stays safe/info, while JBIG2 + trailing payload escalates to high
+        let jbig_clean = b"%PDF-1.7\n1 0 obj << /Filter /JBIG2Decode >> endobj\n%%EOF\n";
+        let r_jbig_clean = scan_pdf_bytes_security(jbig_clean);
+        assert_eq!(r_jbig_clean.risk_level, "safe");
+        assert!(r_jbig_clean
+            .findings
+            .iter()
+            .any(|f| f.code == "jbig2" && f.severity == "info"));
+
+        let mut jbig_evil = b"%PDF-1.7\n1 0 obj << /Filter /JBIG2Decode >> endobj\n%%EOF\n".to_vec();
+        jbig_evil.extend_from_slice(&vec![b'X'; 2048]);
+        let r_jbig_evil = scan_pdf_bytes_security(&jbig_evil);
+        assert_eq!(r_jbig_evil.risk_level, "high");
+        assert!(r_jbig_evil
+            .findings
+            .iter()
+            .any(|f| f.code == "jbig2_suspicious_structure" && f.severity == "high"));
+
+        // Trailing executable magic after %%EOF escalates to high
+        let mut trail_exe = b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n".to_vec();
+        trail_exe.extend_from_slice(b"MZ\x90\x00\x03\x00\x00\x00");
+        let r_trail_exe = scan_pdf_bytes_security(&trail_exe);
+        assert_eq!(r_trail_exe.risk_level, "high");
+        assert!(r_trail_exe
+            .findings
+            .iter()
+            .any(|f| f.code == "trailing_executable_payload" && f.severity == "high"));
+    }
+
+    #[test]
+    fn epub_scanner_probes_past_entry_64_and_avoids_namespace_false_positives() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::ZipWriter;
+
+        let dir = std::env::temp_dir().join(format!("folio_epub_sec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Clean EPUB with standard XML namespaces and <pre><script> code sample
+        let clean_path = dir.join("clean.epub");
+        {
+            let f = File::create(&clean_path).unwrap();
+            let mut w = ZipWriter::new(f);
+            let opt = SimpleFileOptions::default();
+            w.start_file("mimetype", opt).unwrap();
+            w.write_all(b"application/epub+zip").unwrap();
+            w.start_file("OEBPS/content.opf", opt).unwrap();
+            w.write_all(br#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Clean</dc:title></metadata></package>"#).unwrap();
+            w.start_file("OEBPS/ch1.xhtml", opt).unwrap();
+            w.write_all(br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><pre><code><script>console.log(1)</script></code></pre></body></html>"#).unwrap();
+            w.finish().unwrap();
+        }
+        let clean_report = scan_epub_file_security(&clean_path).unwrap();
+        assert_eq!(clean_report.risk_level, "safe");
+        assert!(!clean_report.findings.iter().any(|f| f.code == "external_uri"));
+        assert!(!clean_report.findings.iter().any(|f| f.code == "epub_scripts"));
+
+        // 2. Hidden PE executable at entry #70 must be caught as high risk
+        let evil_path = dir.join("evil70.epub");
+        {
+            let f = File::create(&evil_path).unwrap();
+            let mut w = ZipWriter::new(f);
+            let opt = SimpleFileOptions::default();
+            for i in 0..70 {
+                w.start_file(format!("OEBPS/pad_{}.txt", i), opt).unwrap();
+                w.write_all(b"benign").unwrap();
+            }
+            w.start_file("OEBPS/blob.bin", opt).unwrap();
+            w.write_all(b"MZ\x90\x00\x03\x00\x00\x00").unwrap();
+            w.start_file("OEBPS/real.xhtml", opt).unwrap();
+            w.write_all(br#"<html><body><a href="https://example.com">link</a><script>alert(1)</script></body></html>"#).unwrap();
+            w.finish().unwrap();
+        }
+        let evil_report = scan_epub_file_security(&evil_path).unwrap();
+        assert_eq!(evil_report.risk_level, "high");
+        assert!(evil_report
+            .findings
+            .iter()
+            .any(|f| f.code == "embedded_executable_payload"));
+        assert!(evil_report.findings.iter().any(|f| f.code == "epub_scripts"));
+        assert!(evil_report.findings.iter().any(|f| f.code == "external_uri"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

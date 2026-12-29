@@ -37,17 +37,38 @@ export function useKeyboardShortcuts(handlers: ShortcutHandlers) {
         return;
       }
 
+      const isEpub = Boolean(
+        store.activeDocHash &&
+          store.library.find((d) => d.docHash === store.activeDocHash)?.format === 'epub'
+      );
+
       // Region Screenshot Mode: Ctrl+Shift+X / Cmd+Shift+X
       if (
         (e.ctrlKey || e.metaKey) &&
         e.shiftKey &&
         e.key.toLowerCase() === 'x' &&
-        store.screen === 'reader'
+        store.screen === 'reader' &&
+        !isEpub
       ) {
         e.preventDefault();
         const next = !store.screenshotMode;
         store.setScreenshotMode(next);
         if (next) store.showToast('Drag a box on any page to screenshot');
+        return;
+      }
+
+      // Export Studio: Ctrl+E / Cmd+E
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === 'e' &&
+        store.screen === 'reader' &&
+        store.activeDocHash &&
+        !isEpub &&
+        !store.quarantinedDocs[store.activeDocHash]
+      ) {
+        e.preventDefault();
+        store.openExportModal();
         return;
       }
 
@@ -166,22 +187,23 @@ export function useKeyboardShortcuts(handlers: ShortcutHandlers) {
         handlers.onPrevPage();
       } else if (e.key === 's') {
         e.preventDefault();
-        if (store.mode === 'read') store.setMode('study');
+        if (!isEpub && store.mode === 'read') store.setMode('study');
         store.setScratchpadOpen(!store.scratchpadOpen);
       } else if (e.key === 'i') {
+        if (isEpub) return;
         e.preventDefault();
         handlers.onInsertPageBelow();
       } else if (e.key === 'z') {
         e.preventDefault();
         store.setMode('read');
         store.setBookZenMode(!store.bookZenMode);
-      } else if (e.key === '1') {
+      } else if (!isEpub && e.key === '1') {
         store.setStudyTool('fine');
-      } else if (e.key === '2') {
+      } else if (!isEpub && e.key === '2') {
         store.setStudyTool('coral');
-      } else if (e.key === '3') {
+      } else if (!isEpub && e.key === '3') {
         store.setStudyTool('highlighter');
-      } else if (e.key === '4') {
+      } else if (!isEpub && e.key === '4') {
         store.setStudyTool('eraser');
       }
     };

@@ -20,7 +20,13 @@ import type {
   TextBoxItem,
   WhiteoutItem,
 } from '@/types/folio';
-import { pdfEngine, supportsCanvasFilter, type TextLayerSpan } from '@/lib/pdfEngine';
+import {
+  isForcedPdfJsForDocument,
+  pdfEngine,
+  supportsCanvasFilter,
+  switchDocumentToPdfJs,
+  type TextLayerSpan,
+} from '@/lib/pdfEngine';
 import {
   computeVisibleTileRect,
   shouldUseTiledRender,
@@ -34,7 +40,7 @@ import {
   recognizeFormulaLatex,
   recognizePageText,
 } from '@/lib/ocrModels';
-import { loadOcrPage } from '@/lib/storage';
+import { isTauriRuntime, loadOcrPage } from '@/lib/storage';
 import { renderLatexOnly } from '@/lib/mathRender';
 import { resolveTextFontFamily } from '@/lib/textFonts';
 import { useFolioStore } from '@/store/useFolioStore';
@@ -259,6 +265,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
   const [textSpans, setTextSpans] = useState<TextLayerSpan[]>([]);
   const [isPointerInPage, setIsPointerInPage] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [editingMathId, setEditingMathId] = useState<string | null>(null);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -442,6 +449,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
     scrollVelocityRef,
     onPageAspectRatio,
     preloadedAspect,
+    retryNonce,
   ]);
 
   // Lazy text-layer fetch: only runs when the text layer is actually mounted
@@ -1201,7 +1209,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
             {loadError ? (
               <div
                 data-pdf-load-error="true"
-                className="w-full h-full flex flex-col items-center justify-center gap-1.5 px-6 text-center"
+                className="w-full h-full flex flex-col items-center justify-center gap-2 px-6 text-center"
                 style={{ color: 'var(--text-muted)' }}
               >
                 <span
@@ -1213,6 +1221,42 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
                 <span className="text-[11px] max-w-xs break-words opacity-80">
                   {loadError}
                 </span>
+                <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLoadError(null);
+                      setRetryNonce((n) => n + 1);
+                    }}
+                    className="folio-tactile-btn h-7 px-3 text-[11px] font-medium rounded-full border cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-ink)',
+                    }}
+                  >
+                    Retry
+                  </button>
+                  {isTauriRuntime() && !isForcedPdfJsForDocument(docHash) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        switchDocumentToPdfJs(docHash);
+                        setLoadError(null);
+                        setRetryNonce((n) => n + 1);
+                        showToast('Switched to PDF.js compatibility engine for this document');
+                      }}
+                      className="folio-tactile-btn h-7 px-3 text-[11px] font-medium rounded-full border cursor-pointer"
+                      style={{
+                        backgroundColor: 'color-mix(in srgb, var(--accent) 12%, transparent)',
+                        borderColor: 'color-mix(in srgb, var(--accent) 35%, transparent)',
+                        color: 'var(--accent)',
+                      }}
+                    >
+                      Compatibility Mode (PDF.js)
+                    </button>
+                  )}
+                </div>
               </div>
             ) : shouldRenderFull ? (
               <>

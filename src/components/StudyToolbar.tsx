@@ -85,139 +85,151 @@ export const StudyToolbar: React.FC<StudyToolbarProps> = ({
   return (
     <FloatingBottomTray>
       <div
-        className="flex items-center gap-1 px-2 py-1.5 border folio-tray-shadow folio-radius-ui overflow-x-auto"
+        role="toolbar"
+        aria-label="Study annotation tools"
+        {...({ focusgroup: 'toolbar wrap' } as React.HTMLAttributes<HTMLDivElement>)}
+        className="flex items-center gap-0.5 p-1 border rounded-2xl folio-tray-shadow overflow-x-auto no-scrollbar"
         style={{
           backgroundColor: 'var(--bg-surface)',
-          borderColor: 'var(--border-subtle)',
+          borderColor: 'var(--divider-hairline)',
           color: 'var(--text-ink)',
         }}
       >
-        {/* Undo / Redo */}
-        <button
-          type="button"
-          disabled={!canUndo}
-          onClick={undo}
-          className="h-8 w-8 flex items-center justify-center folio-radius-ui hover:bg-black/5 disabled:opacity-30 disabled:cursor-default cursor-pointer shrink-0"
-          style={{ color: 'var(--text-ink)' }}
-          title="Undo (Ctrl+Z)"
-          aria-label="Undo"
-        >
-          <Undo2 size={14} />
-        </button>
-        <button
-          type="button"
-          disabled={!canRedo}
-          onClick={redo}
-          className="h-8 w-8 flex items-center justify-center folio-radius-ui hover:bg-black/5 disabled:opacity-30 disabled:cursor-default cursor-pointer shrink-0"
-          style={{ color: 'var(--text-ink)' }}
-          title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
-          aria-label="Redo"
-        >
-          <Redo2 size={14} />
-        </button>
-
-        <div
-          className="w-[1px] h-5 mx-1 shrink-0"
-          style={{ backgroundColor: 'var(--divider-hairline)' }}
-        />
-
-        {tools.map((t) => {
-          const active = studyTool === t.id && !pinPeekActive;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => {
-                if (pinPeekActive) onTogglePinPeek();
-                setStudyTool(t.id);
-              }}
-              className="h-8 px-2.5 flex items-center gap-1.5 text-xs font-medium whitespace-nowrap transition-colors folio-radius-ui cursor-pointer"
-              style={{
-                backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
-                color: active ? 'var(--text-ink)' : 'var(--text-muted)',
-                border: active
-                  ? '1px solid var(--border-subtle)'
-                  : '1px solid transparent',
-              }}
-              title={t.hotkey ? `${t.label} [${t.hotkey}]` : t.label}
-            >
-              {t.dotColor ? (
-                <span
-                  className="w-2.5 h-2.5 rounded-full shrink-0"
-                  style={{ backgroundColor: t.dotColor }}
-                />
-              ) : (
-                t.icon
-              )}
-              <span className="hidden sm:inline">{t.label}</span>
-              {t.hotkey && (
-                <span className="hidden lg:inline text-[10px] opacity-55 tabular-nums">
-                  {t.hotkey}
-                </span>
-              )}
-            </button>
-          );
-        })}
-
-        {studyTool === 'eraser' && (
+        {/* History Group */}
+        <div role="group" aria-label="History" className="flex items-center gap-0.5">
           <button
             type="button"
-            onClick={() =>
-              updatePreference(
-                'eraserMode',
-                eraserMode === 'whole' ? 'precision' : 'whole'
-              )
-            }
-            className="h-7 px-2 text-[10px] border folio-radius-ui cursor-pointer whitespace-nowrap"
-            style={{
-              backgroundColor: 'var(--bg-paper)',
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--accent)',
-            }}
-            title="Toggle Whole-Stroke vs Precision eraser"
+            disabled={!canUndo}
+            onClick={undo}
+            className="folio-tactile-btn h-8 w-8 flex items-center justify-center rounded-xl hover:bg-black/5 disabled:opacity-25 disabled:cursor-default cursor-pointer shrink-0"
+            style={{ color: 'var(--text-muted)' }}
+            title="Undo (Ctrl+Z)"
+            aria-label="Undo"
           >
-            {eraserMode === 'whole' ? 'Whole' : 'Precise'}
+            <Undo2 size={14.5} />
           </button>
-        )}
+          <button
+            type="button"
+            disabled={!canRedo}
+            onClick={redo}
+            className="folio-tactile-btn h-8 w-8 flex items-center justify-center rounded-xl hover:bg-black/5 disabled:opacity-25 disabled:cursor-default cursor-pointer shrink-0"
+            style={{ color: 'var(--text-muted)' }}
+            title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
+            aria-label="Redo"
+          >
+            <Redo2 size={14.5} />
+          </button>
+        </div>
 
-        <div
-          className="w-[1px] h-5 mx-1 shrink-0"
+        <span
+          role="separator"
+          aria-orientation="vertical"
+          className="w-[1px] h-4 mx-1 shrink-0"
           style={{ backgroundColor: 'var(--divider-hairline)' }}
         />
 
-        <button
-          type="button"
-          onClick={onAddNoteOnCurrentPage}
-          className="h-8 px-2.5 flex items-center gap-1.5 text-xs font-medium whitespace-nowrap folio-radius-ui hover:bg-black/5 cursor-pointer"
-          title="Drop Markdown + KaTeX math note"
-        >
-          <StickyNote size={14} style={{ color: 'var(--accent)' }} />
-          <span className="hidden sm:inline">Math Note</span>
-        </button>
+        {/* Ink & Selection Group */}
+        <div role="group" aria-label="Ink tools" className="flex items-center gap-0.5">
+          {tools.map((t) => {
+            const active = studyTool === t.id && !pinPeekActive;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                aria-pressed={active}
+                aria-label={t.label}
+                onClick={() => {
+                  if (pinPeekActive) onTogglePinPeek();
+                  setStudyTool(t.id);
+                }}
+                className="folio-tactile-btn relative h-8 w-8 flex items-center justify-center rounded-xl cursor-pointer shrink-0 hover:bg-black/5"
+                style={{
+                  backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
+                  color: active ? 'var(--text-ink)' : 'var(--text-muted)',
+                  boxShadow: active ? '0 1px 3px rgba(0,0,0,0.08)' : 'none',
+                }}
+                title={t.hotkey ? `${t.label} (${t.hotkey})` : t.label}
+              >
+                {t.icon}
+                {t.dotColor && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute bottom-1 right-1 w-2 h-2 rounded-full ring-1 ring-[var(--bg-surface)]"
+                    style={{ backgroundColor: t.dotColor }}
+                  />
+                )}
+              </button>
+            );
+          })}
 
-        <button
-          type="button"
-          onClick={onTogglePinPeek}
-          className="h-8 px-2.5 flex items-center gap-1.5 text-xs font-medium whitespace-nowrap folio-radius-ui cursor-pointer"
-          style={{
-            backgroundColor: pinPeekActive ? 'var(--accent)' : 'transparent',
-            color: pinPeekActive ? '#FCFBF8' : 'var(--text-ink)',
-          }}
-          title="Drag over a theorem to pin a Formula Peek card (or Alt+Drag)"
-        >
-          <Pin size={14} />
-          <span className="hidden sm:inline">Pin Peek</span>
-        </button>
+          {studyTool === 'eraser' && (
+            <button
+              type="button"
+              onClick={() =>
+                updatePreference(
+                  'eraserMode',
+                  eraserMode === 'whole' ? 'precision' : 'whole'
+                )
+              }
+              className="folio-tactile-btn h-6 px-2 ml-0.5 text-[10px] font-medium rounded-lg cursor-pointer whitespace-nowrap"
+              style={{
+                backgroundColor: 'color-mix(in srgb, var(--accent) 12%, transparent)',
+                color: 'var(--accent)',
+              }}
+              title="Toggle Whole-Stroke vs Precision eraser"
+            >
+              {eraserMode === 'whole' ? 'Whole' : 'Precise'}
+            </button>
+          )}
+        </div>
 
-        <button
-          type="button"
-          onClick={onInsertPageBelow}
-          className="h-8 px-2.5 flex items-center gap-1.5 text-xs font-medium whitespace-nowrap folio-radius-ui hover:bg-black/5 cursor-pointer"
-          title="Insert Scratch Page Below (i)"
-        >
-          <FilePlus2 size={14} style={{ color: 'var(--accent)' }} />
-          <span>+ Page</span>
-        </button>
+        <span
+          role="separator"
+          aria-orientation="vertical"
+          className="w-[1px] h-4 mx-1 shrink-0"
+          style={{ backgroundColor: 'var(--divider-hairline)' }}
+        />
+
+        {/* Study Cards & Sheets Group */}
+        <div role="group" aria-label="Study inserts" className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={onAddNoteOnCurrentPage}
+            aria-label="Add Math Note"
+            className="folio-tactile-btn h-8 w-8 flex items-center justify-center rounded-xl hover:bg-black/5 cursor-pointer shrink-0"
+            style={{ color: 'var(--text-muted)' }}
+            title="Drop Markdown + KaTeX Math Note"
+          >
+            <StickyNote size={14.5} />
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={pinPeekActive}
+            aria-label="Pin Formula Peek"
+            onClick={onTogglePinPeek}
+            className="folio-tactile-btn h-8 w-8 flex items-center justify-center rounded-xl cursor-pointer shrink-0 hover:bg-black/5"
+            style={{
+              backgroundColor: pinPeekActive ? 'var(--accent)' : 'transparent',
+              color: pinPeekActive ? '#FCFBF8' : 'var(--text-muted)',
+            }}
+            title="Pin Formula Peek Card (Alt+Drag)"
+          >
+            <Pin size={14.5} />
+          </button>
+
+          <button
+            type="button"
+            onClick={onInsertPageBelow}
+            aria-label="Insert scratch page below"
+            className="folio-tactile-btn h-8 px-2 flex items-center gap-1 text-[11px] font-medium rounded-xl hover:bg-black/5 cursor-pointer shrink-0"
+            style={{ color: 'var(--text-muted)' }}
+            title="Insert Scratch Page Below (I)"
+          >
+            <FilePlus2 size={14} />
+            <span className="hidden sm:inline">Page</span>
+          </button>
+        </div>
       </div>
     </FloatingBottomTray>
   );

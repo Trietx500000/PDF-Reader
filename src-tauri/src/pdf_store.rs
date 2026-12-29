@@ -54,6 +54,10 @@ pub fn has_pdf_header(bytes: &[u8]) -> bool {
     bytes[..limit].windows(5).any(|w| w == b"%PDF-")
 }
 
+pub fn has_supported_document_header(bytes: &[u8]) -> bool {
+    has_pdf_header(bytes) || bytes.starts_with(b"PK\x03\x04")
+}
+
 fn pdf_store_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()
@@ -145,11 +149,11 @@ pub fn stream_hash_only_local_pdf(
                 header_probe.extend_from_slice(&buf[..n.min(remaining)]);
             }
             if header_probe.len() >= 5 {
-                if has_pdf_header(&header_probe) {
+                if has_supported_document_header(&header_probe) {
                     header_verified = true;
                     header_probe.clear();
                 } else if header_probe.len() >= 1024 {
-                    return Err("Invalid PDF file (missing %PDF- signature)".to_string());
+                    return Err("Invalid document file (missing %PDF- or EPUB signature)".to_string());
                 }
             }
         }
@@ -159,8 +163,8 @@ pub fn stream_hash_only_local_pdf(
     if total_read == 0 {
         return Err("PDF file is empty".to_string());
     }
-    if !header_verified && !has_pdf_header(&header_probe) {
-        return Err("Invalid PDF file (missing %PDF- signature)".to_string());
+    if !header_verified && !has_supported_document_header(&header_probe) {
+        return Err("Invalid document file (missing %PDF- or EPUB signature)".to_string());
     }
 
     Ok((
@@ -240,11 +244,11 @@ pub fn stream_copy_and_hash_to_store(
                     header_probe.extend_from_slice(&buf[..n.min(remaining)]);
                 }
                 if header_probe.len() >= 5 {
-                    if has_pdf_header(&header_probe) {
+                    if has_supported_document_header(&header_probe) {
                         header_verified = true;
                         header_probe.clear();
                     } else if header_probe.len() >= 1024 {
-                        return Err("Invalid PDF file (missing %PDF- signature)".to_string());
+                        return Err("Invalid document file (missing %PDF- or EPUB signature)".to_string());
                     }
                 }
             }
@@ -257,8 +261,8 @@ pub fn stream_copy_and_hash_to_store(
         if total_written == 0 {
             return Err("PDF file is empty".to_string());
         }
-        if !header_verified && !has_pdf_header(&header_probe) {
-            return Err("Invalid PDF file (missing %PDF- signature)".to_string());
+        if !header_verified && !has_supported_document_header(&header_probe) {
+            return Err("Invalid document file (missing %PDF- or EPUB signature)".to_string());
         }
         dst.flush()
             .map_err(|e| format!("Failed flushing PDF disk cache: {}", e))?;
@@ -363,7 +367,7 @@ pub(crate) fn append_ingest_chunk(
                 .extend_from_slice(&chunk[..chunk.len().min(remaining)]);
         }
         if session.header_probe.len() >= 5 {
-            if has_pdf_header(&session.header_probe) {
+            if has_supported_document_header(&session.header_probe) {
                 session.header_verified = true;
                 session.header_probe.clear();
             } else if session.header_probe.len() >= 1024 {
@@ -373,7 +377,7 @@ pub(crate) fn append_ingest_chunk(
                     drop(s.file);
                     let _ = fs::remove_file(&s.temp_path);
                 }
-                return Err("Invalid PDF file (missing %PDF- signature)".to_string());
+                return Err("Invalid document file (missing %PDF- or EPUB signature)".to_string());
             }
         }
     }
@@ -409,8 +413,8 @@ pub(crate) fn finish_ingest_in_dir(
         if session.bytes_written == 0 {
             return Err("PDF file is empty".to_string());
         }
-        if !session.header_verified && !has_pdf_header(&session.header_probe) {
-            return Err("Invalid PDF file (missing %PDF- signature)".to_string());
+        if !session.header_verified && !has_supported_document_header(&session.header_probe) {
+            return Err("Invalid document file (missing %PDF- or EPUB signature)".to_string());
         }
         session
             .file
@@ -587,7 +591,7 @@ pub async fn pick_and_ingest_desktop_pdfs(
         app_clone
             .dialog()
             .file()
-            .add_filter("PDF Documents", &["pdf"])
+            .add_filter("PDF & EPUB Documents", &["pdf", "epub"])
             .blocking_pick_files()
     })
     .await

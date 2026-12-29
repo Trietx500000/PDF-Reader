@@ -150,8 +150,7 @@ export function findVisibleWindow(
   }
 
   const desiredTopSpacer = Math.round(contentScroll - (rawViewTop - sliceTopRaw));
-  const maxTopSpacer = Math.max(0, layout.trackHeight - sliceHeight);
-  const topSpacerPx = Math.max(0, Math.min(maxTopSpacer, desiredTopSpacer));
+  const topSpacerPx = Math.max(0, desiredTopSpacer);
   const bottomSpacerPx = Math.max(0, layout.trackHeight - topSpacerPx - sliceHeight);
 
   return {

@@ -19,13 +19,13 @@
   --font-reading: 'IBM Plex Sans', system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, monospace;
 
-  --radius-ui: 7px;
-  --radius-paper: 2px;
-  --shadow-paper: 0 2px 12px rgba(30, 29, 26, 0.06);
-  --shadow-tray: 0 4px 16px rgba(30, 29, 26, 0.09);
-  --shadow-float: 0 8px 30px rgba(30, 29, 26, 0.12), 0 2px 8px rgba(30, 29, 26, 0.06);
-  --shadow-cover: 0 2px 6px rgba(44, 42, 37, 0.06), 0 10px 24px rgba(44, 42, 37, 0.08);
-  --divider-hairline: rgba(128, 128, 128, 0.16);
+  --radius-ui: 8px;
+  --radius-paper: 3px;
+  --shadow-paper: 0 1px 3px rgba(30, 29, 26, 0.04), 0 6px 18px rgba(30, 29, 26, 0.05);
+  --shadow-tray: 0 6px 24px rgba(30, 29, 26, 0.09), 0 1px 3px rgba(30, 29, 26, 0.05);
+  --shadow-float: 0 12px 34px rgba(30, 29, 26, 0.12), 0 2px 8px rgba(30, 29, 26, 0.05);
+  --shadow-cover: inset 2px 0 0 rgba(255, 255, 255, 0.22), inset 1px 0 2px rgba(30, 29, 26, 0.06), 0 2px 6px rgba(44, 42, 37, 0.05), 0 12px 28px rgba(44, 42, 37, 0.08);
+  --divider-hairline: rgba(128, 128, 128, 0.12);
   --hairline-settings: rgba(44, 42, 37, 0.08);
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
@@ -36,9 +36,9 @@
 [data-dark='true'] {
   color-scheme: dark;
   --shadow-paper: 0 2px 14px rgba(0, 0, 0, 0.36);
-  --shadow-tray: 0 4px 20px rgba(0, 0, 0, 0.48);
-  --shadow-float: 0 10px 32px rgba(0, 0, 0, 0.55);
-  --shadow-cover: 0 4px 16px rgba(0, 0, 0, 0.45);
+  --shadow-tray: 0 8px 26px rgba(0, 0, 0, 0.5);
+  --shadow-float: 0 12px 36px rgba(0, 0, 0, 0.58);
+  --shadow-cover: inset 2px 0 0 rgba(255, 255, 255, 0.06), 0 6px 20px rgba(0, 0, 0, 0.45);
   --hairline-settings: rgba(255, 255, 255, 0.08);
 }
 
@@ -217,7 +217,43 @@ select optgroup {
 }
 
 .folio-menu-item:hover {
-  background-color: color-mix(in srgb, var(--text-ink) 9%, transparent);
+  background-color: color-mix(in srgb, var(--text-ink) 8%, transparent);
+}
+
+/* Accessible keyboard focus & natural tactile press feedback (Modern Web Guidance) */
+:where(button, a, select, summary, [role='button']):focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 78%, var(--text-ink));
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .folio-tactile-btn {
+    transition: background-color 140ms ease-out, color 140ms ease-out, opacity 140ms ease-out, scale 120ms ease-out;
+  }
+  .folio-tactile-btn:active:not(:disabled):not([aria-disabled='true']) {
+    scale: 0.96;
+  }
+  .folio-popover-enter {
+    animation: folio-pop-in 140ms ease-out both;
+  }
+}
+
+@keyframes folio-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 /* Unified bottom floating toolbar position (above MobileBottomBar on phones, aligned on desktop) */
@@ -229,4 +265,128 @@ select optgroup {
   .folio-bottom-tray {
     bottom: calc(16px + var(--safe-bottom));
   }
+}
+
+/* Reflowable EPUB Book Typography (WCAG 1.4.8 / 1.4.12 compliant) */
+.epub-prose {
+  overflow-wrap: break-word;
+  font-kerning: normal;
+  font-variant-ligatures: common-ligatures;
+}
+
+.epub-prose p {
+  margin: 0 0 var(--epub-para-gap, 0.95em);
+  orphans: 2;
+  widows: 2;
+}
+
+.epub-prose h1,
+.epub-prose h2,
+.epub-prose h3,
+.epub-prose h4,
+.epub-prose h5,
+.epub-prose h6 {
+  font-weight: 600;
+  line-height: 1.28;
+  letter-spacing: -0.015em;
+  margin: 1.4em 0 0.55em;
+  break-after: avoid;
+}
+
+.epub-prose h1 { font-size: 1.65em; }
+.epub-prose h2 { font-size: 1.32em; }
+.epub-prose h3 { font-size: 1.12em; }
+
+.epub-prose blockquote {
+  margin: 1.2em 0;
+  padding-left: 1em;
+  border-left: 2px solid color-mix(in srgb, var(--accent) 45%, var(--border-subtle));
+  color: color-mix(in srgb, var(--text-ink) 86%, var(--text-muted));
+}
+
+.epub-prose ul,
+.epub-prose ol {
+  margin: 0.7em 0 var(--epub-para-gap, 0.95em);
+  padding-left: 1.4em;
+}
+
+.epub-prose li {
+  margin-bottom: 0.35em;
+}
+
+.epub-prose a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+}
+
+.epub-prose img {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 1.1em auto;
+  border-radius: 3px;
+  break-inside: avoid;
+}
+
+.epub-prose figure {
+  margin: 1.25em 0;
+  break-inside: avoid;
+}
+
+.epub-prose figcaption {
+  margin-top: 0.45em;
+  font-size: 0.85em;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.epub-prose pre {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  line-height: 1.5;
+  padding: 0.9em 1em;
+  margin: 1em 0;
+  border-radius: 6px;
+  overflow-x: auto;
+  background-color: color-mix(in srgb, var(--bg-desk) 65%, transparent);
+  break-inside: avoid;
+}
+
+.epub-prose code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+}
+
+.epub-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1.1em 0;
+  font-size: 0.92em;
+  break-inside: avoid;
+}
+
+.epub-prose th,
+.epub-prose td {
+  border-bottom: 1px solid var(--divider-hairline);
+  padding: 0.45em 0.6em;
+  text-align: left;
+  vertical-align: top;
+}
+
+.epub-prose th {
+  font-weight: 600;
+}
+
+.epub-prose hr {
+  border: 0;
+  height: 1px;
+  margin: 2em auto;
+  width: 36%;
+  background-color: var(--divider-hairline);
+}
+
+.epub-prose ::selection {
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
 }

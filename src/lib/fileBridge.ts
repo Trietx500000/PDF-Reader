@@ -92,7 +92,9 @@ function extractFileNameFromUri(uriOrPath: string): string {
     }
   })();
   const tail = decoded.split(/[\\/:]/).filter(Boolean).pop() ?? 'Document.pdf';
-  return tail.toLowerCase().endsWith('.pdf') ? tail : `${tail}.pdf`;
+  const lower = tail.toLowerCase();
+  if (lower.endsWith('.pdf') || lower.endsWith('.epub')) return tail;
+  return `${tail}.pdf`;
 }
 
 /**
@@ -144,7 +146,7 @@ export async function pickPdfFiles(
 
     const selection = await open({
       multiple: true,
-      filters: [{ name: 'PDF Documents', extensions: ['pdf'] }],
+      filters: [{ name: 'PDF & EPUB Documents', extensions: ['pdf', 'epub'] }],
     });
 
     if (!selection) {
