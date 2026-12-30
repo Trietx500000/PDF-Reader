@@ -421,79 +421,60 @@ export const OcrModelManagerView: React.FC = () => {
 
   return (
     <div
-      className="h-screen w-screen overflow-y-auto flex flex-col select-none"
+      className="h-screen w-screen overflow-y-auto flex flex-col"
       style={{ backgroundColor: 'var(--bg-desk)', color: 'var(--text-ink)' }}
     >
-      {/* Top Bar */}
+      {/* Top Bar aligned with content rail */}
       <header
         data-tauri-drag-region
-        className="sticky top-0 z-20 flex items-center justify-between px-4 sm:px-6 py-3.5 border-b"
+        className="sticky top-0 z-20 border-b"
         style={{
           backgroundColor: 'var(--bg-surface)',
-          borderColor: 'var(--border-subtle)',
+          borderColor: 'var(--divider-hairline)',
         }}
       >
-        <div className="flex items-center gap-3 min-w-0">
-          <button
-            type="button"
-            onClick={() => setScreen('settings')}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium border transition-colors hover:opacity-85 cursor-pointer"
-            style={{
-              backgroundColor: 'var(--bg-paper)',
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-ink)',
-            }}
-          >
-            <ArrowLeft size={16} />
-            <span>Settings</span>
-          </button>
-
-          {activeDocHash && (
+        <div
+          data-tauri-drag-region
+          className="w-full max-w-4xl mx-auto px-4 sm:px-6 py-3 flex items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
-              onClick={() => setScreen('reader')}
-              className="hidden sm:inline-flex items-center px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors hover:opacity-85 cursor-pointer"
-              style={{
-                backgroundColor: 'var(--bg-paper)',
-                borderColor: 'var(--border-subtle)',
-                color: 'var(--text-muted)',
-              }}
+              onClick={() => setScreen(activeDocHash ? 'reader' : 'settings')}
+              className="folio-hover flex items-center gap-1.5 px-2.5 py-1.5 folio-radius-control text-[13px] font-medium transition-colors cursor-pointer shrink-0"
+              style={{ color: 'var(--text-muted)' }}
             >
-              Return to Document
+              <ArrowLeft size={15} />
+              <span>{activeDocHash ? 'Document' : 'Settings'}</span>
             </button>
-          )}
 
-          <div className="min-w-0">
-            <h1 className="text-base sm:text-lg font-semibold tracking-tight truncate">
-              OCR Model Manager
-            </h1>
-            <p className="text-xs truncate" style={{ color: 'var(--text-muted)' }}>
-              Browse, download, and manage Book Text & Formula-to-LaTeX OCR models
-            </p>
+            <div className="min-w-0">
+              <h1 className="text-base font-semibold tracking-tight truncate">
+                OCR Model Manager
+              </h1>
+            </div>
           </div>
-        </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <WindowControls />
+          <div className="flex items-center gap-2 shrink-0">
+            <WindowControls />
+          </div>
         </div>
       </header>
 
-      <main className="w-full max-w-4xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6">
+      <main className="w-full max-w-4xl mx-auto px-4 sm:px-6 py-6 sm:py-7 space-y-5">
         {!isNative && (
           <div
-            className="rounded-xl border p-4 flex items-start gap-3"
+            className="folio-radius-ui px-4 py-3 flex items-start gap-3"
             style={{
-              backgroundColor: 'var(--bg-surface)',
-              borderColor: 'var(--border-subtle)',
+              backgroundColor: 'color-mix(in srgb, var(--bg-surface) 80%, transparent)',
             }}
           >
-            <AlertTriangle size={18} className="shrink-0 mt-0.5 text-amber-500" />
-            <div className="text-xs sm:text-sm space-y-1">
+            <AlertTriangle size={17} className="shrink-0 mt-0.5" style={{ color: 'var(--status-warning)' }} />
+            <div className="text-[13px] space-y-0.5">
               <p className="font-medium">Browser Preview Mode</p>
-              <p style={{ color: 'var(--text-muted)' }}>
+              <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
                 Downloading and inspecting local ONNX model weights runs inside the native Folio
-                desktop or Android app. In browser mode, you can still review the catalog manifest
-                or configure a local inference endpoint below.
+                desktop or Android app.
               </p>
             </div>
           </div>
@@ -501,42 +482,33 @@ export const OcrModelManagerView: React.FC = () => {
 
         {actionError && (
           <div
-            className="rounded-xl border p-4 flex items-start gap-3"
+            className="folio-radius-ui border px-4 py-3 flex items-start gap-3"
             style={{
               backgroundColor: 'var(--bg-surface)',
-              borderColor: 'rgba(239, 68, 68, 0.5)',
+              borderColor: 'color-mix(in srgb, var(--status-danger) 45%, transparent)',
             }}
           >
-            <XCircle size={18} className="shrink-0 mt-0.5 text-red-500" />
-            <div className="text-xs sm:text-sm flex-1 min-w-0">
-              <p className="font-medium text-red-500">Operation failed</p>
-              <p className="break-words mt-0.5" style={{ color: 'var(--text-ink)' }}>
+            <XCircle size={17} className="shrink-0 mt-0.5" style={{ color: 'var(--status-danger)' }} />
+            <div className="text-[13px] flex-1 min-w-0">
+              <p className="font-medium" style={{ color: 'var(--status-danger)' }}>Operation failed</p>
+              <p className="text-xs break-words mt-0.5 select-text" style={{ color: 'var(--text-ink)' }}>
                 {actionError}
               </p>
             </div>
             <button
               type="button"
               onClick={() => setActionError(null)}
-              className="text-xs px-2 py-1 rounded border cursor-pointer"
-              style={{
-                borderColor: 'var(--border-subtle)',
-                color: 'var(--text-muted)',
-              }}
+              className="folio-hover text-xs px-2 py-1 folio-radius-control cursor-pointer"
+              style={{ color: 'var(--text-muted)' }}
             >
               Dismiss
             </button>
           </div>
         )}
 
-        {/* Model Browser Filter Bar */}
-        <section
-          className="rounded-2xl border p-4 space-y-3"
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-subtle)',
-          }}
-        >
-          <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+        {/* Open, Unboxed Search & Category Filter Row */}
+        <section className="space-y-3 pb-1">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
             <div className="relative flex-1">
               <Search
                 size={15}
@@ -545,23 +517,22 @@ export const OcrModelManagerView: React.FC = () => {
               />
               <input
                 type="text"
+                aria-label="Search OCR models"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search OCR models by language, task, or size…"
-                className="w-full pl-9 pr-3 py-2 rounded-lg border text-sm focus:outline-none"
+                placeholder="Search by language, task, or size…"
+                className="w-full pl-9 pr-3 py-2 folio-radius-control text-[13px] focus:outline-none"
                 style={{
-                  backgroundColor: 'var(--bg-paper)',
-                  borderColor: 'var(--border-subtle)',
+                  backgroundColor: 'var(--bg-surface)',
                   color: 'var(--text-ink)',
                 }}
               />
             </div>
 
             <label
-              className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border text-xs font-medium cursor-pointer shrink-0 select-none"
+              className="inline-flex items-center gap-2 px-3 py-2 folio-radius-control text-xs font-medium cursor-pointer shrink-0 select-none"
               style={{
-                backgroundColor: 'var(--bg-paper)',
-                borderColor: installedOnly ? 'var(--accent)' : 'var(--border-subtle)',
+                backgroundColor: installedOnly ? 'color-mix(in srgb, var(--accent) 14%, var(--bg-surface))' : 'var(--bg-surface)',
                 color: installedOnly ? 'var(--accent)' : 'var(--text-ink)',
               }}
             >
@@ -569,7 +540,7 @@ export const OcrModelManagerView: React.FC = () => {
                 type="checkbox"
                 checked={installedOnly}
                 onChange={(e) => setInstalledOnly(e.target.checked)}
-                className="accent-current"
+                className="accent-[var(--accent)]"
               />
               <span>Installed only</span>
             </label>
@@ -642,82 +613,71 @@ export const OcrModelManagerView: React.FC = () => {
           return (
             <section
               key={spec.id}
-              className="rounded-2xl border overflow-hidden shadow-sm"
+              className="folio-radius-ui overflow-hidden"
               style={{
                 backgroundColor: 'var(--bg-surface)',
-                borderColor: isActive ? 'var(--accent)' : 'var(--border-subtle)',
+                boxShadow: isActive && status === 'installed'
+                  ? 'inset 3px 0 0 var(--accent)'
+                  : undefined,
               }}
             >
-              {/* Card Header */}
-              <div
-                className="p-5 sm:p-6 border-b space-y-4"
-                style={{ borderColor: 'var(--border-subtle)' }}
-              >
-                <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
-                  <div className="space-y-1.5 min-w-0">
+              {/* De-Boxed Compact Card Header */}
+              <div className="p-4 sm:p-5 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+                  <div className="space-y-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <Cpu size={18} style={{ color: 'var(--accent)' }} />
-                      <h2 className="text-base sm:text-lg font-semibold tracking-tight">
+                      <Cpu size={16} style={{ color: 'var(--accent)' }} />
+                      <h2 className="text-[15px] font-semibold tracking-tight">
                         {spec.displayName}
                       </h2>
-                      {isActive && (
+                      {isActive && status === 'installed' && (
                         <span
-                          className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full border"
+                          className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 folio-radius-pill"
                           style={{
-                            borderColor: 'var(--accent)',
                             color: 'var(--accent)',
-                            backgroundColor: 'var(--bg-paper)',
+                            backgroundColor: 'color-mix(in srgb, var(--accent) 13%, transparent)',
                           }}
                         >
                           <Sparkles size={11} />
-                          {spec.category === 'text' ? 'Active Book OCR' : 'Active Math OCR'}
+                          Active
                         </span>
                       )}
                       {spec.recommended && (
                         <span
-                          className="text-[11px] font-medium px-2 py-0.5 rounded-full border"
+                          className="text-[11px] font-medium px-2 py-0.5 folio-radius-pill"
                           style={{
-                            borderColor: 'var(--border-subtle)',
                             color: 'var(--text-muted)',
-                            backgroundColor: 'var(--bg-paper)',
+                            backgroundColor: 'color-mix(in srgb, var(--bg-desk) 75%, transparent)',
                           }}
                         >
                           Recommended
                         </span>
                       )}
-                      <span
-                        className="text-[11px] px-2 py-0.5 rounded-full border"
-                        style={{
-                          borderColor: 'var(--border-subtle)',
-                          color: 'var(--text-muted)',
-                          backgroundColor: 'var(--bg-paper)',
-                        }}
-                      >
-                        {spec.category === 'text' ? 'Book / Document' : 'Math / LaTeX'} •{' '}
-                        {spec.tier === 'light' ? 'Lightweight' : 'High Accuracy'}
-                      </span>
                     </div>
 
-                    <p className="text-xs font-mono truncate" style={{ color: 'var(--text-muted)' }}>
-                      {spec.repoId}
+                    {/* Single clean metadata line instead of 4 bordered stat boxes */}
+                    <p className="text-xs flex flex-wrap items-center gap-x-2 gap-y-0.5" style={{ color: 'var(--text-muted)' }}>
+                      <span>{formatModelBytes(spec.totalBytes)}</span>
+                      <span>·</span>
+                      <span>{spec.languageTag || meta?.languages || 'Math + LaTeX'}</span>
+                      <span>·</span>
+                      <span>{summary.presentRequiredCount}/{summary.totalRequiredCount} files</span>
+                      <span>·</span>
+                      <span>{spec.tier === 'light' ? 'Lightweight' : 'High Accuracy'}</span>
                     </p>
 
                     <p
-                      className="text-xs sm:text-sm leading-relaxed pt-1"
+                      className="text-[13px] leading-relaxed pt-0.5"
                       style={{ color: 'var(--text-muted)' }}
                     >
                       {spec.description || meta?.description}
                     </p>
                   </div>
 
-                  {/* Status Pill */}
+                  {/* Minimal status indicator */}
                   <div
-                    className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs font-medium shrink-0 self-start"
-                    style={{
-                      backgroundColor: 'var(--bg-paper)',
-                      borderColor: statusMeta.pillBorder,
-                      color: 'var(--text-ink)',
-                    }}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium shrink-0 self-start pt-0.5"
+                    style={{ color: 'var(--text-ink)' }}
                   >
                     <span
                       className="w-2 h-2 rounded-full"
@@ -727,152 +687,86 @@ export const OcrModelManagerView: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Specs Badges */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
-                  <div
-                    className="rounded-lg border px-3 py-2"
-                    style={{
-                      backgroundColor: 'var(--bg-paper)',
-                      borderColor: 'var(--border-subtle)',
-                    }}
-                  >
-                    <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                      Footprint
-                    </div>
-                    <div className="text-xs sm:text-sm font-semibold mt-0.5">
-                      {formatModelBytes(spec.totalBytes)}
-                    </div>
-                  </div>
-                  <div
-                    className="rounded-lg border px-3 py-2"
-                    style={{
-                      backgroundColor: 'var(--bg-paper)',
-                      borderColor: 'var(--border-subtle)',
-                    }}
-                  >
-                    <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                      Required Files
-                    </div>
-                    <div className="text-xs sm:text-sm font-semibold mt-0.5">
-                      {summary.presentRequiredCount} / {summary.totalRequiredCount} ready
-                    </div>
-                  </div>
-                  <div
-                    className="rounded-lg border px-3 py-2"
-                    style={{
-                      backgroundColor: 'var(--bg-paper)',
-                      borderColor: 'var(--border-subtle)',
-                    }}
-                  >
-                    <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                      Input Resolution
-                    </div>
-                    <div className="text-xs sm:text-sm font-semibold mt-0.5">
-                      {meta?.inputSize ??
-                        (spec.category === 'text' ? 'Dynamic (<= 1280px)' : '448 x 448 px')}
-                    </div>
-                  </div>
-                  <div
-                    className="rounded-lg border px-3 py-2"
-                    style={{
-                      backgroundColor: 'var(--bg-paper)',
-                      borderColor: 'var(--border-subtle)',
-                    }}
-                  >
-                    <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                      Coverage
-                    </div>
-                    <div className="text-xs sm:text-sm font-semibold mt-0.5 truncate">
-                      {spec.languageTag || meta?.languages || 'Math + LaTeX'}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Directory & Progress Bar */}
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <HardDrive size={13} style={{ color: 'var(--text-muted)' }} />
-                      <span className="truncate font-mono" style={{ color: 'var(--text-muted)' }}>
-                        {preferences.ocrCustomModelPath ||
-                          inspection?.directory ||
-                          'Managed app storage (models/mixtex-onnx)'}
-                      </span>
-                      {hasCustomFolder && (
-                        <span
-                          className="text-[10px] px-1.5 py-0.5 rounded border shrink-0"
-                          style={{
-                            borderColor: 'var(--border-subtle)',
-                            backgroundColor: 'var(--bg-paper)',
-                          }}
-                        >
-                          Custom Path
+                {/* Directory & Progress Bar (progress shown ONLY while downloading or partial) */}
+                {(isDownloadingThis || status === 'partial' || status === 'corrupt') && (
+                  <div className="space-y-1.5 pt-0.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <HardDrive size={12.5} style={{ color: 'var(--text-muted)' }} />
+                        <span className="truncate font-mono" style={{ color: 'var(--text-muted)' }}>
+                          {preferences.ocrCustomModelPath ||
+                            inspection?.directory ||
+                            `Managed storage (models/${spec.id})`}
                         </span>
-                      )}
+                      </div>
+                      <span className="font-mono shrink-0" style={{ color: 'var(--text-muted)' }}>
+                        {isDownloadingThis && progress
+                          ? `${formatModelBytes(progress.totalDownloadedBytes)} / ${formatModelBytes(progress.totalExpectedBytes)} (${livePct}%)`
+                          : inspection
+                            ? `${formatModelBytes(inspection.installedBytes)} / ${formatModelBytes(inspection.expectedBytes)} (${livePct}%)`
+                            : `${formatModelBytes(spec.totalBytes)}`}
+                      </span>
                     </div>
-                    <span className="font-mono shrink-0" style={{ color: 'var(--text-muted)' }}>
-                      {isDownloadingThis && progress
-                        ? `${formatModelBytes(progress.totalDownloadedBytes)} / ${formatModelBytes(progress.totalExpectedBytes)} (${livePct}%)`
-                        : inspection
-                          ? `${formatModelBytes(inspection.installedBytes)} / ${formatModelBytes(inspection.expectedBytes)} (${livePct}%)`
-                          : `${formatModelBytes(spec.totalBytes)} total`}
-                    </span>
-                  </div>
 
-                  <div
-                    className="h-2 w-full rounded-full overflow-hidden border"
-                    style={{
-                      backgroundColor: 'var(--bg-paper)',
-                      borderColor: 'var(--border-subtle)',
-                    }}
-                  >
                     <div
-                      className="h-full transition-all duration-200"
+                      role="progressbar"
+                      aria-valuenow={livePct}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      className="h-1.5 w-full folio-radius-pill overflow-hidden"
                       style={{
-                        width: `${livePct}%`,
-                        backgroundColor:
-                          status === 'corrupt' && !isDownloadingThis ? '#ef4444' : 'var(--accent)',
+                        backgroundColor: 'color-mix(in srgb, var(--bg-desk) 88%, transparent)',
                       }}
-                    />
-                  </div>
-
-                  {isDownloadingThis && progress && (
-                    <div
-                      className="flex items-center justify-between text-xs pt-0.5"
-                      style={{ color: 'var(--text-muted)' }}
                     >
-                      <span className="flex items-center gap-1.5 truncate">
-                        <Loader2 size={12} className="animate-spin shrink-0" />
-                        <span className="truncate">
-                          {progress.phase === 'verifying' ? 'Verifying SHA-256:' : 'Downloading'}{' '}
-                          <span className="font-mono">{progress.fileName}</span> (
-                          {progress.fileIndex}/{progress.fileCount})
-                        </span>
-                      </span>
-                      {progress.fileTotalBytes > 0 && (
-                        <span className="font-mono shrink-0">
-                          {formatModelBytes(progress.fileDownloadedBytes)} /{' '}
-                          {formatModelBytes(progress.fileTotalBytes)}
-                        </span>
-                      )}
+                      <div
+                        className="h-full transition-all duration-200"
+                        style={{
+                          width: `${livePct}%`,
+                          backgroundColor:
+                            status === 'corrupt' && !isDownloadingThis
+                              ? 'var(--status-danger)'
+                              : 'var(--accent)',
+                        }}
+                      />
                     </div>
-                  )}
-                </div>
+                  </div>
+                )}
 
-                {/* Primary Actions */}
-                <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                {isDownloadingThis && progress && (
+                  <div
+                    className="flex items-center justify-between text-xs"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <span className="flex items-center gap-1.5 truncate">
+                      <Loader2 size={12} className="animate-spin shrink-0" />
+                      <span className="truncate">
+                        {progress.phase === 'verifying' ? 'Verifying SHA-256:' : 'Downloading'}{' '}
+                        <span className="font-mono">{progress.fileName}</span> (
+                        {progress.fileIndex}/{progress.fileCount})
+                      </span>
+                    </span>
+                    {progress.fileTotalBytes > 0 && (
+                      <span className="font-mono shrink-0">
+                        {formatModelBytes(progress.fileDownloadedBytes)} /{' '}
+                        {formatModelBytes(progress.fileTotalBytes)}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {/* Streamlined Actions Row */}
+                <div className="flex flex-wrap items-center gap-2 pt-1">
                   {isDownloadingThis ? (
                     <button
                       type="button"
                       onClick={() => void handleCancelDownload()}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border cursor-pointer transition-opacity hover:opacity-85"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 folio-radius-control text-xs font-medium cursor-pointer transition-opacity hover:opacity-85"
                       style={{
-                        backgroundColor: 'var(--bg-paper)',
-                        borderColor: 'rgba(239, 68, 68, 0.5)',
-                        color: '#ef4444',
+                        backgroundColor: 'color-mix(in srgb, var(--status-danger) 12%, transparent)',
+                        color: 'var(--status-danger)',
                       }}
                     >
-                      <XCircle size={15} />
+                      <XCircle size={14} />
                       <span>Cancel Download</span>
                     </button>
                   ) : (
@@ -880,34 +774,40 @@ export const OcrModelManagerView: React.FC = () => {
                       type="button"
                       disabled={!isNative || loadingInspect || verifyingChecksums}
                       onClick={() => void handleDownload(spec.id)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-opacity hover:opacity-90"
-                      style={{
-                        backgroundColor: 'var(--accent)',
-                        borderColor: 'var(--accent)',
-                        color: '#ffffff',
-                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 folio-radius-control text-xs font-semibold cursor-pointer disabled:cursor-not-allowed transition-opacity hover:opacity-90"
+                      style={
+                        !isNative || loadingInspect || verifyingChecksums
+                          ? {
+                              backgroundColor: 'color-mix(in srgb, var(--bg-desk) 82%, transparent)',
+                              color: 'var(--text-muted)',
+                              border: '1px solid var(--border-subtle)',
+                            }
+                          : {
+                              backgroundColor: 'var(--accent)',
+                              color: 'var(--on-accent)',
+                            }
+                      }
                     >
-                      <Download size={15} />
+                      <Download size={14} />
                       <span>
                         {status === 'installed'
-                          ? 'Repair / Re-download Missing'
+                          ? 'Repair / Re-download'
                           : status === 'partial'
                             ? 'Resume Download'
                             : status === 'corrupt'
-                              ? 'Re-download Corrupt Files'
-                              : `Download Model (${formatModelBytes(spec.totalBytes)})`}
+                              ? 'Re-download'
+                              : 'Download Model'}
                       </span>
                     </button>
                   )}
 
-                  {!isActive && (
+                  {!isActive && status === 'installed' && (
                     <button
                       type="button"
                       onClick={() => handleSetActiveModel(spec)}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs sm:text-sm font-medium border cursor-pointer hover:opacity-85"
+                      className="folio-hover inline-flex items-center gap-1.5 px-3 py-1.5 folio-radius-control text-xs font-medium cursor-pointer"
                       style={{
                         backgroundColor: 'var(--bg-paper)',
-                        borderColor: 'var(--border-subtle)',
                         color: 'var(--text-ink)',
                       }}
                     >
@@ -916,38 +816,35 @@ export const OcrModelManagerView: React.FC = () => {
                     </button>
                   )}
 
-                  <button
-                    type="button"
-                    disabled={!isNative || isDownloadingThis || verifyingChecksums}
-                    onClick={() => void refreshInspection(spec.id, true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs sm:text-sm font-medium border cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed hover:opacity-85"
-                    style={{
-                      backgroundColor: 'var(--bg-paper)',
-                      borderColor: 'var(--border-subtle)',
-                      color: 'var(--text-ink)',
-                    }}
-                  >
-                    {verifyingChecksums ? (
-                      <Loader2 size={14} className="animate-spin" />
-                    ) : (
-                      <ShieldCheck size={14} />
-                    )}
-                    <span>Verify SHA-256</span>
-                  </button>
+                  {inspection && inspection.installedBytes > 0 && (
+                    <button
+                      type="button"
+                      disabled={!isNative || isDownloadingThis || verifyingChecksums}
+                      onClick={() => void refreshInspection(spec.id, true)}
+                      className="folio-hover inline-flex items-center gap-1.5 px-3 py-1.5 folio-radius-control text-xs font-medium cursor-pointer disabled:opacity-50"
+                      style={{
+                        backgroundColor: 'var(--bg-paper)',
+                        color: 'var(--text-ink)',
+                      }}
+                    >
+                      {verifyingChecksums ? (
+                        <Loader2 size={13} className="animate-spin" />
+                      ) : (
+                        <ShieldCheck size={13} />
+                      )}
+                      <span>Verify</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
                     disabled={!isNative || isDownloadingThis}
                     onClick={() => void handlePickLocalFolder(spec.id)}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs sm:text-sm font-medium border cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed hover:opacity-85"
-                    style={{
-                      backgroundColor: 'var(--bg-paper)',
-                      borderColor: 'var(--border-subtle)',
-                      color: 'var(--text-ink)',
-                    }}
+                    className="folio-hover inline-flex items-center gap-1.5 px-2.5 py-1.5 folio-radius-control text-xs font-medium cursor-pointer disabled:opacity-50"
+                    style={{ color: 'var(--text-muted)' }}
                   >
-                    <FolderOpen size={14} />
-                    <span>Use Local Folder…</span>
+                    <FolderOpen size={13} />
+                    <span>Local Folder…</span>
                   </button>
 
                   {hasCustomFolder && (
@@ -955,15 +852,11 @@ export const OcrModelManagerView: React.FC = () => {
                       type="button"
                       disabled={isDownloadingThis}
                       onClick={handleClearCustomFolder}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs sm:text-sm font-medium border cursor-pointer hover:opacity-85"
-                      style={{
-                        backgroundColor: 'var(--bg-paper)',
-                        borderColor: 'var(--border-subtle)',
-                        color: 'var(--text-ink)',
-                      }}
+                      className="folio-hover inline-flex items-center gap-1.5 px-2.5 py-1.5 folio-radius-control text-xs font-medium cursor-pointer"
+                      style={{ color: 'var(--text-muted)' }}
                     >
-                      <RotateCcw size={14} />
-                      <span>Use Managed Folder</span>
+                      <RotateCcw size={13} />
+                      <span>Managed</span>
                     </button>
                   )}
 
@@ -971,12 +864,9 @@ export const OcrModelManagerView: React.FC = () => {
                     type="button"
                     disabled={!isNative || isDownloadingThis}
                     onClick={() => void refreshInspection(spec.id, false)}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium border cursor-pointer disabled:opacity-50 hover:opacity-85"
-                    style={{
-                      backgroundColor: 'var(--bg-paper)',
-                      borderColor: 'var(--border-subtle)',
-                      color: 'var(--text-muted)',
-                    }}
+                    aria-label={`Refresh status for ${spec.displayName}`}
+                    className="folio-hover inline-flex items-center justify-center w-7 h-7 folio-radius-control cursor-pointer disabled:opacity-50"
+                    style={{ color: 'var(--text-muted)' }}
                     title="Refresh disk status"
                   >
                     <RefreshCw size={13} className={loadingInspect ? 'animate-spin' : ''} />
@@ -990,10 +880,9 @@ export const OcrModelManagerView: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => void handleDeleteModel(spec.id)}
-                          className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg text-xs font-medium border cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 folio-radius-control text-xs font-medium cursor-pointer"
                           style={{
-                            backgroundColor: '#ef4444',
-                            borderColor: '#ef4444',
+                            backgroundColor: 'var(--status-danger)',
                             color: '#ffffff',
                           }}
                         >
@@ -1002,10 +891,9 @@ export const OcrModelManagerView: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteId(null)}
-                          className="px-2.5 py-2 rounded-lg text-xs font-medium border cursor-pointer"
+                          className="folio-hover px-2.5 py-1.5 folio-radius-control text-xs font-medium cursor-pointer"
                           style={{
                             backgroundColor: 'var(--bg-paper)',
-                            borderColor: 'var(--border-subtle)',
                             color: 'var(--text-ink)',
                           }}
                         >
@@ -1016,14 +904,10 @@ export const OcrModelManagerView: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => setConfirmDeleteId(spec.id)}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs sm:text-sm font-medium border cursor-pointer ml-auto hover:opacity-85"
-                        style={{
-                          backgroundColor: 'var(--bg-paper)',
-                          borderColor: 'var(--border-subtle)',
-                          color: '#ef4444',
-                        }}
+                        className="folio-hover inline-flex items-center gap-1.5 px-2.5 py-1.5 folio-radius-control text-xs font-medium cursor-pointer ml-auto"
+                        style={{ color: 'var(--status-danger)' }}
                       >
-                        <Trash2 size={14} />
+                        <Trash2 size={13} />
                         <span>Delete</span>
                       </button>
                     ))}
@@ -1031,9 +915,10 @@ export const OcrModelManagerView: React.FC = () => {
               </div>
 
               {/* Expandable File Manifest */}
-              <div>
+              <div className="border-t" style={{ borderColor: 'var(--divider-hairline)' }}>
                 <button
                   type="button"
+                  aria-expanded={isManifestOpen}
                   onClick={() =>
                     setExpandedManifests((prev) => ({
                       ...prev,

@@ -351,6 +351,20 @@ pub fn encode_bgra_bmp(width: usize, height: usize, raw_bgra: &[u8], stride: usi
     Ok(out)
 }
 
+/// Pure decision helper verifying whether an in-process PDFium fallback call may proceed
+/// when `safe_mode` isolation is required.
+#[cfg(any(feature = "pdfium", test))]
+pub(crate) fn check_safe_mode_allowed(
+    enforced: bool,
+    safe_mode_hint: bool,
+    already_blocked: bool,
+) -> bool {
+    if !enforced {
+        return true;
+    }
+    !safe_mode_hint && !already_blocked
+}
+
 #[cfg(feature = "pdfium")]
 pub(crate) mod worker {
     use super::{
@@ -936,6 +950,7 @@ pub(crate) mod worker {
         DocInfo {
             doc_hash: String,
             path: PathBuf,
+            safe_mode: bool,
             reply: mpsc::Sender<Result<NativeDocInfo, String>>,
         },
         PageMeta {
@@ -1069,7 +1084,7 @@ pub(crate) mod worker {
                                     JobPayload::Prune { keep_hashes, max_keep } => {
                                         sandbox.prune(&keep_hashes, max_keep);
                                     }
-                                    JobPayload::DocInfo { doc_hash, path, reply } => {
+                                    JobPayload::DocInfo { doc_hash, path, safe_mode: _, reply } => {
                                         let _ = reply.send(sandbox.doc_info(&doc_hash, &path));
                                     }
                                     JobPayload::PageMeta { doc_hash, path, page_num, reply } => {
@@ -1151,6 +1166,32 @@ pub(crate) mod worker {
 
                     let mut docs: HashMap<String, PdfDocument<'static>> = HashMap::new();
                     let mut doc_order: VecDeque<String> = VecDeque::new();
+                    let mut blocked_safe_docs: HashSet<String> = HashSet::new();
+                    let enforce_safe_mode_sandbox = !cfg!(test) && !cfg!(target_os = "android");
+                    const SAFE_MODE_ERR: &str = "SAFE_MODE_REQUIRES_SANDBOX: Refusing to parse high-risk PDF in unsandboxed in-process PDFium";
+
+                    let guard_in_process_safe_mode =
+                        |doc_hash: &str,
+                         safe_mode_hint: bool,
+                         blocked: &mut HashSet<String>,
+                         docs: &mut HashMap<String, PdfDocument<'static>>,
+                         order: &mut VecDeque<String>|
+                         -> Result<(), String> {
+                            let already_blocked = blocked.contains(doc_hash);
+                            if !super::check_safe_mode_allowed(
+                                enforce_safe_mode_sandbox,
+                                safe_mode_hint,
+                                already_blocked,
+                            ) {
+                                if safe_mode_hint {
+                                    blocked.insert(doc_hash.to_string());
+                                }
+                                docs.remove(doc_hash);
+                                order.retain(|h| h != doc_hash);
+                                return Err(SAFE_MODE_ERR.to_string());
+                            }
+                            Ok(())
+                        };
 
                     let touch_lru = |order: &mut VecDeque<String>, hash: &str| {
                         order.retain(|h| h != hash);
@@ -1186,6 +1227,7 @@ pub(crate) mod worker {
                             JobPayload::Evict { doc_hash } => {
                                 docs.remove(&doc_hash);
                                 doc_order.retain(|h| h != &doc_hash);
+                                blocked_safe_docs.remove(&doc_hash);
                             }
                             JobPayload::Prune {
                                 keep_hashes,
@@ -1200,14 +1242,23 @@ pub(crate) mod worker {
                                 }
                                 docs.retain(|k, _| keep_set.contains(k));
                                 doc_order.retain(|k| keep_set.contains(k));
+                                blocked_safe_docs.retain(|k| keep_set.contains(k));
                             }
                             JobPayload::DocInfo {
                                 doc_hash,
                                 path,
+                                safe_mode,
                                 reply,
                             } => {
-                                let res = ensure_open(&mut docs, &mut doc_order, &doc_hash, &path)
-                                    .map(|_| {
+                                let res = guard_in_process_safe_mode(
+                                    &doc_hash,
+                                    safe_mode,
+                                    &mut blocked_safe_docs,
+                                    &mut docs,
+                                    &mut doc_order,
+                                )
+                                .and_then(|_| ensure_open(&mut docs, &mut doc_order, &doc_hash, &path))
+                                .map(|_| {
                                         let doc = docs.get(&doc_hash).expect("opened");
                                         let num_pages = doc.pages().len() as usize;
                                         // FPDF_GetPageSizeByIndexF reads all page dimensions in <2ms
@@ -1250,7 +1301,14 @@ pub(crate) mod worker {
                                 page_num,
                                 reply,
                             } => {
-                                let res = ensure_open(&mut docs, &mut doc_order, &doc_hash, &path)
+                                let res = guard_in_process_safe_mode(
+                                    &doc_hash,
+                                    false,
+                                    &mut blocked_safe_docs,
+                                    &mut docs,
+                                    &mut doc_order,
+                                )
+                                .and_then(|_| ensure_open(&mut docs, &mut doc_order, &doc_hash, &path))
                                     .and_then(|_| {
                                         let doc = docs.get(&doc_hash).expect("opened");
                                         let idx = page_num
@@ -1285,12 +1343,14 @@ pub(crate) mod worker {
                                 slot_key: _,
                                 reply,
                             } => {
-                                let res = if safe_mode
-                                    && !cfg!(test)
-                                    && !cfg!(target_os = "android")
-                                {
-                                    Err("SAFE_MODE_REQUIRES_SANDBOX: Refusing to render high-risk PDF in unsandboxed in-process PDFium".to_string())
-                                } else {
+                                let res = guard_in_process_safe_mode(
+                                    &doc_hash,
+                                    safe_mode,
+                                    &mut blocked_safe_docs,
+                                    &mut docs,
+                                    &mut doc_order,
+                                )
+                                .and_then(|_| {
                                     ensure_open(&mut docs, &mut doc_order, &doc_hash, &path)
                                         .and_then(|_| {
                                             let doc = docs.get(&doc_hash).expect("opened");
@@ -1305,7 +1365,7 @@ pub(crate) mod worker {
                                                 safe_mode,
                                             )
                                         })
-                                };
+                                });
                                 let _ = reply.send(res);
                             }
                             JobPayload::TextSpans {
@@ -1315,7 +1375,14 @@ pub(crate) mod worker {
                                 rotation_deg,
                                 reply,
                             } => {
-                                let res = ensure_open(&mut docs, &mut doc_order, &doc_hash, &path)
+                                let res = guard_in_process_safe_mode(
+                                    &doc_hash,
+                                    false,
+                                    &mut blocked_safe_docs,
+                                    &mut docs,
+                                    &mut doc_order,
+                                )
+                                .and_then(|_| ensure_open(&mut docs, &mut doc_order, &doc_hash, &path))
                                     .and_then(|_| {
                                         let doc = docs.get(&doc_hash).expect("opened");
                                         let idx = page_num
@@ -1335,7 +1402,14 @@ pub(crate) mod worker {
                                 path,
                                 reply,
                             } => {
-                                let res = ensure_open(&mut docs, &mut doc_order, &doc_hash, &path)
+                                let res = guard_in_process_safe_mode(
+                                    &doc_hash,
+                                    false,
+                                    &mut blocked_safe_docs,
+                                    &mut docs,
+                                    &mut doc_order,
+                                )
+                                .and_then(|_| ensure_open(&mut docs, &mut doc_order, &doc_hash, &path))
                                     .map(|_| {
                                         let doc = docs.get(&doc_hash).expect("opened");
                                         extract_outline(doc)
@@ -1347,17 +1421,29 @@ pub(crate) mod worker {
                                 page_num,
                                 reply,
                             } => {
-                                // Only extract from the currently open document (cancel cleanly on switch/evict)
-                                let out = docs.get(&doc_hash).and_then(|doc| {
-                                    let idx = page_num
-                                        .checked_sub(1)
-                                        .and_then(|v| i32::try_from(v).ok())?;
-                                    let page = doc.pages().get(idx).ok()?;
-                                    Some(NativeExtractedPageText {
-                                        page_num,
-                                        body: extract_page_text_body(&page),
+                                let out = if guard_in_process_safe_mode(
+                                    &doc_hash,
+                                    false,
+                                    &mut blocked_safe_docs,
+                                    &mut docs,
+                                    &mut doc_order,
+                                )
+                                .is_err()
+                                {
+                                    None
+                                } else {
+                                    // Only extract from the currently open document (cancel cleanly on switch/evict)
+                                    docs.get(&doc_hash).and_then(|doc| {
+                                        let idx = page_num
+                                            .checked_sub(1)
+                                            .and_then(|v| i32::try_from(v).ok())?;
+                                        let page = doc.pages().get(idx).ok()?;
+                                        Some(NativeExtractedPageText {
+                                            page_num,
+                                            body: extract_page_text_body(&page),
+                                        })
                                     })
-                                });
+                                };
                                 let _ = reply.send(out);
                             }
                         }
@@ -1425,11 +1511,17 @@ pub(crate) mod worker {
             cv.notify_one();
         }
 
-        pub fn doc_info(&self, doc_hash: String, path: PathBuf) -> Result<NativeDocInfo, String> {
+        pub fn doc_info(
+            &self,
+            doc_hash: String,
+            path: PathBuf,
+            safe_mode: bool,
+        ) -> Result<NativeDocInfo, String> {
             let (tx, rx) = mpsc::channel();
             self.enqueue_high(JobPayload::DocInfo {
                 doc_hash,
                 path,
+                safe_mode,
                 reply: tx,
             });
             rx.recv().map_err(|e| e.to_string())?
@@ -1657,7 +1749,11 @@ pub fn pdf_sandbox_status(app: AppHandle) -> crate::pdf_sandbox::PdfSandboxStatu
 }
 
 #[tauri::command]
-pub async fn pdf_native_doc_info(app: AppHandle, doc_hash: String) -> Result<NativeDocInfo, String> {
+pub async fn pdf_native_doc_info(
+    app: AppHandle,
+    doc_hash: String,
+    safe_mode: Option<bool>,
+) -> Result<NativeDocInfo, String> {
     #[cfg(feature = "pdfium")]
     {
         validate_doc_hash(&doc_hash)?;
@@ -1665,16 +1761,17 @@ pub async fn pdf_native_doc_info(app: AppHandle, doc_hash: String) -> Result<Nat
             return Err("PDF file not found on disk".to_string());
         };
         let res_dir = app.path().resource_dir().ok();
+        let safe = safe_mode.unwrap_or(false);
         tauri::async_runtime::spawn_blocking(move || {
             let w = worker::get_worker(res_dir)?;
-            w.doc_info(doc_hash, path)
+            w.doc_info(doc_hash, path, safe)
         })
         .await
         .map_err(|e| e.to_string())?
     }
     #[cfg(not(feature = "pdfium"))]
     {
-        let _ = (app, doc_hash);
+        let _ = (app, doc_hash, safe_mode);
         Err("Native pdfium feature is disabled".to_string())
     }
 }
@@ -2025,7 +2122,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("folio_pdfium_smoke_{}.pdf", std::process::id()));
         std::fs::write(&tmp, build_quadrant_test_pdf(200, 300)).unwrap();
 
-        let info = worker.doc_info("smoke".to_string(), tmp.clone()).unwrap();
+        let info = worker.doc_info("smoke".to_string(), tmp.clone(), false).unwrap();
         assert_eq!(info.num_pages, 1);
         let meta = worker.page_meta("smoke".to_string(), tmp.clone(), 1).unwrap();
         assert!((meta.width_pt - 200.0).abs() < 1.0);
@@ -2224,7 +2321,7 @@ mod tests {
         assert!(extracted[1].body.contains("Second Page Text"));
 
         // Direct Rust Lane-2 -> SQLite FTS5 indexing + up-front page_aspects check
-        let doc_info = worker.doc_info("txt_smoke".to_string(), tmp.clone()).unwrap();
+        let doc_info = worker.doc_info("txt_smoke".to_string(), tmp.clone(), false).unwrap();
         assert_eq!(doc_info.num_pages, 2);
         assert_eq!(doc_info.page_aspects.len(), 2);
         assert!((doc_info.page_aspects[0] - 1.0).abs() < 0.02);
@@ -2273,5 +2370,14 @@ mod tests {
         assert!(sw >= 120 && sh >= 120, "got {sw}x{sh}");
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn check_safe_mode_allowed_blocks_hints_and_tracked_docs_when_enforced() {
+        assert!(check_safe_mode_allowed(false, true, true));
+        assert!(check_safe_mode_allowed(true, false, false));
+        assert!(!check_safe_mode_allowed(true, true, false));
+        assert!(!check_safe_mode_allowed(true, false, true));
+        assert!(!check_safe_mode_allowed(true, true, true));
     }
 }

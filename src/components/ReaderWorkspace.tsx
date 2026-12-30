@@ -1,5 +1,6 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PageEntry } from '@/types/folio';
+import { rotatePageQuarterTurn } from '@/lib/shortcuts';
 import { useFolioStore } from '@/store/useFolioStore';
 import { TopBar } from '@/components/TopBar';
 import { PdfSecurityBanner } from '@/components/PdfSecurityBanner';
@@ -66,6 +67,8 @@ interface ReaderWorkspaceProps {
   onExportRef: React.MutableRefObject<() => void>;
   onInsertPageRef: React.MutableRefObject<() => void>;
   onJumpPageRef: React.MutableRefObject<(pageNum: number) => void>;
+  onRotatePageRef: React.MutableRefObject<(delta: 90 | -90) => void>;
+  onTotalPagesRef: React.MutableRefObject<number>;
 }
 
 const overlayGroupCache = new WeakMap<readonly unknown[], Map<string, unknown[]>>();
@@ -92,6 +95,8 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
   onExportRef,
   onInsertPageRef,
   onJumpPageRef,
+  onRotatePageRef,
+  onTotalPagesRef,
 }) => {
   const activeDocHash = useFolioStore((s) => s.activeDocHash);
   const isQuarantined = useFolioStore((s) =>
@@ -101,12 +106,34 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
   const sidecars = useFolioStore((s) => s.sidecars);
   const mode = useFolioStore((s) => s.mode);
   const insertScratchPage = useFolioStore((s) => s.insertScratchPage);
+  const setPageOrder = useFolioStore((s) => s.setPageOrder);
   const addNoteBox = useFolioStore((s) => s.addNoteBox);
   const addPastedImage = useFolioStore((s) => s.addPastedImage);
   const setCurrentPage = useFolioStore((s) => s.setCurrentPage);
   const openExportModal = useFolioStore((s) => s.openExportModal);
   const exportModalOpen = useFolioStore((s) => s.exportModalOpen);
+  const tocOpen = useFolioStore((s) => s.tocOpen);
+  const setTocOpen = useFolioStore((s) => s.setTocOpen);
+  const scratchpadOpen = useFolioStore((s) => s.scratchpadOpen);
+  const setScratchpadOpen = useFolioStore((s) => s.setScratchpadOpen);
   const showToast = useFolioStore((s) => s.showToast);
+
+  const prevScratchpadOpenRef = useRef(scratchpadOpen);
+  const prevTocOpenRef = useRef(tocOpen);
+
+  // Prevent 3-pane squeeze on <=1440px laptops by collapsing the opposite drawer when one opens
+  useEffect(() => {
+    const w = typeof window !== 'undefined' ? window.innerWidth : 1440;
+    const scratchOpened = scratchpadOpen && !prevScratchpadOpenRef.current;
+    const tocOpened = tocOpen && !prevTocOpenRef.current;
+    prevScratchpadOpenRef.current = scratchpadOpen;
+    prevTocOpenRef.current = tocOpen;
+    if (scratchOpened && tocOpen && w < 1440) {
+      setTocOpen(false);
+    } else if (tocOpened && scratchpadOpen && w < 1200) {
+      setScratchpadOpen(false);
+    }
+  }, [scratchpadOpen, tocOpen, setTocOpen, setScratchpadOpen]);
 
   const [pinPeekMode, setPinPeekMode] = useState(false);
   const [batchOcrOpen, setBatchOcrOpen] = useState(false);
@@ -281,9 +308,30 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
     openExportModal(null);
   }, [activeDocHash, meta, openExportModal, sidecar]);
 
+  const handleRotateCurrentPage = useCallback(
+    (delta: 90 | -90) => {
+      if (!activeDocHash || !sidecar || isEpub) return;
+      const curIdx = Math.max(
+        0,
+        Math.min(pageEntries.length - 1, (sidecar.currentPage ?? 1) - 1)
+      );
+      let nextRotation: 0 | 90 | 180 | 270 = 0;
+      const next = pageEntries.map((entry, i) => {
+        if (i !== curIdx) return entry;
+        nextRotation = rotatePageQuarterTurn(entry.rotation, delta);
+        return { ...entry, rotation: nextRotation };
+      });
+      setPageOrder(activeDocHash, next);
+      showToast(`Page ${curIdx + 1} rotated to ${nextRotation}°`);
+    },
+    [activeDocHash, isEpub, pageEntries, setPageOrder, showToast, sidecar]
+  );
+
   onExportRef.current = handleExportPdf;
   onInsertPageRef.current = handleInsertPageBelow;
   onJumpPageRef.current = jumpToPage;
+  onRotatePageRef.current = handleRotateCurrentPage;
+  onTotalPagesRef.current = isEpub ? pageCount : pageEntries.length;
 
   // Clipboard image paste (Ctrl+V) in Edit mode
   useEffect(() => {
@@ -377,24 +425,52 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
               onJumpToChapter={jumpToChapter}
             />
 
-            {isEpub ? (
-              <EpubViewport
-                docHash={activeDocHash}
-                scrollContainerRef={scrollContainerRef}
-                jumpToChapterRef={epubJumpToChapterRef}
-              />
-            ) : (
-              <PdfViewport
-                docHash={activeDocHash}
-                pageEntries={pageEntries}
-                defaultAspectRatio={meta.aspectRatio || 0.77}
-                overlaysByPageId={overlaysByPageId}
-                pinPeekMode={pinPeekMode}
-                onPinPeekCaptured={() => setPinPeekMode(false)}
-                scrollContainerRef={scrollContainerRef}
-                scrollToPageRef={viewportScrollToPageRef}
-              />
-            )}
+            {/* Dedicated Canvas Stage so floating toolbars center over the PDF pane, not 50vw */}
+            <div className="relative flex-1 min-w-0 flex flex-col overflow-hidden">
+              {isEpub ? (
+                <EpubViewport
+                  docHash={activeDocHash}
+                  scrollContainerRef={scrollContainerRef}
+                  jumpToChapterRef={epubJumpToChapterRef}
+                />
+              ) : (
+                <PdfViewport
+                  docHash={activeDocHash}
+                  pageEntries={pageEntries}
+                  defaultAspectRatio={meta.aspectRatio || 0.77}
+                  overlaysByPageId={overlaysByPageId}
+                  pinPeekMode={pinPeekMode}
+                  onPinPeekCaptured={() => setPinPeekMode(false)}
+                  scrollContainerRef={scrollContainerRef}
+                  scrollToPageRef={viewportScrollToPageRef}
+                />
+              )}
+
+              {/* Canvas-Centered Floating Study & Edit Tool Trays (PDF only) */}
+              {!isEpub && (
+                <>
+                  <StudyToolbar
+                    onInsertPageBelow={handleInsertPageBelow}
+                    onAddNoteOnCurrentPage={() => {
+                      if (!currentEntry) return;
+                      addNoteBox(activeDocHash, {
+                        id: `note-${Date.now()}`,
+                        pageId: currentEntry.key,
+                        x: 0.54,
+                        y: 0.14,
+                        width: 0.38,
+                        content: '',
+                        createdAt: Date.now(),
+                      });
+                    }}
+                    pinPeekActive={pinPeekMode}
+                    onTogglePinPeek={() => setPinPeekMode((v) => !v)}
+                  />
+
+                  <EditToolbar onInsertImageFile={handleInsertImageFile} />
+                </>
+              )}
+            </div>
 
             <ScratchpadDrawer
               docHash={activeDocHash}
@@ -402,31 +478,6 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
               onJumpToChapter={(idx) => jumpToChapter(idx, null)}
             />
           </div>
-        </>
-      )}
-
-      {/* Floating Study & Edit Tool Trays (PDF only) */}
-      {!isQuarantined && !isEpub && (
-        <>
-          <StudyToolbar
-            onInsertPageBelow={handleInsertPageBelow}
-            onAddNoteOnCurrentPage={() => {
-              if (!currentEntry) return;
-              addNoteBox(activeDocHash, {
-                id: `note-${Date.now()}`,
-                pageId: currentEntry.key,
-                x: 0.12,
-                y: 0.16,
-                width: 0.36,
-                content: '$$\\text{OPT}(i,w) = \\max(\\text{OPT}(i-1,w),\\; v_i + \\text{OPT}(i-1, w-w_i))$$',
-                createdAt: Date.now(),
-              });
-            }}
-            pinPeekActive={pinPeekMode}
-            onTogglePinPeek={() => setPinPeekMode((v) => !v)}
-          />
-
-          <EditToolbar onInsertImageFile={handleInsertImageFile} />
         </>
       )}
 

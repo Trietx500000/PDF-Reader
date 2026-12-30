@@ -5,6 +5,7 @@ import {
   FilePlus2,
   GripVertical,
   RotateCw,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
@@ -155,12 +156,17 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
       showToast('A document needs at least one page');
       return;
     }
+    const prevOrder = [...pageEntries];
     const removedKey = pageEntries[idx]?.key;
     const next = pageEntries.filter((_, i) => i !== idx);
     if (removedKey) {
       setSelectedKeys((prev) => prev.filter((k) => k !== removedKey));
     }
     setPageOrder(docHash, next);
+    showToast(`Deleted page ${idx + 1}`, {
+      label: 'Undo',
+      onClick: () => setPageOrder(docHash, prevOrder),
+    });
   };
 
   const handleDrop = (targetIdx: number) => {
@@ -203,10 +209,13 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 folio-scrim"
       onClick={() => setOpen(false)}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Page Organizer"
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-4xl max-h-[88vh] flex flex-col border folio-tray-shadow folio-radius-ui overflow-hidden"
         style={{
@@ -251,8 +260,8 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleExtractSelected()}
-                  className="h-8 px-2.5 flex items-center gap-1.5 text-xs font-medium folio-radius-ui cursor-pointer"
-                  style={{ backgroundColor: 'var(--accent)', color: '#FCFBF8' }}
+                  className="h-8 px-2.5 flex items-center gap-1.5 text-xs font-semibold folio-radius-control cursor-pointer"
+                  style={{ backgroundColor: 'var(--accent)', color: 'var(--on-accent)' }}
                 >
                   <Download size={13} />
                   <span>Extract ({selectedKeys.length})</span>
@@ -278,8 +287,9 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
 
             <button
               type="button"
+              aria-label="Close Page Organizer"
               onClick={() => setOpen(false)}
-              className="w-8 h-8 flex items-center justify-center folio-radius-ui cursor-pointer"
+              className="folio-hover w-8 h-8 flex items-center justify-center folio-radius-pill cursor-pointer"
               style={{ color: 'var(--text-muted)' }}
             >
               <X size={16} />
@@ -327,12 +337,14 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
                   </span>
                   <button
                     type="button"
+                    aria-pressed={selected}
+                    aria-label={selected ? `Deselect page ${idx + 1}` : `Select page ${idx + 1}`}
                     onClick={() => toggleSelect(entry.key)}
-                    className="p-0.5 cursor-pointer"
+                    className="folio-hover w-6 h-6 flex items-center justify-center folio-radius-control cursor-pointer"
                     style={{ color: selected ? 'var(--accent)' : 'var(--text-muted)' }}
                     title="Select for extraction"
                   >
-                    <CheckSquare size={13} />
+                    {selected ? <CheckSquare size={14} /> : <Square size={14} />}
                   </button>
                 </div>
 
@@ -361,7 +373,7 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
                       className={`w-full h-full flex items-center justify-center paper-template-${entry.insertedPage?.template ?? 'dot'}`}
                     >
                       <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                        Solution Sheet
+                        Study Sheet
                       </span>
                     </div>
                   )}
@@ -371,7 +383,7 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
                   <button
                     type="button"
                     onClick={() => rotatePage(idx)}
-                    className="h-6 px-2 flex items-center gap-1 text-[11px] folio-radius-ui hover:bg-black/5 cursor-pointer"
+                    className="folio-hover h-7 px-2 flex items-center gap-1 text-[11px] folio-radius-control cursor-pointer"
                     style={{ color: 'var(--text-muted)' }}
                     title="Rotate 90°"
                   >
@@ -381,12 +393,13 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
 
                   <button
                     type="button"
+                    aria-label={`Delete page ${idx + 1}`}
                     onClick={() => deletePage(idx)}
-                    className="h-6 w-6 flex items-center justify-center folio-radius-ui hover:bg-black/5 cursor-pointer"
-                    style={{ color: 'var(--ink-correct)' }}
+                    className="folio-hover h-7 w-7 flex items-center justify-center folio-radius-control cursor-pointer"
+                    style={{ color: 'var(--status-danger)' }}
                     title="Delete page"
                   >
-                    <Trash2 size={12} />
+                    <Trash2 size={12.5} />
                   </button>
                 </div>
               </div>

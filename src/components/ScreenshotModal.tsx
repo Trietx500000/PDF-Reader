@@ -299,8 +299,7 @@ export const ScreenshotModal: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ backgroundColor: 'rgba(15, 23, 42, 0.58)' }}
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 folio-scrim"
       onClick={() => setScreenshotDraft(null)}
     >
       <div
@@ -349,7 +348,7 @@ export const ScreenshotModal: React.FC = () => {
             <button
               type="button"
               onClick={() => setScreenshotDraft(null)}
-              className="w-7 h-7 flex items-center justify-center rounded-lg hover:bg-black/5 cursor-pointer"
+              className="folio-hover w-7 h-7 flex items-center justify-center folio-radius-pill cursor-pointer"
               style={{ color: 'var(--text-muted)' }}
               aria-label="Close Screenshot Preview"
             >
@@ -374,8 +373,8 @@ export const ScreenshotModal: React.FC = () => {
             <img
               src={capture.dataUrl}
               alt="Screenshot preview"
-              className="max-w-full max-h-[42vh] object-contain rounded-lg border shadow-md bg-white"
-              style={{ borderColor: 'var(--border-subtle)' }}
+              className="max-w-full max-h-[42vh] object-contain folio-radius-paper border shadow-md"
+              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-paper)' }}
             />
           ) : null}
         </div>
@@ -419,7 +418,7 @@ export const ScreenshotModal: React.FC = () => {
                 style={{
                   backgroundColor: resolutionScale === scale ? 'var(--accent)' : 'var(--bg-surface)',
                   borderColor: resolutionScale === scale ? 'var(--accent)' : 'var(--border-subtle)',
-                  color: resolutionScale === scale ? '#ffffff' : 'var(--text-ink)',
+                  color: resolutionScale === scale ? 'var(--on-accent)' : 'var(--text-ink)',
                 }}
               >
                 {scale}x
@@ -438,7 +437,7 @@ export const ScreenshotModal: React.FC = () => {
             style={{
               backgroundColor: 'var(--accent)',
               borderColor: 'var(--accent)',
-              color: '#ffffff',
+              color: 'var(--on-accent)',
             }}
           >
             {copied ? <Check size={14} /> : <Copy size={14} />}

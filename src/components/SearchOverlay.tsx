@@ -3,11 +3,13 @@ import { BookOpen, FileText, Search, X } from 'lucide-react';
 import type { SearchMatch } from '@/types/folio';
 import { searchLibrary, searchLibraryMetadata } from '@/lib/searchEngine';
 import { useFolioStore } from '@/store/useFolioStore';
+import { ModalShell } from '@/components/ModalShell';
 
 export const SearchOverlay: React.FC = () => {
   const open = useFolioStore((s) => s.searchOpen);
   const setOpen = useFolioStore((s) => s.setSearchOpen);
   const globalMode = useFolioStore((s) => s.searchGlobalMode);
+  const initialQuery = useFolioStore((s) => s.searchInitialQuery);
   const activeDocHash = useFolioStore((s) => s.activeDocHash);
   const library = useFolioStore((s) => s.library);
   const screen = useFolioStore((s) => s.screen);
@@ -18,13 +20,16 @@ export const SearchOverlay: React.FC = () => {
   const [query, setQuery] = useState('');
   const [scopeAll, setScopeAll] = useState(true);
   const [matches, setMatches] = useState<SearchMatch[]>([]);
+  const [activeIdx, setActiveIdx] = useState(0);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
     if (open) {
       setScopeAll(globalMode || !activeDocHash || screen === 'desk');
+      if (initialQuery) setQuery(initialQuery);
+      setActiveIdx(0);
     }
-  }, [open, globalMode, activeDocHash, screen]);
+  }, [open, globalMode, activeDocHash, screen, initialQuery]);
 
   useEffect(() => {
     if (!open) return;
@@ -32,6 +37,7 @@ export const SearchOverlay: React.FC = () => {
     if (!trimmed) {
       setMatches([]);
       setLoading(false);
+      setActiveIdx(0);
       return;
     }
     let cancelled = false;
@@ -40,6 +46,7 @@ export const SearchOverlay: React.FC = () => {
       onlyDocHash: targetDoc,
     });
     setMatches(titleHits);
+    setActiveIdx(0);
     setLoading(true);
     const timer = setTimeout(() => {
       void searchLibrary(trimmed, {
@@ -60,8 +67,6 @@ export const SearchOverlay: React.FC = () => {
     };
   }, [query, scopeAll, activeDocHash, library, open]);
 
-  if (!open) return null;
-
   const handleSelectMatch = async (m: SearchMatch) => {
     if (m.isTitleMatch) {
       setPendingSearchJump(null);
@@ -81,93 +86,106 @@ export const SearchOverlay: React.FC = () => {
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-start justify-center pt-14 sm:pt-20 px-4 bg-black/35"
-      onClick={() => setOpen(false)}
+    <ModalShell
+      open={open}
+      onClose={() => setOpen(false)}
+      ariaLabel="Search documents and passages"
+      align="top"
+      maxWidthClass="max-w-xl"
     >
       <div
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-xl border folio-tray-shadow folio-radius-ui overflow-hidden"
-        style={{
-          backgroundColor: 'var(--bg-surface)',
-          borderColor: 'var(--border-subtle)',
-          color: 'var(--text-ink)',
-        }}
+        className="px-4 py-3 flex items-center gap-2.5 border-b shrink-0"
+        style={{ borderColor: 'var(--divider-hairline)' }}
       >
-        <div
-          className="px-3.5 py-2.5 flex items-center gap-2 border-b"
-          style={{ borderColor: 'var(--divider-hairline)' }}
-        >
-          <Search size={15} style={{ color: 'var(--text-muted)' }} />
-          <input
-            autoFocus
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder={
-              scopeAll
-                ? 'Search PDF name or text across all lectures & books…'
-                : 'Search PDF name or text in current document…'
+        <Search size={16} style={{ color: 'var(--text-muted)' }} />
+        <input
+          autoFocus
+          type="text"
+          value={query}
+          aria-label="Search query"
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowDown' && matches.length > 0) {
+              e.preventDefault();
+              setActiveIdx((i) => (i + 1) % matches.length);
+            } else if (e.key === 'ArrowUp' && matches.length > 0) {
+              e.preventDefault();
+              setActiveIdx((i) => (i - 1 + matches.length) % matches.length);
+            } else if (e.key === 'Enter' && matches[activeIdx]) {
+              e.preventDefault();
+              void handleSelectMatch(matches[activeIdx]);
             }
-            className="flex-1 bg-transparent text-sm outline-none"
-          />
-          {activeDocHash && screen === 'reader' && (
-            <button
-              type="button"
-              onClick={() => setScopeAll((v) => !v)}
-              className="px-2 py-1 text-[11px] border folio-radius-ui cursor-pointer shrink-0"
-              style={{
-                backgroundColor: 'var(--bg-paper)',
-                borderColor: 'var(--border-subtle)',
-                color: 'var(--accent)',
-              }}
-            >
-              {scopeAll ? 'All Docs' : 'This Doc'}
-            </button>
-          )}
+          }}
+          placeholder={
+            scopeAll
+              ? 'Search PDF name or text across all lectures & books…'
+              : 'Search in current document…'
+          }
+          className="flex-1 bg-transparent text-sm outline-none"
+        />
+        {activeDocHash && screen === 'reader' && (
           <button
             type="button"
-            onClick={() => setOpen(false)}
-            className="w-6 h-6 flex items-center justify-center folio-radius-ui cursor-pointer"
-            style={{ color: 'var(--text-muted)' }}
+            onClick={() => setScopeAll((v) => !v)}
+            className="folio-hover px-2.5 py-1 text-xs font-medium folio-radius-control cursor-pointer shrink-0"
+            style={{
+              backgroundColor: 'var(--bg-paper)',
+              color: 'var(--accent)',
+            }}
           >
-            <X size={14} />
+            {scopeAll ? 'All Docs' : 'This Doc'}
           </button>
-        </div>
+        )}
+        <button
+          type="button"
+          onClick={() => setOpen(false)}
+          aria-label="Close search"
+          className="folio-hover w-7 h-7 flex items-center justify-center folio-radius-pill cursor-pointer"
+          style={{ color: 'var(--text-muted)' }}
+        >
+          <X size={15} />
+        </button>
+      </div>
 
-        <div className="max-h-[55vh] overflow-y-auto p-2 space-y-1">
-          {!query.trim() && (
-            <div className="py-8 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-              Try searching <span className="font-medium">eigenvalues</span>,{' '}
-              <span className="font-medium">Bellman</span>, or{' '}
-              <span className="font-medium">typography</span>.
-            </div>
-          )}
+      <div className="max-h-[56vh] overflow-y-auto p-2 space-y-1">
+        {!query.trim() && (
+          <div className="py-8 text-center text-[13px]" style={{ color: 'var(--text-muted)' }}>
+            {library.length > 0
+              ? `Search titles or passages across ${library.length} ${library.length === 1 ? 'document' : 'documents'}. Use ↑ / ↓ and Enter.`
+              : 'Type a keyword or phrase to search.'}
+          </div>
+        )}
 
-          {query.trim() && !loading && matches.length === 0 && (
-            <div className="py-8 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-              No matching passages found.
-            </div>
-          )}
+        {query.trim() && !loading && matches.length === 0 && (
+          <div className="py-8 text-center text-[13px]" style={{ color: 'var(--text-muted)' }}>
+            No matching documents or passages found.
+          </div>
+        )}
 
-          {matches.map((m, idx) => (
+        {matches.map((m, idx) => {
+          const isActive = idx === activeIdx;
+          return (
             <button
               key={`${m.docHash}-${m.isTitleMatch ? 'doc' : m.pageNum}-${idx}`}
               type="button"
+              onMouseEnter={() => setActiveIdx(idx)}
               onClick={() => void handleSelectMatch(m)}
-              className="w-full text-left p-2.5 folio-radius-ui hover:bg-black/5 transition-colors flex flex-col gap-1 cursor-pointer"
+              className="folio-hover w-full text-left p-2.5 folio-radius-control transition-colors flex flex-col gap-1 cursor-pointer"
+              style={{
+                backgroundColor: isActive ? 'var(--surface-hover)' : 'transparent',
+              }}
             >
-              <div className="flex items-center justify-between gap-2 text-xs">
+              <div className="flex items-center justify-between gap-2 text-[13px]">
                 <span className="font-medium flex items-center gap-1.5 truncate">
                   {m.isTitleMatch ? (
-                    <FileText size={12} style={{ color: 'var(--accent)' }} />
+                    <FileText size={13} style={{ color: 'var(--accent)' }} />
                   ) : (
-                    <BookOpen size={12} style={{ color: 'var(--accent)' }} />
+                    <BookOpen size={13} style={{ color: 'var(--accent)' }} />
                   )}
                   {m.title}
                 </span>
                 <span
-                  className="tabular-nums text-[11px] shrink-0"
+                  className="tabular-nums text-xs shrink-0"
                   style={{ color: 'var(--accent)' }}
                 >
                   {m.isTitleMatch
@@ -175,13 +193,16 @@ export const SearchOverlay: React.FC = () => {
                     : `${library.find((d) => d.docHash === m.docHash)?.format === 'epub' ? 'Chapter' : 'Page'} ${m.pageNum}`}
                 </span>
               </div>
-              <p className="text-[11px] line-clamp-2" style={{ color: 'var(--text-muted)' }}>
+              <p
+                className="folio-font-reading text-xs line-clamp-2"
+                style={{ color: 'var(--text-muted)' }}
+              >
                 {m.snippet}
               </p>
             </button>
-          ))}
-        </div>
+          );
+        })}
       </div>
-    </div>
+    </ModalShell>
   );
 };

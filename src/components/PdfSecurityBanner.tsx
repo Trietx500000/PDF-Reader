@@ -99,7 +99,7 @@ export const PdfSecurityBanner: React.FC<PdfSecurityBannerProps> = ({ docHash })
           <button
             type="button"
             onClick={() => dismissSecurityBanner(docHash)}
-            className="w-6 h-6 flex items-center justify-center rounded hover:bg-black/5 cursor-pointer"
+            className="w-6 h-6 flex items-center justify-center rounded folio-hover cursor-pointer"
             style={{ color: 'var(--text-muted)' }}
             aria-label="Dismiss security notice"
           >
@@ -120,28 +120,37 @@ export const PdfSecurityBanner: React.FC<PdfSecurityBannerProps> = ({ docHash })
             {report.trailingBytes > 0 && <span>Trailing bytes: {report.trailingBytes} B</span>}
             {report.obfuscatedNames > 0 && <span>Hex-escaped keys: {report.obfuscatedNames}</span>}
             <span>Scanned in {report.elapsedMs}ms</span>
-            {sandboxStatus && (
-              <span
-                style={{
-                  color: sandboxStatus.active
+            {sandboxStatus && (() => {
+              const fallbackDetail = sandboxStatus.details.find((d) =>
+                d.startsWith('AppContainer fallback:')
+              );
+              const isAppContainer = sandboxStatus.mode === 'os-sandbox-appcontainer';
+              const isLowIl = sandboxStatus.mode === 'os-sandbox-low-il';
+              const statusColor = isAppContainer
+                ? '#15803d'
+                : isLowIl
+                  ? '#b45309'
+                  : sandboxStatus.active
                     ? '#15803d'
                     : sandboxStatus.mode === 'in-process-fallback'
                       ? '#d97706'
-                      : 'var(--text-muted)',
-                }}
-              >
-                Sandbox:{' '}
-                {sandboxStatus.mode === 'os-sandbox-appcontainer'
-                  ? 'OS-Isolated (AppContainer)'
-                  : sandboxStatus.mode === 'os-sandbox-low-il'
-                    ? 'OS-Isolated (Low-IL)'
-                    : sandboxStatus.active
-                      ? 'OS-Isolated'
-                      : sandboxStatus.mode === 'in-process-fallback'
-                        ? 'Unavailable (Safe View uses WebView2 PDF.js)'
-                        : sandboxStatus.mode}
-              </span>
-            )}
+                      : 'var(--text-muted)';
+              return (
+                <span style={{ color: statusColor }} title={fallbackDetail ?? sandboxStatus.details.join(' · ')}>
+                  Sandbox:{' '}
+                  {isAppContainer
+                    ? 'OS-Isolated (AppContainer)'
+                    : isLowIl
+                      ? 'OS-Isolated (Low-IL)'
+                      : sandboxStatus.active
+                        ? 'OS-Isolated'
+                        : sandboxStatus.mode === 'in-process-fallback'
+                          ? 'Unavailable (Safe View uses WebView2 PDF.js)'
+                          : sandboxStatus.mode}
+                  {fallbackDetail ? ` — ${fallbackDetail}` : ''}
+                </span>
+              );
+            })()}
           </div>
 
           {report.isEncrypted && (

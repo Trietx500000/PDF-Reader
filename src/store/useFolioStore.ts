@@ -97,6 +97,7 @@ interface SidecarHistory {
 interface ToastMessage {
   id: number;
   text: string;
+  action?: { label: string; onClick: () => void };
 }
 
 export interface ScreenshotDraft {
@@ -138,7 +139,11 @@ interface FolioState {
   appearanceStudioOpen: boolean;
   searchOpen: boolean;
   searchGlobalMode: boolean;
+  searchInitialQuery: string;
+  lastDarkThemeId: AppPreferences['themeId'];
+  lastLightThemeId: AppPreferences['themeId'];
   commandPaletteOpen: boolean;
+  shortcutsModalOpen: boolean;
   pageOrganizerOpen: boolean;
   exportModalOpen: boolean;
   exportSelectedKeys: string[] | null;
@@ -266,9 +271,11 @@ interface FolioState {
   setTocOpen: (open: boolean) => void;
   setComfortOpen: (open: boolean) => void;
   setAppearanceStudioOpen: (open: boolean) => void;
-  openSearch: (globalMode: boolean) => void;
+  openSearch: (globalMode: boolean, initialQuery?: string) => void;
   setSearchOpen: (open: boolean) => void;
+  setSearchInitialQuery: (q: string) => void;
   setCommandPaletteOpen: (open: boolean) => void;
+  setShortcutsModalOpen: (open: boolean) => void;
   setPageOrganizerOpen: (open: boolean) => void;
   openExportModal: (selectedKeys?: string[] | null) => void;
   setExportModalOpen: (open: boolean) => void;
@@ -282,8 +289,8 @@ interface FolioState {
   setSelectedTextBoxId: (id: string | null) => void;
   setSelectedElement: (el: SelectedElement | null) => void;
   setPendingSearchJump: (jump: { docHash: string; pageNum: number; query: string } | null) => void;
-  showToast: (text: string) => void;
-  getActiveInkColor: (tool?: 'fine' | 'coral' | 'highlighter' | 'pen') => string;
+  showToast: (text: string, action?: { label: string; onClick: () => void }) => void;
+  getActiveInkColor: (tool?: 'fine' | 'coral' | 'highlighter' | 'homework' | 'pen') => string;
 }
 
 const sidecarSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -370,7 +377,11 @@ export const useFolioStore = create<FolioState>((set, get) => ({
   appearanceStudioOpen: false,
   searchOpen: false,
   searchGlobalMode: true,
+  searchInitialQuery: '',
+  lastDarkThemeId: 'kyoto-moss',
+  lastLightThemeId: 'warm-washi',
   commandPaletteOpen: false,
+  shortcutsModalOpen: false,
   pageOrganizerOpen: false,
   exportModalOpen: false,
   exportSelectedKeys: null,
@@ -1460,22 +1471,33 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       loadCollections(),
     ]);
     applyThemeToDocument(prefs);
+    const loadedTheme = getThemeById(prefs.themeId);
     set({
       preferences: prefs,
       library: docs,
       collections: storedCollections ?? [],
+      ...(loadedTheme.isDark
+        ? { lastDarkThemeId: loadedTheme.id }
+        : { lastLightThemeId: loadedTheme.id }),
     });
   },
 
   updatePreference: (key, value) => {
     set((s) => {
       const next: AppPreferences = { ...s.preferences, [key]: value };
-      if (key === 'themeId' && next.syncPageToTheme) {
-        next.opticalFilter = getThemeById(next.themeId).defaultOpticalFilter;
+      let lastDarkThemeId = s.lastDarkThemeId;
+      let lastLightThemeId = s.lastLightThemeId;
+      if (key === 'themeId') {
+        const theme = getThemeById(next.themeId);
+        if (theme.isDark) lastDarkThemeId = theme.id;
+        else if (theme.id !== 'kindle-eink') lastLightThemeId = theme.id;
+        if (next.syncPageToTheme) {
+          next.opticalFilter = theme.defaultOpticalFilter;
+        }
       }
       applyThemeToDocument(next);
       void savePreferences(next);
-      return { preferences: next };
+      return { preferences: next, lastDarkThemeId, lastLightThemeId };
     });
   },
 
@@ -1504,9 +1526,16 @@ export const useFolioStore = create<FolioState>((set, get) => ({
   setComfortOpen: (comfortOpen) => set({ comfortOpen }),
   setAppearanceStudioOpen: (appearanceStudioOpen) =>
     set({ appearanceStudioOpen, comfortOpen: false }),
-  openSearch: (globalMode) => set({ searchOpen: true, searchGlobalMode: globalMode }),
-  setSearchOpen: (searchOpen) => set({ searchOpen }),
+  openSearch: (globalMode, initialQuery = '') =>
+    set({ searchOpen: true, searchGlobalMode: globalMode, searchInitialQuery: initialQuery }),
+  setSearchOpen: (searchOpen) =>
+    set((s) => ({
+      searchOpen,
+      searchInitialQuery: searchOpen ? s.searchInitialQuery : '',
+    })),
+  setSearchInitialQuery: (searchInitialQuery) => set({ searchInitialQuery }),
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
+  setShortcutsModalOpen: (shortcutsModalOpen) => set({ shortcutsModalOpen }),
   setPageOrganizerOpen: (pageOrganizerOpen) => set({ pageOrganizerOpen }),
   openExportModal: (selectedKeys = null) =>
     set({
@@ -1578,7 +1607,9 @@ export const useFolioStore = create<FolioState>((set, get) => ({
       // Hydrate page count & aspect ratio on demand if pre-parse quarantine skipped initial load
       if (meta && meta.pageCount < 1) {
         try {
-          const doc = await pdfEngine.loadDocument(docHash, undefined, meta.fileSize);
+          const doc = await pdfEngine.loadDocument(docHash, undefined, meta.fileSize, {
+            safeMode: true,
+          });
           if (!doc || doc.numPages < 1) {
             pdfEngine.evictDocument(docHash);
             get().showToast('Could not open PDF: file contains zero readable pages.');
@@ -1626,21 +1657,30 @@ export const useFolioStore = create<FolioState>((set, get) => ({
         selectedElement?.kind === 'text' ? selectedElement.id : null,
     }),
   setPendingSearchJump: (pendingSearchJump) => set({ pendingSearchJump }),
-  showToast: (text) => {
+  showToast: (text, action) => {
     const id = ++toastCounter;
-    set({ toast: { id, text } });
+    set({ toast: { id, text, action } });
     setTimeout(() => {
       set((s) => (s.toast?.id === id ? { toast: null } : {}));
-    }, 2400);
+    }, action ? 5200 : 2400);
   },
   getActiveInkColor: (tool) => {
     const { preferences, studyTool } = get();
     const penSet = getPenSet(preferences.penSet);
     const theme = getThemeById(preferences.themeId);
-    const target = tool ?? (studyTool === 'highlighter' ? 'highlighter' : studyTool === 'coral' ? 'coral' : 'fine');
+    const target =
+      tool ??
+      (studyTool === 'highlighter'
+        ? 'highlighter'
+        : studyTool === 'coral'
+          ? 'coral'
+          : studyTool === 'homework'
+            ? 'homework'
+            : 'fine');
     if (target === 'coral') return theme.isDark ? theme.tokens.correction : penSet.coral;
     if (target === 'highlighter') return penSet.highlighter;
-    if (target === 'pen') return theme.isDark ? theme.tokens.homework : penSet.fourth;
+    if (target === 'pen' || target === 'homework')
+      return theme.isDark ? theme.tokens.homework : penSet.fourth;
     return theme.isDark ? theme.tokens.ink : penSet.fine;
   },
 }));

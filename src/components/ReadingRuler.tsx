@@ -9,9 +9,22 @@ export const ReadingRuler: React.FC<ReadingRulerProps> = ({ containerRef }) => {
   const mode = useFolioStore((s) => s.mode);
   const readingRuler = useFolioStore((s) => s.preferences.readingRuler);
   const lines = useFolioStore((s) => s.preferences.readingRulerLines);
+  const epubFontSizePx = useFolioStore((s) => s.preferences.epubFontSizePx);
+  const epubLineHeight = useFolioStore((s) => s.preferences.epubLineHeight);
+  const activeDocHash = useFolioStore((s) => s.activeDocHash);
+  const isEpub = useFolioStore((s) =>
+    Boolean(
+      s.activeDocHash &&
+        s.library.find((d) => d.docHash === s.activeDocHash)?.format === 'epub'
+    )
+  );
+  const zoom = useFolioStore((s) =>
+    activeDocHash ? (s.sidecars[activeDocHash]?.zoom ?? 1) : 1
+  );
 
   const rulerRef = useRef<HTMLDivElement>(null);
-  const bandHeight = lines * 24;
+  const linePx = isEpub ? epubFontSizePx * epubLineHeight : 24 * Math.max(0.75, Math.min(2, zoom));
+  const bandHeight = Math.round(lines * linePx);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -64,6 +77,7 @@ export const ReadingRuler: React.FC<ReadingRulerProps> = ({ containerRef }) => {
   return (
     <div
       ref={rulerRef}
+      aria-hidden="true"
       className="pointer-events-none absolute top-0 left-0 right-0 z-20 will-change-transform"
       style={{
         transform: `translate3d(0, ${Math.max(0, 280 - bandHeight / 2)}px, 0)`,

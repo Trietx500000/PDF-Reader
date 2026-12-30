@@ -9,7 +9,22 @@ import {
   FOLIO_THEMES,
   getPenSet,
   getThemeById,
+  resolveStrokeDisplayColor,
 } from '@/lib/themes';
+
+function contrastRatio(hexA: string, hexB: string): number {
+  const lum = (hex: string) => {
+    const c = hex.replace('#', '');
+    const ch = [0, 2, 4].map((i) => {
+      const v = parseInt(c.slice(i, i + 2), 16) / 255;
+      return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+  };
+  const l1 = lum(hexA);
+  const l2 = lum(hexB);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
 
 describe('document fingerprinting', () => {
   test('is deterministic for identical bytes', async () => {
@@ -60,5 +75,43 @@ describe('themes and optical filters', () => {
     });
     expect(dark.isDarkPage).toBe(true);
     expect(dark.filter).toContain('invert(');
+  });
+
+  test('all 10 themes meet WCAG 2.2 AA (>= 4.5:1) for onAccent, ink, and muted tokens', () => {
+    for (const theme of FOLIO_THEMES) {
+      const t = theme.tokens;
+      expect(contrastRatio(t.onAccent, t.accent)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(t.ink, t.paper)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(t.ink, t.surface)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(t.muted, t.desk)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(t.muted, t.surface)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(t.accent, t.surface)).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  test('resolveStrokeDisplayColor adapts ink across light and dark surfaces', () => {
+    const lightInk = resolveStrokeDisplayColor(
+      { color: '#1E1D1A', tool: 'fine', inkRole: 'fine' },
+      false,
+      'warm-washi',
+      'academic'
+    );
+    const darkInk = resolveStrokeDisplayColor(
+      { color: '#1E1D1A', tool: 'fine', inkRole: 'fine' },
+      true,
+      'cyanotype',
+      'academic'
+    );
+    expect(contrastRatio(lightInk, '#FCFBF8')).toBeGreaterThanOrEqual(7);
+    expect(contrastRatio(darkInk, '#102030')).toBeGreaterThanOrEqual(7);
+
+    // Legacy stroke without inkRole still flips cleanly
+    const legacyOnDark = resolveStrokeDisplayColor(
+      { color: '#1E1D1A', tool: 'fine' },
+      true,
+      'kyoto-moss',
+      'academic'
+    );
+    expect(contrastRatio(legacyOnDark, '#161A18')).toBeGreaterThanOrEqual(7);
   });
 });

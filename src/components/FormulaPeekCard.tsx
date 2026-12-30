@@ -198,7 +198,7 @@ export const FormulaPeekCard: React.FC<FormulaPeekCardProps> = ({ docHash, peek 
             type="button"
             disabled={scanning}
             onClick={() => void handleExtractLatex()}
-            className="h-6 px-1.5 flex items-center gap-1 text-[10px] font-medium folio-radius-ui cursor-pointer hover:bg-black/5 transition-colors disabled:opacity-50"
+            className="h-6 px-1.5 flex items-center gap-1 text-[10px] font-medium folio-radius-ui cursor-pointer folio-hover transition-colors disabled:opacity-50"
             style={{ color: 'var(--accent)', touchAction: 'manipulation' }}
             aria-label="Extract LaTeX with OCR"
             title="Extract LaTeX with MixTeX OCR"
@@ -209,7 +209,7 @@ export const FormulaPeekCard: React.FC<FormulaPeekCardProps> = ({ docHash, peek 
           <button
             type="button"
             onClick={() => updateFormulaPeek(docHash, peek.id, { collapsed: !peek.collapsed })}
-            className="w-6 h-6 flex items-center justify-center folio-radius-ui cursor-pointer hover:bg-black/5 transition-colors"
+            className="w-6 h-6 flex items-center justify-center folio-radius-ui cursor-pointer folio-hover transition-colors"
             style={{ color: 'var(--text-muted)', touchAction: 'manipulation' }}
             aria-label={peek.collapsed ? 'Expand Formula Peek' : 'Collapse Formula Peek'}
             title={peek.collapsed ? 'Expand' : 'Collapse'}
@@ -219,7 +219,7 @@ export const FormulaPeekCard: React.FC<FormulaPeekCardProps> = ({ docHash, peek 
           <button
             type="button"
             onClick={() => removeFormulaPeek(docHash, peek.id)}
-            className="w-6 h-6 flex items-center justify-center folio-radius-ui cursor-pointer hover:bg-black/5 transition-colors"
+            className="w-6 h-6 flex items-center justify-center folio-radius-ui cursor-pointer folio-hover transition-colors"
             style={{ color: 'var(--text-muted)', touchAction: 'manipulation' }}
             aria-label="Remove Formula Peek"
             title="Remove Formula Peek"
@@ -310,7 +310,7 @@ export const FormulaPeekCard: React.FC<FormulaPeekCardProps> = ({ docHash, peek 
                       style={{
                         backgroundColor: 'var(--accent)',
                         borderColor: 'var(--accent)',
-                        color: '#ffffff',
+                        color: 'var(--on-accent)',
                       }}
                     >
                       <Plus size={11} />

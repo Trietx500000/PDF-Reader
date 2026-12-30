@@ -33,9 +33,10 @@ export const NoteOverlay: React.FC<NoteOverlayProps> = ({
 
   useEffect(() => () => cleanupDragRef.current?.(), []);
 
-  const renderedHtml = useMemo(() => renderMarkdownWithKatex(note.content || '*Empty note*'), [
-    note.content,
-  ]);
+  const renderedHtml = useMemo(
+    () => renderMarkdownWithKatex(note.content || '*Empty note*'),
+    [note.content]
+  );
 
   const startDrag = (e: React.PointerEvent) => {
     if (e.button !== 0) return;
@@ -75,7 +76,7 @@ export const NoteOverlay: React.FC<NoteOverlayProps> = ({
         docHash,
         note.id,
         {
-          x: Math.max(0.01, Math.min(0.85, dragOrigin.current.origX + dx)),
+          x: Math.max(0.01, Math.min(0.82, dragOrigin.current.origX + dx)),
           y: Math.max(0.01, Math.min(0.9, dragOrigin.current.origY + dy)),
         },
         false
@@ -100,17 +101,16 @@ export const NoteOverlay: React.FC<NoteOverlayProps> = ({
   return (
     <div
       data-canvas-element="note"
-      className={`absolute ${dragging || editing ? 'z-30' : 'z-20'} group border folio-radius-ui p-2 text-xs transition-shadow`}
+      className={`absolute ${dragging || editing ? 'z-30' : 'z-20'} group border folio-radius-ui p-2.5 text-[13px] transition-shadow`}
       style={{
-        left: `${note.x * 100}%`,
+        left: `${Math.min(note.x, 0.72) * 100}%`,
         top: `${note.y * 100}%`,
-        width: 'max-content',
-        minWidth: 190,
-        maxWidth: '86%',
-        backgroundColor: 'color-mix(in srgb, var(--bg-paper) 92%, transparent)',
+        width: 'min(340px, 86%)',
+        minWidth: 196,
+        backgroundColor: 'color-mix(in srgb, var(--bg-paper) 97%, transparent)',
         borderColor: editing ? 'var(--accent)' : 'var(--border-subtle)',
         color: 'var(--text-ink)',
-        boxShadow: '0 2px 10px rgba(30, 29, 26, 0.08)',
+        boxShadow: 'var(--shadow-tray)',
       }}
       onPointerDown={(e) => {
         if (!editing && e.button === 0) {
@@ -123,24 +123,27 @@ export const NoteOverlay: React.FC<NoteOverlayProps> = ({
     >
       <div
         onPointerDown={startDrag}
-        className="flex items-center justify-between gap-1 mb-1 cursor-grab active:cursor-grabbing"
+        className="flex items-center justify-between gap-1 mb-1.5 cursor-grab active:cursor-grabbing"
         style={{ touchAction: 'none' }}
       >
         <span
-          className="inline-flex items-center opacity-50 group-hover:opacity-100"
+          className="inline-flex items-center opacity-55 group-hover:opacity-100"
           style={{ color: 'var(--text-muted)' }}
           title="Drag note"
         >
-          <GripVertical size={12} />
+          <GripVertical size={13} />
         </span>
         <div
-          className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity"
+          className="flex items-center gap-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity"
           onPointerDown={(e) => e.stopPropagation()}
         >
           <button
             type="button"
-            onClick={() => setEditing(!editing)}
-            className="text-[10px] px-1.5 py-0.5 folio-radius-ui cursor-pointer"
+            onClick={() => {
+              setDraft(note.content);
+              setEditing(!editing);
+            }}
+            className="folio-hover text-[11px] font-medium px-1.5 py-0.5 folio-radius-control cursor-pointer"
             style={{ color: 'var(--accent)' }}
           >
             {editing ? 'Done' : 'Edit'}
@@ -148,11 +151,12 @@ export const NoteOverlay: React.FC<NoteOverlayProps> = ({
           <button
             type="button"
             onClick={() => removeNoteBox(docHash, note.id)}
-            className="p-0.5 folio-radius-ui cursor-pointer"
-            style={{ color: 'var(--ink-correct)' }}
+            className="folio-hover p-1 folio-radius-control cursor-pointer"
+            style={{ color: 'var(--status-danger)' }}
+            aria-label="Delete note"
             title="Delete note"
           >
-            <Trash2 size={11} />
+            <Trash2 size={12} />
           </button>
         </div>
       </div>
@@ -163,13 +167,27 @@ export const NoteOverlay: React.FC<NoteOverlayProps> = ({
           rows={3}
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
-          onBlur={() => {
-            updateNoteBox(docHash, note.id, { content: draft });
-            setEditing(false);
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.stopPropagation();
+              if (!draft.trim()) removeNoteBox(docHash, note.id);
+              else {
+                updateNoteBox(docHash, note.id, { content: draft });
+                setEditing(false);
+              }
+            }
           }}
-          placeholder="Write Markdown or LaTeX ($...$ / $$...$$)"
-          className="w-full bg-transparent outline-none resize-y text-xs leading-relaxed"
-          style={{ fontFamily: 'var(--font-mono)' }}
+          onBlur={() => {
+            if (!draft.trim()) {
+              removeNoteBox(docHash, note.id);
+            } else {
+              updateNoteBox(docHash, note.id, { content: draft });
+              setEditing(false);
+            }
+          }}
+          placeholder="Write a note or LaTeX ($...$ / $$...$$)"
+          aria-label="Study note content"
+          className="folio-font-reading w-full bg-transparent outline-none resize-y text-[13px] leading-relaxed"
         />
       ) : (
         <div
@@ -177,7 +195,7 @@ export const NoteOverlay: React.FC<NoteOverlayProps> = ({
             setDraft(note.content);
             setEditing(true);
           }}
-          className="leading-relaxed cursor-text prose-sm overflow-x-auto"
+          className="folio-font-reading leading-relaxed cursor-text break-words [&_.katex-display]:my-1.5 [&_.katex-display]:overflow-x-auto [&_.katex-display]:text-[0.92em]"
           dangerouslySetInnerHTML={{ __html: renderedHtml }}
         />
       )}

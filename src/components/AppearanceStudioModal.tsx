@@ -20,7 +20,7 @@ export const AppearanceStudioModal: React.FC = () => {
   return (
     <aside
       aria-label="Appearance Studio"
-      className="fixed top-0 right-0 bottom-0 z-50 w-full sm:w-[380px] flex flex-col border-l transition-transform duration-200"
+      className="fixed top-0 right-0 bottom-0 z-50 w-full sm:w-[390px] flex flex-col border-l transition-transform duration-200"
       style={{
         backgroundColor: 'var(--bg-surface)',
         borderColor: 'var(--border-subtle)',
@@ -29,22 +29,22 @@ export const AppearanceStudioModal: React.FC = () => {
       }}
     >
       <div
-        className="px-5 py-3.5 flex items-center justify-between border-b shrink-0"
+        className="px-5 py-3 flex items-center justify-between border-b shrink-0"
         style={{
           backgroundColor: 'var(--bg-chrome)',
           borderColor: 'var(--divider-hairline)',
         }}
       >
         <div>
-          <h2 className="text-sm font-semibold">Appearance Studio</h2>
-          <p className="text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
-            Live preview — watch the desk &amp; pages update as you click.
+          <h2 className="text-[15px] font-semibold">Appearance Studio</h2>
+          <p className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
+            Live preview — desk &amp; pages update instantly.
           </p>
         </div>
         <button
           type="button"
           onClick={() => setOpen(false)}
-          className="w-8 h-8 flex items-center justify-center folio-radius-ui cursor-pointer hover:bg-black/5"
+          className="folio-hover w-8 h-8 flex items-center justify-center folio-radius-pill cursor-pointer"
           style={{ color: 'var(--text-muted)' }}
           aria-label="Close Appearance Studio"
         >
@@ -52,19 +52,24 @@ export const AppearanceStudioModal: React.FC = () => {
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-5 py-5 space-y-6">
+      <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
         {/* 10 Curated Themes */}
         <section>
-          <h3 className="text-xs font-semibold mb-2.5">Optical Theme Presets (10)</h3>
-          <div className="grid grid-cols-2 gap-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wider mb-2" style={{ color: 'var(--text-muted)' }}>
+            Optical Themes
+          </h3>
+          <div className="grid grid-cols-2 gap-1.5">
             {FOLIO_THEMES.map((theme) => {
               const active = preferences.themeId === theme.id;
+              const ringColor = theme.isDark
+                ? 'rgba(255, 255, 255, 0.28)'
+                : 'rgba(0, 0, 0, 0.2)';
               return (
                 <button
                   key={theme.id}
                   type="button"
                   onClick={() => updatePreference('themeId', theme.id)}
-                  className="p-2.5 border text-left transition-all folio-radius-ui cursor-pointer relative"
+                  className="px-2.5 py-2 border text-left transition-all folio-radius-ui cursor-pointer relative"
                   style={{
                     backgroundColor: theme.tokens.surface,
                     borderColor: active ? theme.tokens.accent : theme.tokens.border,
@@ -72,19 +77,19 @@ export const AppearanceStudioModal: React.FC = () => {
                     boxShadow: active ? `0 0 0 1px ${theme.tokens.accent}` : 'none',
                   }}
                 >
-                  <div className="flex items-center gap-1 mb-1.5">
+                  <div className="flex items-center gap-1 mb-1">
                     <span
-                      className="w-3 h-3 rounded-full border"
+                      className="w-3 h-3 rounded-full"
                       style={{
                         backgroundColor: theme.tokens.desk,
-                        borderColor: theme.tokens.border,
+                        boxShadow: `inset 0 0 0 1px ${ringColor}`,
                       }}
                     />
                     <span
-                      className="w-3 h-3 rounded-full border"
+                      className="w-3 h-3 rounded-full"
                       style={{
                         backgroundColor: theme.tokens.paper,
-                        borderColor: theme.tokens.border,
+                        boxShadow: `inset 0 0 0 1px ${ringColor}`,
                       }}
                     />
                     <span
@@ -99,8 +104,7 @@ export const AppearanceStudioModal: React.FC = () => {
                       />
                     )}
                   </div>
-                  <p className="text-[11px] font-medium leading-tight">{theme.name}</p>
-                  <p className="text-[10px] opacity-70 mt-0.5">{theme.category}</p>
+                  <p className="text-xs font-medium leading-tight truncate">{theme.name}</p>
                 </button>
               );
             })}
@@ -109,8 +113,10 @@ export const AppearanceStudioModal: React.FC = () => {
 
         {/* Scratchpad Paper Templates */}
         <section>
-          <h3 className="text-xs font-semibold mb-2">Scratchpad Paper Template</h3>
-          <div className="grid grid-cols-3 gap-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wider mb-2" style={{ color: 'var(--text-muted)' }}>
+            Scratchpad Paper
+          </h3>
+          <div className="grid grid-cols-5 gap-1.5">
             {PAPER_TEMPLATES.map((tpl) => {
               const active = preferences.paperTemplate === tpl.id;
               return (
@@ -118,7 +124,7 @@ export const AppearanceStudioModal: React.FC = () => {
                   key={tpl.id}
                   type="button"
                   onClick={() => updatePreference('paperTemplate', tpl.id)}
-                  className="p-2 border text-left folio-radius-ui cursor-pointer"
+                  className="p-1.5 border text-center folio-radius-ui cursor-pointer"
                   style={{
                     backgroundColor: 'var(--bg-paper)',
                     borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
@@ -126,10 +132,12 @@ export const AppearanceStudioModal: React.FC = () => {
                   }}
                 >
                   <div
-                    className={`w-full h-9 mb-1.5 border folio-radius-paper paper-template-${tpl.id}`}
-                    style={{ borderColor: 'var(--border-subtle)' }}
+                    className={`w-full h-8 mb-1 border folio-radius-paper paper-template-${tpl.id}`}
+                    style={{
+                      borderColor: 'color-mix(in srgb, var(--text-muted) 45%, transparent)',
+                    }}
                   />
-                  <p className="text-[11px] font-medium">{tpl.short}</p>
+                  <p className="text-[11px] font-medium truncate">{tpl.short}</p>
                 </button>
               );
             })}
@@ -138,8 +146,10 @@ export const AppearanceStudioModal: React.FC = () => {
 
         {/* Curated 4-Pen Ink Sets */}
         <section>
-          <h3 className="text-xs font-semibold mb-2">4-Pen Ink Set (Hotkeys 1–4)</h3>
-          <div className="space-y-1.5">
+          <h3 className="text-xs font-semibold uppercase tracking-wider mb-2" style={{ color: 'var(--text-muted)' }}>
+            4-Pen Ink Set (Hotkeys 1–4)
+          </h3>
+          <div className="space-y-1">
             {PEN_SETS.map((set) => {
               const active = preferences.penSet === set.id;
               return (
@@ -147,19 +157,22 @@ export const AppearanceStudioModal: React.FC = () => {
                   key={set.id}
                   type="button"
                   onClick={() => updatePreference('penSet', set.id)}
-                  className="w-full p-2.5 border flex items-center justify-between folio-radius-ui cursor-pointer"
+                  className="w-full px-3 py-2 border flex items-center justify-between folio-radius-ui cursor-pointer"
                   style={{
-                    backgroundColor: 'var(--bg-paper)',
-                    borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                    backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
+                    borderColor: active ? 'var(--accent)' : 'var(--divider-hairline)',
                   }}
                 >
-                  <span className="text-xs font-medium">{set.name}</span>
+                  <span className="text-[13px] font-medium">{set.name}</span>
                   <div className="flex items-center gap-1.5">
                     {[set.fine, set.coral, set.highlighter, set.fourth].map((c, idx) => (
                       <span
                         key={idx}
-                        className="w-3.5 h-3.5 rounded-full border border-black/15"
-                        style={{ backgroundColor: c }}
+                        className="w-3.5 h-3.5 rounded-full"
+                        style={{
+                          backgroundColor: c,
+                          boxShadow: 'inset 0 0 0 1px color-mix(in srgb, var(--text-ink) 25%, transparent)',
+                        }}
                       />
                     ))}
                   </div>
@@ -171,8 +184,10 @@ export const AppearanceStudioModal: React.FC = () => {
 
         {/* Typography Pairing */}
         <section>
-          <h3 className="text-xs font-semibold mb-2">Typography Pairing</h3>
-          <div className="space-y-1.5">
+          <h3 className="text-xs font-semibold uppercase tracking-wider mb-2" style={{ color: 'var(--text-muted)' }}>
+            Typography Pairing
+          </h3>
+          <div className="space-y-1">
             {TYPOGRAPHY_PAIRINGS.map((t) => {
               const active = preferences.typography === t.id;
               return (
@@ -180,14 +195,14 @@ export const AppearanceStudioModal: React.FC = () => {
                   key={t.id}
                   type="button"
                   onClick={() => updatePreference('typography', t.id)}
-                  className="w-full p-2.5 border text-left folio-radius-ui cursor-pointer"
+                  className="w-full px-3 py-2 border text-left folio-radius-ui cursor-pointer"
                   style={{
-                    backgroundColor: 'var(--bg-paper)',
-                    borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                    backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
+                    borderColor: active ? 'var(--accent)' : 'var(--divider-hairline)',
                   }}
                 >
-                  <p className="text-xs font-medium">{t.name}</p>
-                  <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  <p className="text-[13px] font-medium">{t.name}</p>
+                  <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
                     {t.subtitle}
                   </p>
                 </button>
@@ -198,8 +213,10 @@ export const AppearanceStudioModal: React.FC = () => {
 
         {/* Corner Geometry */}
         <section>
-          <h3 className="text-xs font-semibold mb-2">Corner Geometry</h3>
-          <div className="space-y-1.5">
+          <h3 className="text-xs font-semibold uppercase tracking-wider mb-2" style={{ color: 'var(--text-muted)' }}>
+            Corner Geometry
+          </h3>
+          <div className="space-y-1">
             {CORNER_GEOMETRIES.map((g) => {
               const active = preferences.cornerGeometry === g.id;
               return (
@@ -207,13 +224,13 @@ export const AppearanceStudioModal: React.FC = () => {
                   key={g.id}
                   type="button"
                   onClick={() => updatePreference('cornerGeometry', g.id)}
-                  className="w-full p-2.5 border text-left flex items-center justify-between folio-radius-ui cursor-pointer"
+                  className="w-full px-3 py-2 border text-left flex items-center justify-between folio-radius-ui cursor-pointer"
                   style={{
-                    backgroundColor: 'var(--bg-paper)',
-                    borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                    backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
+                    borderColor: active ? 'var(--accent)' : 'var(--divider-hairline)',
                   }}
                 >
-                  <span className="text-xs font-medium">{g.name}</span>
+                  <span className="text-[13px] font-medium">{g.name}</span>
                   <span
                     className="w-5 h-5 border"
                     style={{

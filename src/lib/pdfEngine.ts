@@ -334,7 +334,8 @@ export interface PdfEngine {
   loadDocument(
     docHash: string,
     bytes?: Uint8Array,
-    diskByteLength?: number
+    diskByteLength?: number,
+    options?: { safeMode?: boolean }
   ): Promise<PDFDocumentProxy>;
   hasLoadedDocument(docHash: string): boolean;
   setPriorityFocusPage(docHash: string, pageNumber: number): void;
@@ -1141,13 +1142,13 @@ class DelegatingPdfEngine implements PdfEngine {
   get focusPageByDoc() {
     return (fallbackPdfJsEngine as unknown as { focusPageByDoc: Map<string, number> }).focusPageByDoc;
   }
-  async loadDocument(docHash: string, bytes?: Uint8Array, diskByteLength?: number) {
+  async loadDocument(docHash: string, bytes?: Uint8Array, diskByteLength?: number, options?: { safeMode?: boolean }) {
     // If raw unpersisted bytes were provided (initial import), let PDF.js parse or persist first
     if (bytes) {
       return fallbackPdfJsEngine.loadDocument(docHash, bytes, diskByteLength);
     }
     const eng = await resolveEngineForDoc(docHash);
-    return eng.loadDocument(docHash, undefined, diskByteLength);
+    return eng.loadDocument(docHash, undefined, diskByteLength, options);
   }
   hasLoadedDocument(docHash: string): boolean {
     return Boolean(

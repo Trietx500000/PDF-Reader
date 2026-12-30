@@ -10,7 +10,7 @@ import {
   StickyNote,
   Undo2,
 } from 'lucide-react';
-import type { StudyToolId } from '@/types/folio';
+import type { StrokeScaleId, StudyToolId } from '@/types/folio';
 import { useFolioStore } from '@/store/useFolioStore';
 import { FloatingBottomTray } from '@/components/FloatingBottomTray';
 
@@ -20,6 +20,12 @@ interface StudyToolbarProps {
   pinPeekActive: boolean;
   onTogglePinPeek: () => void;
 }
+
+const STROKE_SCALES: { id: StrokeScaleId; label: string; dotPx: number }[] = [
+  { id: 'thin', label: 'Fine', dotPx: 4 },
+  { id: 'medium', label: 'Medium', dotPx: 6.5 },
+  { id: 'bold', label: 'Bold', dotPx: 9.5 },
+];
 
 export const StudyToolbar: React.FC<StudyToolbarProps> = ({
   onInsertPageBelow,
@@ -31,6 +37,7 @@ export const StudyToolbar: React.FC<StudyToolbarProps> = ({
   const studyTool = useFolioStore((s) => s.studyTool);
   const setStudyTool = useFolioStore((s) => s.setStudyTool);
   const eraserMode = useFolioStore((s) => s.preferences.eraserMode);
+  const strokeScale = useFolioStore((s) => s.preferences.strokeScale ?? 'medium');
   const updatePreference = useFolioStore((s) => s.updatePreference);
   const getActiveInkColor = useFolioStore((s) => s.getActiveInkColor);
   const undo = useFolioStore((s) => s.undo);
@@ -39,6 +46,13 @@ export const StudyToolbar: React.FC<StudyToolbarProps> = ({
   const canRedo = useFolioStore((s) => s.canRedo());
 
   if (mode !== 'study') return null;
+
+  const isInkPenActive =
+    !pinPeekActive &&
+    (studyTool === 'fine' ||
+      studyTool === 'coral' ||
+      studyTool === 'highlighter' ||
+      studyTool === 'homework');
 
   const tools: {
     id: StudyToolId;
@@ -51,34 +65,41 @@ export const StudyToolbar: React.FC<StudyToolbarProps> = ({
       id: 'select',
       label: 'Select',
       hotkey: 'V',
-      icon: <MousePointer size={14} />,
+      icon: <MousePointer size={15} />,
     },
     {
       id: 'fine',
       label: 'Fine Pen',
       hotkey: '1',
       dotColor: getActiveInkColor('fine'),
-      icon: <PenLine size={14} />,
+      icon: <PenLine size={15} />,
     },
     {
       id: 'coral',
       label: 'Coral Pen',
       hotkey: '2',
       dotColor: getActiveInkColor('coral'),
-      icon: <PenLine size={14} />,
+      icon: <PenLine size={15} />,
     },
     {
       id: 'highlighter',
       label: 'Highlight',
       hotkey: '3',
       dotColor: getActiveInkColor('highlighter'),
-      icon: <Highlighter size={14} />,
+      icon: <Highlighter size={15} />,
+    },
+    {
+      id: 'homework',
+      label: 'Blue Pen',
+      hotkey: '4',
+      dotColor: getActiveInkColor('homework'),
+      icon: <PenLine size={15} />,
     },
     {
       id: 'eraser',
       label: 'Eraser',
-      hotkey: '4',
-      icon: <Eraser size={14} />,
+      hotkey: 'E',
+      icon: <Eraser size={15} />,
     },
   ];
 
@@ -88,7 +109,7 @@ export const StudyToolbar: React.FC<StudyToolbarProps> = ({
         role="toolbar"
         aria-label="Study annotation tools"
         {...({ focusgroup: 'toolbar wrap' } as React.HTMLAttributes<HTMLDivElement>)}
-        className="flex items-center gap-0.5 p-1 border rounded-2xl folio-tray-shadow overflow-x-auto no-scrollbar"
+        className="flex items-center gap-0.5 p-1 border folio-radius-control folio-tray-shadow overflow-x-auto no-scrollbar"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--divider-hairline)',
@@ -101,34 +122,34 @@ export const StudyToolbar: React.FC<StudyToolbarProps> = ({
             type="button"
             disabled={!canUndo}
             onClick={undo}
-            className="folio-tactile-btn h-8 w-8 flex items-center justify-center rounded-xl hover:bg-black/5 disabled:opacity-25 disabled:cursor-default cursor-pointer shrink-0"
+            className="folio-tactile-btn folio-hover h-8 w-8 flex items-center justify-center folio-radius-control disabled:opacity-25 disabled:cursor-default cursor-pointer shrink-0"
             style={{ color: 'var(--text-muted)' }}
             title="Undo (Ctrl+Z)"
             aria-label="Undo"
           >
-            <Undo2 size={14.5} />
+            <Undo2 size={15} />
           </button>
           <button
             type="button"
             disabled={!canRedo}
             onClick={redo}
-            className="folio-tactile-btn h-8 w-8 flex items-center justify-center rounded-xl hover:bg-black/5 disabled:opacity-25 disabled:cursor-default cursor-pointer shrink-0"
+            className="folio-tactile-btn folio-hover h-8 w-8 flex items-center justify-center folio-radius-control disabled:opacity-25 disabled:cursor-default cursor-pointer shrink-0"
             style={{ color: 'var(--text-muted)' }}
             title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
             aria-label="Redo"
           >
-            <Redo2 size={14.5} />
+            <Redo2 size={15} />
           </button>
         </div>
 
         <span
           role="separator"
           aria-orientation="vertical"
-          className="w-[1px] h-4 mx-1 shrink-0"
+          className="w-[1px] h-5 mx-1 shrink-0"
           style={{ backgroundColor: 'var(--divider-hairline)' }}
         />
 
-        {/* Ink & Selection Group */}
+        {/* 4-Pen Set + Select + Eraser */}
         <div role="group" aria-label="Ink tools" className="flex items-center gap-0.5">
           {tools.map((t) => {
             const active = studyTool === t.id && !pinPeekActive;
@@ -142,11 +163,15 @@ export const StudyToolbar: React.FC<StudyToolbarProps> = ({
                   if (pinPeekActive) onTogglePinPeek();
                   setStudyTool(t.id);
                 }}
-                className="folio-tactile-btn relative h-8 w-8 flex items-center justify-center rounded-xl cursor-pointer shrink-0 hover:bg-black/5"
+                className="folio-tactile-btn folio-hover relative h-8 w-8 flex items-center justify-center folio-radius-control cursor-pointer shrink-0"
                 style={{
-                  backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
+                  backgroundColor: active
+                    ? 'color-mix(in srgb, var(--accent) 14%, var(--bg-paper))'
+                    : 'transparent',
                   color: active ? 'var(--text-ink)' : 'var(--text-muted)',
-                  boxShadow: active ? '0 1px 3px rgba(0,0,0,0.08)' : 'none',
+                  boxShadow: active
+                    ? 'inset 0 0 0 1px color-mix(in srgb, var(--accent) 42%, transparent)'
+                    : 'none',
                 }}
                 title={t.hotkey ? `${t.label} (${t.hotkey})` : t.label}
               >
@@ -162,6 +187,44 @@ export const StudyToolbar: React.FC<StudyToolbarProps> = ({
             );
           })}
 
+          {isInkPenActive && (
+            <div
+              role="group"
+              aria-label="Stroke thickness"
+              className="flex items-center gap-0.5 pl-1 ml-0.5 border-l"
+              style={{ borderColor: 'var(--divider-hairline)' }}
+            >
+              {STROKE_SCALES.map((sc) => {
+                const active = strokeScale === sc.id;
+                return (
+                  <button
+                    key={sc.id}
+                    type="button"
+                    aria-pressed={active}
+                    aria-label={`${sc.label} stroke`}
+                    title={`${sc.label} stroke`}
+                    onClick={() => updatePreference('strokeScale', sc.id)}
+                    className="folio-tactile-btn folio-hover h-7 w-7 flex items-center justify-center folio-radius-control cursor-pointer"
+                    style={{
+                      backgroundColor: active
+                        ? 'color-mix(in srgb, var(--text-ink) 12%, transparent)'
+                        : 'transparent',
+                    }}
+                  >
+                    <span
+                      className="rounded-full"
+                      style={{
+                        width: sc.dotPx,
+                        height: sc.dotPx,
+                        backgroundColor: active ? 'var(--text-ink)' : 'var(--text-muted)',
+                      }}
+                    />
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {studyTool === 'eraser' && (
             <button
               type="button"
@@ -171,9 +234,9 @@ export const StudyToolbar: React.FC<StudyToolbarProps> = ({
                   eraserMode === 'whole' ? 'precision' : 'whole'
                 )
               }
-              className="folio-tactile-btn h-6 px-2 ml-0.5 text-[10px] font-medium rounded-lg cursor-pointer whitespace-nowrap"
+              className="folio-tactile-btn h-7 px-2.5 ml-1 text-xs font-medium folio-radius-control cursor-pointer whitespace-nowrap"
               style={{
-                backgroundColor: 'color-mix(in srgb, var(--accent) 12%, transparent)',
+                backgroundColor: 'color-mix(in srgb, var(--accent) 14%, transparent)',
                 color: 'var(--accent)',
               }}
               title="Toggle Whole-Stroke vs Precision eraser"
@@ -186,7 +249,7 @@ export const StudyToolbar: React.FC<StudyToolbarProps> = ({
         <span
           role="separator"
           aria-orientation="vertical"
-          className="w-[1px] h-4 mx-1 shrink-0"
+          className="w-[1px] h-5 mx-1 shrink-0"
           style={{ backgroundColor: 'var(--divider-hairline)' }}
         />
 
@@ -196,11 +259,11 @@ export const StudyToolbar: React.FC<StudyToolbarProps> = ({
             type="button"
             onClick={onAddNoteOnCurrentPage}
             aria-label="Add Math Note"
-            className="folio-tactile-btn h-8 w-8 flex items-center justify-center rounded-xl hover:bg-black/5 cursor-pointer shrink-0"
+            className="folio-tactile-btn folio-hover h-8 w-8 flex items-center justify-center folio-radius-control cursor-pointer shrink-0"
             style={{ color: 'var(--text-muted)' }}
-            title="Drop Markdown + KaTeX Math Note"
+            title="Drop Markdown + KaTeX Study Note"
           >
-            <StickyNote size={14.5} />
+            <StickyNote size={15} />
           </button>
 
           <button
@@ -208,26 +271,26 @@ export const StudyToolbar: React.FC<StudyToolbarProps> = ({
             aria-pressed={pinPeekActive}
             aria-label="Pin Formula Peek"
             onClick={onTogglePinPeek}
-            className="folio-tactile-btn h-8 w-8 flex items-center justify-center rounded-xl cursor-pointer shrink-0 hover:bg-black/5"
+            className="folio-tactile-btn folio-hover h-8 w-8 flex items-center justify-center folio-radius-control cursor-pointer shrink-0"
             style={{
               backgroundColor: pinPeekActive ? 'var(--accent)' : 'transparent',
-              color: pinPeekActive ? '#FCFBF8' : 'var(--text-muted)',
+              color: pinPeekActive ? 'var(--on-accent)' : 'var(--text-muted)',
             }}
             title="Pin Formula Peek Card (Alt+Drag)"
           >
-            <Pin size={14.5} />
+            <Pin size={15} />
           </button>
 
           <button
             type="button"
             onClick={onInsertPageBelow}
-            aria-label="Insert scratch page below"
-            className="folio-tactile-btn h-8 px-2 flex items-center gap-1 text-[11px] font-medium rounded-xl hover:bg-black/5 cursor-pointer shrink-0"
+            aria-label="Insert Study Sheet below"
+            className="folio-tactile-btn folio-hover h-8 px-2 flex items-center gap-1.5 text-xs font-medium folio-radius-control cursor-pointer shrink-0 whitespace-nowrap"
             style={{ color: 'var(--text-muted)' }}
-            title="Insert Scratch Page Below (I)"
+            title="Insert Study Sheet Below (I)"
           >
-            <FilePlus2 size={14} />
-            <span className="hidden sm:inline">Page</span>
+            <FilePlus2 size={15} />
+            <span className="hidden xl:inline">Sheet</span>
           </button>
         </div>
       </div>

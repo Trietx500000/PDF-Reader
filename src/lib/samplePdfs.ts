@@ -135,39 +135,46 @@ async function buildCs204SamplePdf(): Promise<Uint8Array> {
     font: sansBold,
     color: rgb(0.92, 0.95, 0.93),
   });
-  p1.drawText('Lecture 05: Dynamic Programming & Eigenvalue Decompositions', {
+  p1.drawText('Lecture 05: Dynamic Programming &', {
     x: 48,
-    y: 500,
+    y: 504,
+    size: 24,
+    font: sansBold,
+    color: ink,
+  });
+  p1.drawText('Eigenvalue Decompositions', {
+    x: 48,
+    y: 474,
     size: 24,
     font: sansBold,
     color: ink,
   });
   p1.drawText(
     'Optimal substructure decomposes a multi-stage decision into overlapping subproblems.',
-    { x: 48, y: 468, size: 13, font: sans, color: muted }
+    { x: 48, y: 444, size: 13, font: sans, color: muted }
   );
 
   p1.drawRectangle({
     x: 48,
-    y: 356,
+    y: 342,
     width: 696,
-    height: 86,
+    height: 84,
     color: boxFill,
     borderColor: ruleColor,
     borderWidth: 1,
   });
   p1.drawText('BELLMAN OPTIMALITY RECURRENCE (0/1 KNAPSACK)', {
     x: 64,
-    y: 418,
+    y: 402,
     size: 10,
     font: sansBold,
     color: accent,
   });
-  p1.drawText('OPT(i, w) = max( OPT(i - 1, w),  OPT(i - 1, w - w_i) + v_i )', {
+  p1.drawText('OPT(i, w) = max( OPT(i - 1, w),  OPT(i - 1, w - weight) + value )', {
     x: 64,
-    y: 386,
+    y: 370,
     size: 16,
-    font: mono,
+    font: serif,
     color: ink,
   });
 
@@ -178,7 +185,7 @@ async function buildCs204SamplePdf(): Promise<Uint8Array> {
     '4. Backtrack parent pointers to recover the optimal subset.',
   ];
   bullets.forEach((b, idx) => {
-    p1.drawText(b, { x: 52, y: 306 - idx * 34, size: 13, font: sans, color: ink });
+    p1.drawText(b, { x: 52, y: 298 - idx * 34, size: 13, font: sans, color: ink });
   });
   p1.drawText('Slide 1 / 4  ·  Spring Term Study Deck', {
     x: 48,
@@ -1059,7 +1066,7 @@ export async function ensureSampleLibrary(): Promise<FolioDocumentMeta[]> {
     title: 'Typography & Comfort Reading — Ch. 04',
     collection: 'Books',
     isSample: true,
-    initialPage: 2,
+    initialPage: 1,
   });
 
   const csMeta = await importPdfBytes(csBytes, {

@@ -153,7 +153,7 @@ export const PdfQuarantineGate: React.FC<PdfQuarantineGateProps> = ({ docHash, f
             type="button"
             disabled={opening || deleting}
             onClick={() => closeTab(docHash)}
-            className="text-xs px-3 py-1.5 rounded-lg hover:bg-black/5 cursor-pointer disabled:opacity-50"
+            className="text-xs px-3 py-1.5 rounded-lg folio-hover cursor-pointer disabled:opacity-50"
             style={{ color: 'var(--text-muted)' }}
           >
             Back to Desk
@@ -195,7 +195,16 @@ export const PdfQuarantineGate: React.FC<PdfQuarantineGateProps> = ({ docHash, f
           Safe View disables PDF form &amp; annotation rendering, scripts, XFA, high-zoom tiling, and
           background search indexing.
           {sandboxStatus?.active
-            ? ` Native PDFium also runs inside an OS-isolated sandbox (${sandboxStatus.mode === 'os-sandbox-appcontainer' ? 'AppContainer' : sandboxStatus.mode === 'os-sandbox-low-il' ? 'Low-IL' : sandboxStatus.mode}: ${sandboxStatus.details.slice(0, 3).join(' · ')}).`
+            ? (() => {
+                const fallbackDetail = sandboxStatus.details.find((d) =>
+                  d.startsWith('AppContainer fallback:')
+                );
+                const summary = sandboxStatus.details
+                  .filter((d) => d !== fallbackDetail)
+                  .slice(0, 3);
+                if (fallbackDetail) summary.push(fallbackDetail);
+                return ` Native PDFium also runs inside an OS-isolated sandbox (${sandboxStatus.mode === 'os-sandbox-appcontainer' ? 'AppContainer' : sandboxStatus.mode === 'os-sandbox-low-il' ? 'Low-IL' : sandboxStatus.mode}: ${summary.join(' · ')}).`;
+              })()
             : sandboxStatus?.mode === 'in-process-fallback'
               ? ' Native OS sandbox is unavailable, so Safe View will route this PDF through the memory-safe PDF.js Web Worker instead of in-process PDFium.'
               : ''}

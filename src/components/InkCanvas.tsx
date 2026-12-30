@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { getStroke } from 'perfect-freehand';
 import type { InkStroke } from '@/types/folio';
+import { getStrokeSizeMultiplier, resolveStrokeDisplayColor } from '@/lib/themes';
 import { useFolioStore } from '@/store/useFolioStore';
 
 export function getSvgPathFromStroke(points: number[][]): string {
@@ -247,7 +248,7 @@ interface InkCanvasProps {
   docHash: string;
   pageId: string;
   strokes: InkStroke[];
-  activeTool: 'fine' | 'coral' | 'highlighter' | 'pen' | 'eraser' | 'none';
+  activeTool: 'fine' | 'coral' | 'highlighter' | 'homework' | 'pen' | 'eraser' | 'none';
   selectMode?: boolean;
   selectedStrokeId?: string | null;
   onSelectStroke?: (strokeId: string) => void;
@@ -278,6 +279,9 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
   const translateStroke = useFolioStore((s) => s.translateStroke);
   const recordHistorySnapshot = useFolioStore((s) => s.recordHistorySnapshot);
   const getActiveInkColor = useFolioStore((s) => s.getActiveInkColor);
+  const themeId = useFolioStore((s) => s.preferences.themeId);
+  const penSetId = useFolioStore((s) => s.preferences.penSet);
+  const strokeScale = useFolioStore((s) => s.preferences.strokeScale);
   const stylusOnly = useFolioStore((s) => s.preferences.stylusOnly);
   const eraserMode = useFolioStore((s) => s.preferences.eraserMode);
   const penSmoothing = useFolioStore((s) => s.preferences.penSmoothing);
@@ -328,7 +332,8 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
     const fake: InkStroke = {
       id: 'draft',
       pageId,
-      tool: activeTool,
+      tool: activeTool === 'homework' ? 'pen' : activeTool,
+      inkRole: activeTool === 'pen' ? 'homework' : activeTool,
       color: getActiveInkColor(activeTool),
       size: isHi ? 22 : activeTool === 'pen' ? 4.2 : 3.2,
       opacity: isHi ? 0.36 : 0.96,
@@ -525,12 +530,18 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
 
     const color = getActiveInkColor(activeTool);
     const isHi = activeTool === 'highlighter';
+    const scaleMult = getStrokeSizeMultiplier(strokeScale);
+    const baseSize = isHi ? 22 : activeTool === 'pen' ? 4.2 : 3.2;
+    const strokeTool: InkStroke['tool'] = activeTool === 'homework' ? 'pen' : activeTool;
+    const inkRole: InkStroke['inkRole'] =
+      activeTool === 'pen' ? 'homework' : activeTool;
     const newStroke: InkStroke = {
       id: `ink-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       pageId,
-      tool: activeTool,
+      tool: strokeTool,
+      inkRole,
       color,
-      size: isHi ? 22 : activeTool === 'pen' ? 4.2 : 3.2,
+      size: Number((baseSize * scaleMult).toFixed(2)),
       opacity: isHi ? 0.36 : 0.96,
       multiply: isHi,
       points:
@@ -560,6 +571,8 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
     () => strokes.some((s) => !s.multiply && s.id !== selectedStrokeId),
     [strokes, selectedStrokeId]
   );
+
+  const [gpuRestoreNonce, setGpuRestoreNonce] = useState(0);
 
   // Bake unselected committed strokes onto 1-2 static GPU canvases (0 canvases when
   // page has no ink) so scrolling/zooming 500+ stroke pages composites flat textures
@@ -605,7 +618,7 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
         }
         if (!geom.path2d) continue;
         ctx.globalAlpha = st.opacity;
-        ctx.fillStyle = st.color;
+        ctx.fillStyle = resolveStrokeDisplayColor(st, isDarkPage, themeId, penSetId);
         ctx.fill(geom.path2d);
       }
       ctx.globalAlpha = 1;
@@ -622,7 +635,35 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
     heightPx,
     coordW,
     coordH,
+    gpuRestoreNonce,
+    isDarkPage,
+    themeId,
+    penSetId,
   ]);
+
+  useEffect(() => {
+    const onReleaseGpu = () => {
+      const hi = highlighterCanvasRef.current;
+      const pen = penCanvasRef.current;
+      if (hi) {
+        hi.width = 0;
+        hi.height = 0;
+      }
+      if (pen) {
+        pen.width = 0;
+        pen.height = 0;
+      }
+    };
+    const onRestoreGpu = () => {
+      setGpuRestoreNonce((n) => n + 1);
+    };
+    window.addEventListener('folio://release-gpu-surfaces', onReleaseGpu);
+    window.addEventListener('folio://restore-gpu-surfaces', onRestoreGpu);
+    return () => {
+      window.removeEventListener('folio://release-gpu-surfaces', onReleaseGpu);
+      window.removeEventListener('folio://restore-gpu-surfaces', onRestoreGpu);
+    };
+  }, []);
 
   useEffect(() => {
     const hi = highlighterCanvasRef.current;

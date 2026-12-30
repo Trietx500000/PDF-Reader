@@ -957,15 +957,17 @@ class EpubEngine {
         const w = Math.max(1, Math.round(targetWidth));
         const h = Math.max(1, Math.round(bmp.height * scale));
         const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return undefined;
-        ctx.drawImage(bmp, 0, 0, w, h);
-        const out = canvas.toDataURL('image/webp', 0.82);
-        canvas.width = 0;
-        canvas.height = 0;
-        return out;
+        try {
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return undefined;
+          ctx.drawImage(bmp, 0, 0, w, h);
+          return canvas.toDataURL('image/webp', 0.82);
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
       } finally {
         bmp.close();
       }

@@ -7,8 +7,8 @@ import {
 import { DEFAULT_PREFERENCES } from '@/lib/themes';
 
 describe('bottom toolbar alignment and hover reveal', () => {
-  test('autoHideBottomToolbar defaults to true in DEFAULT_PREFERENCES', () => {
-    expect(DEFAULT_PREFERENCES.autoHideBottomToolbar).toBe(true);
+  test('autoHideBottomToolbar defaults to false in DEFAULT_PREFERENCES', () => {
+    expect(DEFAULT_PREFERENCES.autoHideBottomToolbar).toBe(false);
   });
 
   test('isPointerNearBottom detects cursor inside bottom reveal strip', () => {

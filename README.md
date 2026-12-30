@@ -1,15 +1,17 @@
 # Folio — Warm Tactile Academic PDF Reader, Study & Homework Studio
 
-Folio (**v2.0.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
+Folio (**v2.0.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF & EPUB reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
 
 ---
 
 ## Highlights
 
 - **Non-Destructive Sidecar Architecture:** Original PDFs are never altered while studying or annotating. Highlights, vector ink strokes, text boxes, KaTeX math blocks, stamps, whiteouts, pasted diagrams, Formula Peek cards, and inserted solution sheets are saved in normalized page space (`0.0–1.0`) inside `.notes.json` sidecars keyed by full-file `SHA-256` fingerprint (with byte-verified automatic migration of legacy 64 KB hashes).
+- **Calm, Readable Interface (UI/UX Overhaul):** Flattened card-in-card borders into single hairline surfaces, a `13–15px` desktop UI text baseline, a shared accessible `<dialog>`-based `ModalShell` (focus trap, `Esc`, reduced-motion aware), `onAccent` text tokens with every theme calibrated to **WCAG 2.2 AA (≥ 4.5:1)**, subtle `3px` chamfered pills/tabs even in *Strict Architectural* (`0px`) corner mode, browser pinch-zoom re-enabled (`user-scalable=no` removed), and an *Accessible* reading pairing using **Atkinson Hyperlegible**.
+- **EPUB 2/3 Reader:** Disk-streaming EPUB parser with a sanitized reflowable reader, chapter TOC, RTL-aware page turns, adjustable font size (`14–28px`), FTS search, and EPUB security scanning.
 - **10 Curated Optical Themes & 5 Mix-and-Match Layers:** Warm Washi, Penguin Classic, Moleskine Ivory, Swiss Grid, Kyoto Moss, Nordic Fjord, Obsidian Espresso, Tokyo Midnight, Kindle E-Ink, and Cyanotype — paired independently with 5 **Paper Looks** (*Original*, *Warm Paper*, *Smart Dark*, *Clean up messy scans*, *Grayscale*), 5 scratchpad templates (`dot`, `grid`, `ruled`, `cornell`, `blank`), 4 pen sets, 3 typography pairings, and 3 corner geometries.
 - **Three Focused Modes (`Read | Study | Edit`):**
-  - **Read:** Auto-retracting top bar, `Single` / `Continuous` / `Spread` layouts with scroll-synced active page tracking, adjustable margins, Reading Ruler, Bookmarks & TOC thumbnail sidebar, Zen mode (`Z`), and a 4-action text selection popover.
+  - **Read:** Auto-retracting top bar, `Single` / `Continuous` / `Spread` layouts with scroll-synced active page tracking, adjustable margins, Reading Ruler, Bookmarks & TOC thumbnail sidebar, Zen mode (`Z`), and a compact text selection popover (*Amber* / *Coral* highlight, **Copy**, **Note**, **Find**). On viewports `< 1024px` the Contents sidebar becomes an overlay drawer with a scrim, and on `<= 1440px` opening one side drawer auto-collapses the other to avoid a squeezed 3-pane layout.
   - **Study:** Pull-out Engineering Scratchpad (docked side-by-side on desktop, responsive sheet on mobile), `perfect-freehand` vector ink, multiply highlighter, atomic single-Undo stroke & element eraser, draggable Markdown + KaTeX `NoteOverlay` cards, collapsible & removable **Formula Peek** cards (`Pin Peek` button or `Alt+Drag`), and `+ Page` inserted solution sheets.
   - **Edit:** Click-anywhere homework typewriter with printed-line baseline snapping, **9 curated fonts** across **Core** (*Sans*, *Literata Serif*, *JetBrains Mono*), **Academic & Form** (*EB Garamond*, *STIX Math*, *Courier Prime*), and **Handwriting** (*Patrick Hand*, *Caveat Script*, *Shantell Sans*), persistent bottom **Font / Size / Ink** bars (`EditToolbar` & `MobileBottomBar`) plus inline contextual mini-toolbar, direct drag-to-move / corner-resize / double-click-to-edit text boxes, live `fx` KaTeX math nodes, stamps (`✓`, `✗`, circle, box, date), color-sampling whiteouts, clipboard/file image pasting, Page Organizer (reorder, rotate, insert sheets, extract subset PDF, send selection to Export Studio), and the full **Export Studio** (`pdf-lib` + pure-TS ISO 32000 encryption).
 - **Export Studio (PDF, Password Encryption, PNG/ZIP & Notes Backup):** Customize every export with Open & Owner passwords (`AES-256`, `AES-128`, `RC4-128`) and granular permission locks (printing, copying, modifying, annotating, forms, assembly); page range filters (`All`, `Current`, `Custom Range`, `Annotated`, `Study Sheets`, `PDF Pages`); `Original` / `A4` / `US Letter` sizing & orientation; individual layer toggles; paper look/theme bake-in; watermarks, headers/footers (`{title}`, `{date}`, `{page}`, `{total}`), and page numbers; quality/object-stream compression; metadata editing or privacy stripping; and annotated `.png`/`.zip` or `.folio-notes.json` backups.
@@ -19,11 +21,13 @@ Folio (**v2.0.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and 
 - **Smooth Cursor-Anchored Zoom & Low-RAM Rendering:** `Ctrl+Wheel` / trackpad pinch zoom uses a GPU `transform: scale()` preview anchored under the pointer (no React re-render or reflow per tick) and commits the exact layout ~110 ms after the gesture settles. Pages render through an opaque HiDPI canvas capped at ~8.5 MP, with high-zoom (`> 1.75x`) **viewport tile rendering** so VRAM stays bounded to roughly one screenful, adaptive neighbor pre-render, and WebP thumbnails.
 - **Memory Hygiene:** Only the active tab plus one recent tab keep a parsed PDF resident (LRU eviction), closing a tab frees its undo history, sidecar, and security report, PDF.js `doc.cleanup()` runs on tab switch and when returning to the Desk, the invisible text layer mounts only on the current, hovered, or searched page, and blur-backed overlays were replaced by plain translucent surfaces.
 - **Pre-Parse Security Quarantine Gate:** Every PDF is deep-scanned (`pdf_security.rs` natively, mirrored in `pdfSecurityScan.ts` for Web/PWA) **before** PDFium or PDF.js ever parses it. Detects JavaScript, `/Launch`, XFA, hex-obfuscated keywords, polyglot headers (PE/ELF/ZIP/RAR/shebang/PHP/HTML), hex-encoded and dangerous URIs (`javascript:`, `ms-msdt:`, `search-ms:`, `smb://`, quadruple-slash `file:` bypasses), embedded executable payloads (PE/ELF/Mach-O/LNK/CAB), bounded `/ObjStm` inflation, decompression bombs, filter-chain bombs, and nesting bombs. Clean and `caution` PDFs open instantly; `high`-risk PDFs pause at a quarantine screen offering **Close & Delete** or **Open Anyway (Safe View)**, which disables form/annotation rendering, high-zoom tiling, and background indexing. Context-scoped string checks keep false positives near zero on LaTeX, Word 365 MathML, and NotebookLM PDFs.
-- **OS-Sandboxed PDFium Worker (Windows \& Linux):** Native PDFium runs out-of-process in a sealed child of `folio.exe` (`--pdf-sandbox-worker`). On Windows: Restricted Token + Low Integrity + Win32 Job Object (no child processes, UI isolation, 1.5 GiB cap, kill-on-close) + ACG (`ProhibitDynamicCode`) + image-load hardening. On Linux: `PR_SET_NO_NEW_PRIVS`, `RLIMIT_AS`, and an x86_64 `seccomp-bpf` filter blocking network, exec, fork, ptrace, and filesystem mutation. The worker never receives a file path — PDFium reads bytes through a brokered pipe reader, and pages return as raw RGBA frames. A hostile PDF crashing PDFium only kills the sandbox child; `folio.exe` stays alive and respawns it. Symlink and post-import tamper (`mtime`) checks guard linked PDFs.
+- **OS-Sandboxed PDFium Worker (Windows & Linux):** Native PDFium runs out-of-process in a sealed child of `folio.exe` (`--pdf-sandbox-worker`). On Windows: Restricted Token + Low Integrity + Win32 Job Object (no child processes, UI isolation, 1.5 GiB cap, kill-on-close) + ACG (`ProhibitDynamicCode`) + image-load hardening. On Linux: `PR_SET_NO_NEW_PRIVS`, `RLIMIT_AS`, and an x86_64 `seccomp-bpf` filter blocking network, exec, fork, ptrace, and filesystem mutation. The worker never receives a file path — PDFium reads bytes through a brokered pipe reader, and pages return as raw RGBA frames. A hostile PDF crashing PDFium only kills the sandbox child; `folio.exe` stays alive and respawns it. Symlink and post-import tamper (`mtime`) checks guard linked PDFs.
 - **Sharp Zoom & Visible Scrollbars:** Warm-toned 10px scrollbars with a stable gutter stay clearly visible beside the desk and pages, and zooming never flashes blank thanks to double-buffered canvas swaps.
 - **Graceful Recovery From Missing/Corrupt PDFs:** If a document's stored binary is missing or unreadable, the page sheet shows an inline "Unable to load page" card with the reason, and the Contents sidebar and Page Organizer simply skip thumbnails — no unhandled errors or blank crashes.
 - **Open Straight From File Explorer & Security Hardening:** Register Folio as your default PDF app (or use *Open with*) and double-clicking a `.pdf` opens it directly in the reader instead of the library. A second double-click while Folio is already running forwards the file via a CSPRNG-authenticated localhost channel and focuses the window. The Tauri WebView enforces a strict Content Security Policy (no `'unsafe-eval'` or inline scripts), disables PDF.js `eval`/XFA evaluation, rejects Windows UNC/network paths, uses one-time opaque launch handles instead of arbitrary file path reads, and bounds image/file memory budgets (`250 MB` / `16 MP`).
-- **Consistent Auto-Hiding Bottom Toolbars:** Both the Study and Edit floating toolbars share one unified desktop baseline (`16px` from bottom) alongside the zoom pill and auto-hide cleanly until hovering near the bottom edge (toggleable in Settings).
+- **Consistent Bottom Toolbars:** The Study and Edit floating toolbars share one unified desktop baseline (`16px` from bottom) alongside the zoom pill and are centered over the PDF canvas pane (not the window), so they stay aligned when side drawers open. They are **always visible by default**; enable **Auto-hide bottom toolbars** in Settings to reveal them only when hovering near the bottom edge.
+- **Adaptive Ink Across Themes:** Default black/blue pen strokes carry an `inkRole` and are re-tinted for legibility on dark themes and *Smart Dark* paper, while explicit color choices are preserved; thumbnails follow the active paper look.
+- **Native-Feeling Window Chrome:** Custom Windows caption buttons are hidden on macOS so the system traffic lights are used instead.
 - **Readable In Every Theme:** The Font and Size pickers are theme-matched custom menus, and native dropdowns now follow each theme's light/dark `color-scheme`, so text keeps strong contrast across all 10 palettes.
 - **10,000+ Page Virtualized Reading:** Continuous scroll mounts only the ~5–9 pages near the viewport (`O(log N)` prefix-sum layout), serves large PDFs to PDF.js through byte-range reads from Rust instead of loading whole files into the WebView, and keeps your exact page when zooming or resizing.
 - **SQLite Workspace Storage & Backups:** Desktop data lives in a WAL `workspace.db` (library, settings, per-page annotation deltas, content-addressed assets) with atomic sidecar writes, zero-copy linking of local PDFs (or optional copy-into-Folio), OPFS chunked storage on web, and full-workspace `.zip` backup / restore plus duplicate pruning in **Settings → Library, Storage & Backup**.
@@ -37,25 +41,42 @@ Folio (**v2.0.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and 
 
 ## Keyboard Shortcuts
 
+Press `?` anywhere in the app to open the in-app **Keyboard Shortcuts** sheet (`ShortcutsModal`, generated from `src/lib/shortcuts.ts`). On macOS, use `Cmd` in place of `Ctrl`.
+
 | Shortcut | Action |
 |---|---|
-| `Ctrl+K` / `Cmd+K` | Open / close Command Palette |
-| `Ctrl+Shift+F` | Cross-lecture search |
-| `/` | Contextual search (all docs on Desk, active doc in Reader) |
-| `Ctrl+,` / `Cmd+,` | Open / close Settings |
-| `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | Undo / Redo (workspace edits) |
-| `V` | Switch to **Select** tool (Study / Edit mode) |
-| `1` – `4` | Switch Study ink/eraser tool (`Fine`, `Coral`, `Highlighter`, `Eraser`) |
-| `J` / `K` | Next / Previous page |
-| `S` | Toggle Engineering Scratchpad (switches to Study mode if in Read) |
-| `I` | Insert blank solution page below current page |
-| `Z` | Toggle Book Zen Mode (Read mode) |
+| `Ctrl+K` | Open / close Command Palette |
+| `Ctrl+O` | Open PDF or EPUB file |
+| `Ctrl+W` / `Ctrl+Tab` / `Ctrl+Shift+Tab` | Close tab / next tab / previous tab |
+| `Ctrl+,` | Open / close Settings |
+| `F11` | Toggle fullscreen & Zen mode |
+| `?` | Show keyboard shortcuts |
+| `Ctrl+F` / `/` | Search in document (or library on the Desk) |
+| `Ctrl+Shift+F` | Cross-lecture search across all files |
+| `Ctrl+G` / `Ctrl+Shift+N` | Jump to page / chapter |
+| `J` / `K` | Next / previous page or chapter |
+| `PageDown` / `PageUp`, `Space` / `Shift+Space` | Scroll or turn a screen / page |
+| `Home` / `End` | First / last page (chapter in EPUB) |
+| `Ctrl+B` / `F4` | Toggle Contents & Thumbnails sidebar |
+| `B` / `Ctrl+Shift+D` | Toggle bookmark on current page / chapter |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset (EPUB: font size) |
+| `Ctrl+1` / `2` / `3` | Single / Continuous / Spread layout |
+| `Ctrl+]` / `Ctrl+[` | Rotate current PDF page CW / CCW |
+| `Ctrl+L` / `Z` | Toggle Book Zen mode |
+| `Ctrl+P` / `Ctrl+E` | Export Studio (EPUB: Print) |
+| `S` | Toggle Notes & Scratchpad drawer |
+| `I` | Insert grid solution page below current page |
+| `Ctrl+Shift+X` | Toggle **Region Screenshot** mode |
+| `1` – `4` | Study: fine pen / coral / highlighter / blue pen |
+| `E` | Eraser (Study & Edit) |
+| `T` / `M` / `P` | Edit: Text / Math / Pen tool |
+| `V` | Switch to **Select** tool |
 | `Alt+Drag` | Pin a cropped **Formula Peek** floating card |
-| `Ctrl+Shift+X` / `Cmd+Shift+X` | Toggle **Region Screenshot** mode (drag a box on any page) |
-| `Arrow Keys` / `Shift+Arrow Keys` | Nudge selected canvas element (`2px` / `10px`) |
-| `Ctrl+D` / `Cmd+D` | Duplicate selected canvas element |
-| `Delete` / `Backspace` | Delete selected canvas element |
-| `Escape` | Close popovers/modals, discard empty text draft, clear selection |
+| `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | Undo / Redo |
+| `Ctrl+D` | Duplicate selected element (or bookmark if none) |
+| `Delete` / `Backspace` | Delete selected element |
+| `Arrow Keys` / `Shift+Arrow Keys` | Nudge selected element (`2px` / `10px`); turn EPUB pages (RTL-aware) |
+| `Escape` | Close overlay, cancel tool, or deselect |
 
 ---
 
@@ -135,6 +156,25 @@ bun run tauri android build -- --apk
 ---
 
 ## Release Notes
+
+### Unreleased
+
+**Changed (UI/UX overhaul)**
+- De-boxed nested card-in-card borders across the Desk, Reader, toolbars, Settings, OCR Model Manager, Export Studio, Page Organizer, and modals; raised desktop UI text to a `13–15px` baseline.
+- New shared `ModalShell` (native `<dialog>`, focus management, `Esc`, reduced motion) used by Shortcuts, Search, Command Palette, Appearance Studio, and other modals; new `?` **Keyboard Shortcuts** sheet driven by `src/lib/shortcuts.ts`.
+- All 10 themes recalibrated to WCAG 2.2 AA text contrast with a new `onAccent` token; `controlRadius` / `pillRadius` keep tabs, pills, and toolbars subtly chamfered (`3px`) in *Strict Architectural* mode; cooler *Smart Dark* paper filter.
+- Study / Edit floating toolbars are centered over the PDF canvas pane; **Auto-hide bottom toolbars now defaults to off**.
+- Contents sidebar is an overlay drawer below `1024px`; opening a side drawer on `<= 1440px` collapses the opposite one. Default scratchpad split is `60%`.
+- Selection popover replaces the *Look Up* stub with **Copy**, **Note**, and **Find**.
+- Adaptive cross-theme ink (`inkRole`), theme-aware thumbnails, and stroke-size scaling.
+- Custom caption buttons are hidden on macOS; `user-scalable=no` removed from the viewport meta; *Atkinson Hyperlegible* added as an accessible reading font.
+- Edit-mode page-sheet overlays split into `src/components/pageSheet/` (`EditableTextBox`, `EditableImageBox`, `EditableWhiteoutBox`, `EditableStampItem`, `MathNodeOverlay`).
+
+**Security & Reliability**
+- Safe View now propagates `safeMode` to native `pdf_native_doc_info`; the in-process PDFium fallback refuses to parse (not just render) high-risk PDFs and remembers blocked documents until they are closed.
+- Windows sandbox records the reason when the AppContainer worker falls back to the Low-IL Restricted Token worker, shown in the sandbox mitigations list.
+- Large PDFs that exceed the pre-parse scan budget now surface a `Partial Pre-Parse Scan` warning (risk level `caution`) instead of silently reporting `safe`.
+- Temporary canvases used by EPUB covers, MixTeX / text OCR preprocessing, and region screenshots are always released (`width = height = 0`) even on errors.
 
 ### v2.0.0
 
@@ -280,23 +320,26 @@ bun run tauri android build -- --apk
 │   ├── audit-paths.ts    # Hardcoded local-path portability guard
 │   └── generate-icons.ts # App icon & PWA PNG generator
 ├── src/
-│   ├── components/       # ReadingDesk, ReaderWorkspace, TopBar, WindowControls, PdfViewport,
-│   │                     # PdfPageSheet, InkCanvas, NoteOverlay, FormulaPeekCard, EditToolbar,
-│   │                     # StudyToolbar, EditToolbar, FloatingBottomTray, TextMiniToolbar, TextStyleControls,
-│   │                     # MobileBottomBar, ScratchpadDrawer, TocSidebar, PageOrganizerModal, ExportOptionsModal, etc.
+│   ├── components/       # ReadingDesk, ReaderWorkspace, TopBar, WindowControls, PdfViewport, EpubViewport,
+│   │                     # PdfPageSheet, InkCanvas, NoteOverlay, FormulaPeekCard, StudyToolbar, EditToolbar,
+│   │                     # FloatingBottomTray, TextMiniToolbar, TextStyleControls, MobileBottomBar,
+│   │                     # ScratchpadDrawer, TocSidebar, ModalShell, ShortcutsModal, PageOrganizerModal,
+│   │                     # ExportOptionsModal, etc.
+│   │   └── pageSheet/    # Editable text / image / whiteout / stamp boxes & KaTeX math node overlays
 │   ├── hooks/            # useKeyboardShortcuts (global shortcuts & canvas nudging)
-│   ├── lib/              # pdfEngine, pdfExporter, pdfScreenshot, pdfEncrypt, zipBuilder, searchEngine, storage,
-│   │                     # fileBridge, fingerprint, textFonts, themes, mathRender, platform, samplePdfs
+│   ├── lib/              # pdfEngine, pdfNativeEngine, epubEngine, pdfExporter, pdfScreenshot, pdfEncrypt,
+│   │                     # zipBuilder, searchEngine, storage, fileBridge, fingerprint, textFonts, themes,
+│   │                     # shortcuts, mathRender, platform, samplePdfs
 │   ├── store/            # Zustand workspace, undo/redo history & preferences store
 │   ├── styles/           # Tailwind v4, KaTeX, tactile stationery CSS tokens & paper templates
 │   └── types/            # TypeScript schema for sidecars, fonts & preferences
 ├── src-tauri/
-│   ├── src/              # Tauri v2 backend (lib.rs, pdf_native.rs, pdf_sandbox.rs, pdf_security.rs,
+│   ├── src/              # Tauri v2 backend (lib.rs, pdf_native.rs, pdf_sandbox.rs, pdf_security.rs, epub_native.rs,
 │   │                     # pdf_store.rs, search_index.rs, simd_pixels.rs, workspace_db.rs,
 │   │                     # ocr_models.rs, ocr_engine.rs, ocr_text.rs)
 │   ├── Cargo.toml        # Rust crate config (rusqlite bundled, tauri plugins)
 │   └── tauri.conf.json   # Tauri v2 cross-platform app & bundle config
-├── tests/                # Unit test suites (bun test: security, encryption, exporter, toolbar, store, search, storage, fonts, math XSS)
+├── tests/                # Unit test suites (bun test: security, encryption, exporter, toolbar, shortcuts, themes, store, search, storage, fonts, math XSS)
 ├── index.html            # PWA metadata & Google Fonts stylesheet
 └── vite.config.ts        # Vite + Tailwind v4 + Workbox PWA configuration
 ```

@@ -175,10 +175,11 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
     <button
       key={key}
       type="button"
+      role="menuitem"
       disabled={opts?.disabled}
       onClick={onClick}
-      className="w-full px-3 py-1.5 text-left text-xs flex items-center justify-between gap-2 hover:bg-black/5 disabled:opacity-35 cursor-pointer"
-      style={opts?.danger ? { color: 'var(--ink-coral)' } : undefined}
+      className="folio-menu-item w-full px-3 py-1.5 text-left text-xs flex items-center justify-between gap-2 disabled:opacity-35 cursor-pointer"
+      style={opts?.danger ? { color: 'var(--status-danger)' } : undefined}
     >
       <span className="flex items-center gap-2 min-w-0 truncate">
         {icon}
@@ -267,7 +268,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
           'Search in Document',
           <Search size={13} />,
           () => {
-            openSearch(false);
+            openSearch(false, menu.text.trim().slice(0, 80));
             onClose();
           }
         )}
@@ -441,7 +442,13 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
                     return;
                   }
                   ctx.drawImage(img, 0, 0);
-                  const prepared = preparePageTextImagePayload(c, 1280);
+                  let prepared;
+                  try {
+                    prepared = preparePageTextImagePayload(c, 1280);
+                  } finally {
+                    c.width = 0;
+                    c.height = 0;
+                  }
                   void recognizePageText({
                     prepared,
                     modelId: preferences.activeTextOcrModelId ?? 'ppocr-en-lite',
@@ -561,6 +568,8 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
                   .renderPageToCanvas(docHash, pageNum, offscreen, 1280, menu.entry.rotation)
                   .then(() => {
                     const prepared = preparePageTextImagePayload(offscreen, 1280);
+                    offscreen.width = 0;
+                    offscreen.height = 0;
                     return recognizePageText({
                       prepared,
                       modelId: preferences.activeTextOcrModelId ?? 'ppocr-en-lite',
@@ -598,6 +607,10 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
                   .catch((err) => {
                     showToast(err instanceof Error ? err.message : 'Page OCR failed');
                     setBusyAction(null);
+                  })
+                  .finally(() => {
+                    offscreen.width = 0;
+                    offscreen.height = 0;
                   });
               },
               { disabled: busyAction !== null }
@@ -664,7 +677,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
           );
           onClose();
         })}
-        {itemBtn('insert-sheet', 'Insert Scratchpad Page Below', <FilePlus2 size={13} />, () => {
+        {itemBtn('insert-sheet', 'Insert Study Sheet Below', <FilePlus2 size={13} />, () => {
           insertScratchPage(docHash, menu.pdfPageIndex);
           onClose();
         })}
@@ -705,14 +718,14 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
   return (
     <div
       ref={menuRef}
+      role="menu"
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.preventDefault()}
-      className="fixed z-50 w-56 max-h-[75vh] overflow-y-auto py-1.5 border select-none"
+      className="fixed z-50 w-56 max-h-[75vh] overflow-y-auto py-1.5 border folio-radius-ui select-none"
       style={{
         left: Math.max(8, left),
-        top: Math.max(8, top),
-        borderRadius: '8px',
+        top: Math.max(8, Math.min(top, window.innerHeight - 440)),
         backgroundColor: 'var(--bg-chrome)',
         borderColor: 'var(--border-subtle)',
         color: 'var(--text-ink)',

@@ -1826,6 +1826,20 @@ fn build_report(input: ScanReportInput) -> PdfSecurityReport {
             c,
         );
     }
+    if scanned_bytes < total_bytes {
+        let scanned_mb = scanned_bytes as f64 / (1024.0 * 1024.0);
+        let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
+        push(
+            "partial_scan",
+            "warning",
+            "Partial Pre-Parse Scan (Large File)",
+            &format!(
+                "Scanned the first {:.1} MB of {:.1} MB (plus header and tail probes). Content in the middle section was not statically inspected.",
+                scanned_mb, total_mb
+            ),
+            1,
+        );
+    }
     if let Some(&c) = counts.get("external_uri") {
         push(
             "external_uri",
@@ -2721,5 +2735,49 @@ mod tests {
         assert!(evil_report.findings.iter().any(|f| f.code == "external_uri"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_report_warns_on_partial_scan_without_high_risk() {
+        let partial = build_report(ScanReportInput {
+            counts: HashMap::new(),
+            pdf_version: Some("1.7".to_string()),
+            polyglot_reason: None,
+            has_eof: true,
+            leading_bytes: 0,
+            trailing_bytes: 0,
+            trailing_exec_reason: None,
+            obfuscated_names: 0,
+            risky_ext_hits: 0,
+            unc_hits: 0,
+            scanned_bytes: 128 * 1024 * 1024,
+            total_bytes: 200 * 1024 * 1024,
+            elapsed_ms: 12,
+        });
+        assert_eq!(partial.risk_level, "caution");
+        let finding = partial
+            .findings
+            .iter()
+            .find(|f| f.code == "partial_scan")
+            .expect("partial_scan finding expected");
+        assert_eq!(finding.severity, "warning");
+
+        let full = build_report(ScanReportInput {
+            counts: HashMap::new(),
+            pdf_version: Some("1.7".to_string()),
+            polyglot_reason: None,
+            has_eof: true,
+            leading_bytes: 0,
+            trailing_bytes: 0,
+            trailing_exec_reason: None,
+            obfuscated_names: 0,
+            risky_ext_hits: 0,
+            unc_hits: 0,
+            scanned_bytes: 1024,
+            total_bytes: 1024,
+            elapsed_ms: 1,
+        });
+        assert_eq!(full.risk_level, "safe");
+        assert!(!full.findings.iter().any(|f| f.code == "partial_scan"));
     }
 }

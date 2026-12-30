@@ -1,5 +1,5 @@
 import React from 'react';
-import { Sigma, Trash2 } from 'lucide-react';
+import { Pencil, Sigma, Trash2 } from 'lucide-react';
 import type { TextBoxItem } from '@/types/folio';
 import { TextStyleControls } from '@/components/TextStyleControls';
 
@@ -7,6 +7,7 @@ interface TextMiniToolbarProps {
   textBox: TextBoxItem;
   pageWidthPx?: number;
   onChange: (patch: Partial<TextBoxItem>) => void;
+  onEdit?: () => void;
   onConvertToMath: () => void;
   onDelete: () => void;
 }
@@ -15,15 +16,16 @@ export const TextMiniToolbar: React.FC<TextMiniToolbarProps> = ({
   textBox,
   pageWidthPx = 800,
   onChange,
+  onEdit,
   onConvertToMath,
   onDelete,
 }) => {
-  // Clamp horizontally inside page bounds so toolbar never clips off left or right edge
-  const toolbarWidthPx = 340;
+  const maxWidth = Math.max(220, pageWidthPx - 16);
+  const estToolbarW = Math.min(360, maxWidth);
   const anchorLeftPx = textBox.x * pageWidthPx;
-  const maxShiftLeft = Math.max(0, anchorLeftPx + toolbarWidthPx - (pageWidthPx - 8));
-  const clampedOffsetPx = -Math.min(anchorLeftPx - 8, maxShiftLeft);
-  const flipBelow = textBox.y < 0.08;
+  const maxShiftLeft = Math.max(0, anchorLeftPx + estToolbarW - (pageWidthPx - 8));
+  const clampedOffsetPx = -Math.min(Math.max(0, anchorLeftPx - 8), maxShiftLeft);
+  const flipBelow = textBox.y < 0.09;
 
   return (
     <div
@@ -34,11 +36,12 @@ export const TextMiniToolbar: React.FC<TextMiniToolbarProps> = ({
       }}
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
-      className={`absolute z-40 flex items-center gap-1 px-2 py-1 border folio-tray-shadow folio-radius-ui whitespace-nowrap ${
-        flipBelow ? 'top-full mt-1.5' : '-top-10'
+      className={`absolute z-40 flex items-center gap-1 px-2 py-1 border folio-tray-shadow folio-radius-control overflow-x-auto no-scrollbar ${
+        flipBelow ? 'top-full mt-2' : '-top-11'
       }`}
       style={{
         left: `${clampedOffsetPx}px`,
+        maxWidth: `${maxWidth}px`,
         backgroundColor: 'var(--bg-surface)',
         borderColor: 'var(--border-subtle)',
         color: 'var(--text-ink)',
@@ -53,30 +56,44 @@ export const TextMiniToolbar: React.FC<TextMiniToolbarProps> = ({
       />
 
       <div
-        className="w-[1px] h-4 mx-0.5"
+        className="w-[1px] h-4 mx-0.5 shrink-0"
         style={{ backgroundColor: 'var(--divider-hairline)' }}
       />
 
-      {/* Convert to KaTeX Math */}
+      {onEdit && (
+        <button
+          type="button"
+          onClick={onEdit}
+          aria-label="Edit text"
+          className="folio-hover h-7 w-7 flex items-center justify-center folio-radius-control cursor-pointer shrink-0"
+          style={{ color: 'var(--text-muted)' }}
+          title="Edit text"
+        >
+          <Pencil size={12.5} />
+        </button>
+      )}
+
       <button
         type="button"
         onClick={onConvertToMath}
-        className="h-6 px-1.5 flex items-center gap-1 text-[11px] font-medium folio-radius-ui hover:bg-black/5 cursor-pointer"
+        aria-label="Convert text to math formula"
+        className="folio-hover h-7 px-1.5 flex items-center gap-1 text-xs font-medium folio-radius-control cursor-pointer shrink-0"
         style={{ color: 'var(--accent)' }}
         title="Convert to KaTeX Math"
       >
-        <Sigma size={12} />
+        <Sigma size={12.5} />
         <span>fx</span>
       </button>
 
       <button
         type="button"
         onClick={onDelete}
-        className="w-6 h-6 flex items-center justify-center folio-radius-ui hover:bg-black/5 cursor-pointer"
-        style={{ color: 'var(--ink-coral)' }}
+        aria-label="Delete text box"
+        className="folio-hover h-7 w-7 flex items-center justify-center folio-radius-control cursor-pointer shrink-0"
+        style={{ color: 'var(--status-danger)' }}
         title="Delete text box"
       >
-        <Trash2 size={12} />
+        <Trash2 size={13} />
       </button>
     </div>
   );

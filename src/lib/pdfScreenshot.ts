@@ -153,10 +153,20 @@ export async function capturePageRegionScreenshot(params: {
     cropCanvas.toBlob((b) => resolve(b), mimeType, quality)
   );
   if (!blob) {
+    cropCanvas.width = 0;
+    cropCanvas.height = 0;
     throw new Error(`Failed encoding screenshot as ${format.toUpperCase()}.`);
   }
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  const dataUrl = cropCanvas.toDataURL(mimeType, quality);
+  let bytes: Uint8Array;
+  let dataUrl: string;
+  try {
+    bytes = new Uint8Array(await blob.arrayBuffer());
+    dataUrl = cropCanvas.toDataURL(mimeType, quality);
+  } catch (err) {
+    cropCanvas.width = 0;
+    cropCanvas.height = 0;
+    throw err;
+  }
 
   return {
     blob,

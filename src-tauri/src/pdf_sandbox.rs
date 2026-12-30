@@ -1815,23 +1815,31 @@ impl SandboxClient {
         {
             // Attempt Zero-Capability AppContainer first (blocks network + %USERPROFILE% reads).
             // If exe/lib resides in a dev directory lacking ALL APPLICATION PACKAGES read ACL,
-            // fall back cleanly to the hardened Low-IL Restricted Token worker.
-            if let Ok(spawned) = win_os::spawn_appcontainer_worker(&self.exe_path, &self.lib_path) {
-                self.proc = Some(spawned);
-                if let Ok(reply) = self.call_raw_inner(CMD_PING, &[]) {
-                    if let Ok(parsed) = serde_json::from_slice::<PingReply>(&reply) {
-                        let mut details = vec![
-                            "Zero-Capability AppContainer (No Network / No User-File Reads)"
-                                .to_string(),
-                        ];
-                        details.extend(parsed.details);
-                        self.mode = "os-sandbox-appcontainer".to_string();
-                        self.mitigations = details;
-                        return Ok(());
-                    }
+            // fall back cleanly to the hardened Low-IL Restricted Token worker and record why.
+            let ac_err: Option<String> = match win_os::spawn_appcontainer_worker(&self.exe_path, &self.lib_path) {
+                Ok(spawned) => {
+                    self.proc = Some(spawned);
+                    let err_msg = match self.call_raw_inner(CMD_PING, &[]) {
+                        Ok(reply) => match serde_json::from_slice::<PingReply>(&reply) {
+                            Ok(parsed) => {
+                                let mut details = vec![
+                                    "Zero-Capability AppContainer (No Network / No User-File Reads)"
+                                        .to_string(),
+                                ];
+                                details.extend(parsed.details);
+                                self.mode = "os-sandbox-appcontainer".to_string();
+                                self.mitigations = details;
+                                return Ok(());
+                            }
+                            Err(e) => format!("AppContainer handshake parse failed: {}", e),
+                        },
+                        Err(e) => format!("AppContainer handshake failed: {}", e),
+                    };
+                    self.proc = None;
+                    Some(err_msg)
                 }
-                self.proc = None;
-            }
+                Err(e) => Some(e),
+            };
             let spawned = win_os::spawn_low_il_worker(&self.exe_path, &self.lib_path)?;
             self.proc = Some(spawned);
             let reply = self.call_raw(CMD_PING, &[], None)?;
@@ -1841,6 +1849,9 @@ impl SandboxClient {
                 "Restricted Token (DISABLE_MAX_PRIVILEGE)".to_string(),
                 "Low Integrity Level (S-1-16-4096, No-Write-Up)".to_string(),
             ];
+            if let Some(reason) = ac_err {
+                details.push(format!("AppContainer fallback: {}", reason));
+            }
             details.extend(parsed.details);
             self.mode = "os-sandbox-low-il".to_string();
             self.mitigations = details;

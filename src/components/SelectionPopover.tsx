@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { BookOpenCheck, StickyNote, X } from 'lucide-react';
+import { Check, Copy, Search, StickyNote, X } from 'lucide-react';
+import { useFolioStore } from '@/store/useFolioStore';
 
 interface SelectionPopoverProps {
   x: number;
@@ -10,16 +11,6 @@ interface SelectionPopoverProps {
   onClose: () => void;
 }
 
-const MINI_GLOSSARY: Record<string, string> = {
-  eigenvalue: 'A scalar λ such that Av = λv for some nonzero eigenvector v.',
-  eigenvalues: 'Scalars λ satisfying det(A − λI) = 0 for a square matrix A.',
-  recurrence: 'An equation defining a sequence or value recursively in terms of smaller subproblems.',
-  typography: 'The art and technique of arranging type to make written language legible and calm.',
-  substructure: 'Property where an optimal solution contains optimal solutions to its subproblems.',
-  washi: 'Traditional Japanese handmade paper prized for warm fibers and durability.',
-  marginalia: 'Notes, underlines, and reflections written in the margins of a book or manuscript.',
-};
-
 export const SelectionPopover: React.FC<SelectionPopoverProps> = ({
   x,
   y,
@@ -28,110 +19,128 @@ export const SelectionPopover: React.FC<SelectionPopoverProps> = ({
   onAddNote,
   onClose,
 }) => {
-  const [lookupResult, setLookupResult] = useState<string | null>(null);
+  const openSearch = useFolioStore((s) => s.openSearch);
+  const showToast = useFolioStore((s) => s.showToast);
+  const [copied, setCopied] = useState(false);
 
-  const handleLookup = () => {
-    const firstWord = selectedText
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9]/g, '');
-    const match = MINI_GLOSSARY[firstWord];
-    if (match) {
-      setLookupResult(match);
-    } else {
-      setLookupResult(
-        `"${selectedText.slice(0, 64)}${selectedText.length > 64 ? '…' : ''}" — ${selectedText.trim().split(/\s+/).length} words selected in document.`
-      );
+  const clampedX =
+    typeof window !== 'undefined'
+      ? Math.max(150, Math.min(x, window.innerWidth - 150))
+      : x;
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(selectedText);
+      setCopied(true);
+      showToast('Copied selected text');
+      setTimeout(() => onClose(), 220);
+    } catch {
+      showToast('Clipboard access unavailable');
     }
+  };
+
+  const handleSearchInDoc = () => {
+    const q = selectedText.trim().slice(0, 80);
+    openSearch(false, q);
+    onClose();
   };
 
   return (
     <div
       className="fixed z-50 -translate-x-1/2 -translate-y-full pb-2"
-      style={{ left: x, top: Math.max(54, y) }}
+      style={{ left: clampedX, top: Math.max(58, y) }}
       onMouseDown={(e) => e.stopPropagation()}
     >
       <div
-        className="flex flex-col gap-1.5 p-1.5 border folio-tray-shadow folio-radius-ui"
+        role="toolbar"
+        aria-label="Selection actions"
+        className="flex items-center gap-0.5 p-1 border folio-tray-shadow folio-radius-control"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',
           color: 'var(--text-ink)',
         }}
       >
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => onHighlight('amber')}
-            className="w-7 h-7 flex items-center justify-center folio-radius-ui hover:bg-black/5 cursor-pointer"
-            title="Amber Highlight"
-            aria-label="Amber Highlight"
-          >
-            <span
-              className="w-3.5 h-3.5 rounded-full border border-black/15"
-              style={{ backgroundColor: '#F3C86A' }}
-            />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onHighlight('coral')}
-            className="w-7 h-7 flex items-center justify-center folio-radius-ui hover:bg-black/5 cursor-pointer"
-            title="Coral Highlight"
-            aria-label="Coral Highlight"
-          >
-            <span
-              className="w-3.5 h-3.5 rounded-full border border-black/15"
-              style={{ backgroundColor: '#E07A5F' }}
-            />
-          </button>
-
-          <div
-            className="w-[1px] h-4 mx-0.5"
-            style={{ backgroundColor: 'var(--divider-hairline)' }}
-          />
-
-          <button
-            type="button"
-            onClick={onAddNote}
-            className="h-7 px-2 flex items-center gap-1 text-xs folio-radius-ui hover:bg-black/5 cursor-pointer"
-            title="Add margin note"
-          >
-            <StickyNote size={13} />
-            <span>Note</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleLookup}
-            className="h-7 px-2 flex items-center gap-1 text-xs folio-radius-ui hover:bg-black/5 cursor-pointer"
-            title="Look up / Define"
-          >
-            <BookOpenCheck size={13} />
-            <span>Look Up</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onClose}
-            className="w-6 h-7 flex items-center justify-center folio-radius-ui opacity-60 hover:opacity-100 cursor-pointer"
-            aria-label="Dismiss"
-          >
-            <X size={12} />
-          </button>
-        </div>
-
-        {lookupResult && (
-          <div
-            className="max-w-[280px] px-2.5 py-2 text-[11px] leading-relaxed border-t"
+        <button
+          type="button"
+          onClick={() => onHighlight('amber')}
+          className="folio-hover w-7 h-7 flex items-center justify-center folio-radius-control cursor-pointer"
+          title="Amber Highlight"
+          aria-label="Highlight in amber"
+        >
+          <span
+            className="w-3.5 h-3.5 rounded-full border"
             style={{
-              borderColor: 'var(--divider-hairline)',
-              color: 'var(--text-muted)',
+              backgroundColor: '#F3C86A',
+              borderColor: 'color-mix(in srgb, var(--text-ink) 20%, transparent)',
             }}
-          >
-            {lookupResult}
-          </div>
-        )}
+          />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onHighlight('coral')}
+          className="folio-hover w-7 h-7 flex items-center justify-center folio-radius-control cursor-pointer"
+          title="Coral Highlight"
+          aria-label="Highlight in coral"
+        >
+          <span
+            className="w-3.5 h-3.5 rounded-full border"
+            style={{
+              backgroundColor: '#E07A5F',
+              borderColor: 'color-mix(in srgb, var(--text-ink) 20%, transparent)',
+            }}
+          />
+        </button>
+
+        <div
+          className="w-[1px] h-4 mx-0.5"
+          style={{ backgroundColor: 'var(--divider-hairline)' }}
+        />
+
+        <button
+          type="button"
+          onClick={() => void handleCopy()}
+          className="folio-hover h-7 px-2 flex items-center gap-1 text-xs font-medium folio-radius-control cursor-pointer"
+          title="Copy selected text"
+        >
+          {copied ? (
+            <Check size={13} style={{ color: 'var(--status-success)' }} />
+          ) : (
+            <Copy size={13} />
+          )}
+          <span>{copied ? 'Copied' : 'Copy'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onAddNote}
+          className="folio-hover h-7 px-2 flex items-center gap-1 text-xs folio-radius-control cursor-pointer"
+          title="Add margin note"
+        >
+          <StickyNote size={13} />
+          <span>Note</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={handleSearchInDoc}
+          className="folio-hover h-7 px-2 flex items-center gap-1 text-xs folio-radius-control cursor-pointer"
+          title="Search this phrase in document"
+        >
+          <Search size={13} />
+          <span>Find</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onClose}
+          className="folio-hover w-7 h-7 flex items-center justify-center folio-radius-control cursor-pointer"
+          style={{ color: 'var(--text-muted)' }}
+          aria-label="Dismiss selection toolbar"
+        >
+          <X size={12.5} />
+        </button>
       </div>
     </div>
   );

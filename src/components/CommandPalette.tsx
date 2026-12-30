@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Command, X } from 'lucide-react';
 import { FOLIO_THEMES } from '@/lib/themes';
 import { useFolioStore } from '@/store/useFolioStore';
+import { ModalShell } from '@/components/ModalShell';
 
 interface CommandPaletteProps {
   onInsertPageBelow: () => void;
@@ -19,6 +20,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const goToDesk = useFolioStore((s) => s.goToDesk);
   const setMode = useFolioStore((s) => s.setMode);
   const setScreen = useFolioStore((s) => s.setScreen);
+  const setAppearanceStudioOpen = useFolioStore((s) => s.setAppearanceStudioOpen);
   const scratchpadOpen = useFolioStore((s) => s.scratchpadOpen);
   const setScratchpadOpen = useFolioStore((s) => s.setScratchpadOpen);
   const updatePreference = useFolioStore((s) => s.updatePreference);
@@ -28,6 +30,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const openSearch = useFolioStore((s) => s.openSearch);
 
   const [query, setQuery] = useState('');
+  const [activeIdx, setActiveIdx] = useState(0);
 
   const actions = useMemo(() => {
     const items: { id: string; group: string; label: string; run: () => void }[] = [
@@ -44,6 +47,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         run: () => openSearch(true),
       },
       {
+        id: 'appearance',
+        group: 'Navigation',
+        label: 'Open Appearance Studio…',
+        run: () => setAppearanceStudioOpen(true),
+      },
+      {
         id: 'settings',
         group: 'Navigation',
         label: 'Open Settings (Ctrl+,)',
@@ -52,7 +61,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: 'ocr-models',
         group: 'Navigation',
-        label: 'Manage OCR & Formula Models (MixTeX)',
+        label: 'Manage OCR & Formula Models',
         run: () => setScreen('ocr-models'),
       },
     ];
@@ -66,14 +75,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             id: 'toggle-scratchpad',
             group: 'Workspace',
             label: scratchpadOpen
-              ? 'Close Notes & Highlights (s)'
-              : 'Open Notes & Highlights (s)',
+              ? 'Close Notes & Highlights (S)'
+              : 'Open Notes & Highlights (S)',
             run: () => setScratchpadOpen(!scratchpadOpen),
           },
           {
             id: 'zen',
             group: 'Workspace',
-            label: bookZenMode ? 'Exit Book Zen Mode (z)' : 'Enter Book Zen Mode (z)',
+            label: bookZenMode ? 'Exit Book Zen Mode (Z)' : 'Enter Book Zen Mode (Z)',
             run: () => {
               setMode('read');
               setBookZenMode(!bookZenMode);
@@ -103,7 +112,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           {
             id: 'toggle-scratchpad',
             group: 'Workspace',
-            label: scratchpadOpen ? 'Close Scratchpad (s)' : 'Open Pull-Out Scratchpad (s)',
+            label: scratchpadOpen ? 'Close Scratchpad (S)' : 'Open Scratchpad (S)',
             run: () => {
               setMode('study');
               setScratchpadOpen(!scratchpadOpen);
@@ -112,13 +121,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           {
             id: 'insert-page',
             group: 'Workspace',
-            label: 'Insert Grid Solution Page Below (i)',
+            label: 'Insert Study Sheet Below (I)',
             run: () => onInsertPageBelow(),
           },
           {
             id: 'zen',
             group: 'Workspace',
-            label: bookZenMode ? 'Exit Book Zen Mode (z)' : 'Enter Book Zen Mode (z)',
+            label: bookZenMode ? 'Exit Book Zen Mode (Z)' : 'Enter Book Zen Mode (Z)',
             run: () => {
               setMode('read');
               setBookZenMode(!bookZenMode);
@@ -163,6 +172,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     openDocument,
     openSearch,
     scratchpadOpen,
+    setAppearanceStudioOpen,
     setBookZenMode,
     setMode,
     setScratchpadOpen,
@@ -178,71 +188,92 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     );
   }, [actions, query]);
 
-  if (!open) return null;
+  useEffect(() => {
+    setActiveIdx(0);
+  }, [query, open]);
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-start justify-center pt-16 px-4 bg-black/35"
-      onClick={() => setOpen(false)}
+    <ModalShell
+      open={open}
+      onClose={() => setOpen(false)}
+      ariaLabel="Command palette"
+      align="top"
+      maxWidthClass="max-w-lg"
     >
       <div
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg border folio-tray-shadow folio-radius-ui overflow-hidden"
-        style={{
-          backgroundColor: 'var(--bg-surface)',
-          borderColor: 'var(--border-subtle)',
-          color: 'var(--text-ink)',
-        }}
+        className="px-4 py-3 flex items-center gap-2.5 border-b shrink-0"
+        style={{ borderColor: 'var(--divider-hairline)' }}
       >
-        <div
-          className="px-3.5 py-2.5 flex items-center gap-2 border-b"
-          style={{ borderColor: 'var(--divider-hairline)' }}
+        <Command size={15} style={{ color: 'var(--accent)' }} />
+        <input
+          autoFocus
+          type="text"
+          value={query}
+          aria-label="Command filter"
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowDown' && filtered.length > 0) {
+              e.preventDefault();
+              setActiveIdx((i) => (i + 1) % filtered.length);
+            } else if (e.key === 'ArrowUp' && filtered.length > 0) {
+              e.preventDefault();
+              setActiveIdx((i) => (i - 1 + filtered.length) % filtered.length);
+            } else if (e.key === 'Enter' && filtered[activeIdx]) {
+              e.preventDefault();
+              filtered[activeIdx].run();
+              setOpen(false);
+              setQuery('');
+            }
+          }}
+          placeholder="Type a command, theme, or document…"
+          className="flex-1 bg-transparent text-sm outline-none"
+        />
+        <button
+          type="button"
+          aria-label="Close command palette"
+          onClick={() => setOpen(false)}
+          className="folio-hover w-7 h-7 flex items-center justify-center folio-radius-pill cursor-pointer"
+          style={{ color: 'var(--text-muted)' }}
         >
-          <Command size={14} style={{ color: 'var(--accent)' }} />
-          <input
-            autoFocus
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && filtered[0]) {
-                filtered[0].run();
-                setOpen(false);
-              }
-            }}
-            placeholder="Type a command, theme, or document…"
-            className="flex-1 bg-transparent text-sm outline-none"
-          />
-          <button
-            type="button"
-            onClick={() => setOpen(false)}
-            className="w-6 h-6 flex items-center justify-center folio-radius-ui cursor-pointer"
-            style={{ color: 'var(--text-muted)' }}
-          >
-            <X size={14} />
-          </button>
-        </div>
-
-        <div className="max-h-[54vh] overflow-y-auto p-1.5">
-          {filtered.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                item.run();
-                setOpen(false);
-                setQuery('');
-              }}
-              className="w-full text-left px-3 py-2 text-xs folio-radius-ui hover:bg-black/5 flex items-center justify-between gap-2 cursor-pointer"
-            >
-              <span>{item.label}</span>
-              <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                {item.group}
-              </span>
-            </button>
-          ))}
-        </div>
+          <X size={15} />
+        </button>
       </div>
-    </div>
+
+      <div className="max-h-[54vh] overflow-y-auto p-1.5">
+        {filtered.length === 0 ? (
+          <div className="py-8 text-center text-[13px]" style={{ color: 'var(--text-muted)' }}>
+            No matching commands.
+          </div>
+        ) : (
+          filtered.map((item, idx) => {
+            const isActive = idx === activeIdx;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onMouseEnter={() => setActiveIdx(idx)}
+                onClick={() => {
+                  item.run();
+                  setOpen(false);
+                  setQuery('');
+                }}
+                className="folio-hover w-full text-left px-3 py-2 text-[13px] folio-radius-control flex items-center justify-between gap-2 cursor-pointer"
+                style={{
+                  backgroundColor: isActive ? 'var(--surface-hover)' : 'transparent',
+                }}
+              >
+                <span className="truncate">{item.label}</span>
+                <span
+                  className="text-[11px] shrink-0"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {item.group}
+                </span>
+              </button>
+            );
+          })
+        )}
+      </div>
+    </ModalShell>
   );
 };

@@ -620,41 +620,46 @@ export function prepareMixTexImagePayload(
   }
 
   const canvas = document.createElement('canvas');
-  canvas.width = MIXTEX_INPUT_WIDTH;
-  canvas.height = MIXTEX_INPUT_HEIGHT;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    throw new Error('Could not acquire 2D canvas context for formula OCR preprocessing.');
+  try {
+    canvas.width = MIXTEX_INPUT_WIDTH;
+    canvas.height = MIXTEX_INPUT_HEIGHT;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Could not acquire 2D canvas context for formula OCR preprocessing.');
+    }
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, MIXTEX_INPUT_WIDTH, MIXTEX_INPUT_HEIGHT);
+
+    const scale = Math.min(
+      MIXTEX_INPUT_WIDTH / srcWidth,
+      MIXTEX_INPUT_HEIGHT / srcHeight,
+      2.5
+    );
+    const drawW = Math.max(1, Math.round(srcWidth * scale));
+    const drawH = Math.max(1, Math.round(srcHeight * scale));
+    const offsetX = Math.floor((MIXTEX_INPUT_WIDTH - drawW) / 2);
+    const offsetY = Math.floor((MIXTEX_INPUT_HEIGHT - drawH) / 2);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(source, offsetX, offsetY, drawW, drawH);
+
+    const imageData = ctx.getImageData(0, 0, MIXTEX_INPUT_WIDTH, MIXTEX_INPUT_HEIGHT);
+    const rgbaBase64 = uint8ToBase64(new Uint8Array(imageData.data.buffer));
+    const dataUrl = canvas.toDataURL('image/png');
+    const commaIdx = dataUrl.indexOf(',');
+    const pngBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+
+    return {
+      rgbaBase64,
+      pngBase64,
+      width: MIXTEX_INPUT_WIDTH,
+      height: MIXTEX_INPUT_HEIGHT,
+    };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
   }
-
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, MIXTEX_INPUT_WIDTH, MIXTEX_INPUT_HEIGHT);
-
-  const scale = Math.min(
-    MIXTEX_INPUT_WIDTH / srcWidth,
-    MIXTEX_INPUT_HEIGHT / srcHeight,
-    2.5
-  );
-  const drawW = Math.max(1, Math.round(srcWidth * scale));
-  const drawH = Math.max(1, Math.round(srcHeight * scale));
-  const offsetX = Math.floor((MIXTEX_INPUT_WIDTH - drawW) / 2);
-  const offsetY = Math.floor((MIXTEX_INPUT_HEIGHT - drawH) / 2);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(source, offsetX, offsetY, drawW, drawH);
-
-  const imageData = ctx.getImageData(0, 0, MIXTEX_INPUT_WIDTH, MIXTEX_INPUT_HEIGHT);
-  const rgbaBase64 = uint8ToBase64(new Uint8Array(imageData.data.buffer));
-  const dataUrl = canvas.toDataURL('image/png');
-  const commaIdx = dataUrl.indexOf(',');
-  const pngBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
-
-  return {
-    rgbaBase64,
-    pngBase64,
-    width: MIXTEX_INPUT_WIDTH,
-    height: MIXTEX_INPUT_HEIGHT,
-  };
 }
 
 export async function prepareMixTexFromUrl(imageUrl: string): Promise<MixTexPreparedImage> {
@@ -892,25 +897,30 @@ export function preparePageTextImagePayload(
   const height = Math.max(32, Math.round(source.height * scale));
 
   const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    throw new Error('Could not acquire 2D canvas context for text OCR.');
+  try {
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Could not acquire 2D canvas context for text OCR.');
+    }
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, height);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(source, 0, 0, width, height);
+
+    const imageData = ctx.getImageData(0, 0, width, height);
+    const rgbaBase64 = uint8ToBase64(new Uint8Array(imageData.data.buffer));
+    const dataUrl = canvas.toDataURL('image/png');
+    const commaIdx = dataUrl.indexOf(',');
+    const pngBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+
+    return { rgbaBase64, pngBase64, width, height };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
   }
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, width, height);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(source, 0, 0, width, height);
-
-  const imageData = ctx.getImageData(0, 0, width, height);
-  const rgbaBase64 = uint8ToBase64(new Uint8Array(imageData.data.buffer));
-  const dataUrl = canvas.toDataURL('image/png');
-  const commaIdx = dataUrl.indexOf(',');
-  const pngBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
-
-  return { rgbaBase64, pngBase64, width, height };
 }
 
 export async function recognizePageText(params: {

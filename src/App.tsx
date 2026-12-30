@@ -7,6 +7,7 @@ import {
 import {
   listenForHostOpenedPdfs,
   openLaunchPdfsOnce,
+  pickPdfFiles,
   type ImportedPdfPayload,
 } from '@/lib/fileBridge';
 import { ensureSampleLibrary, importPdfPayload } from '@/lib/samplePdfs';
@@ -38,6 +39,9 @@ const SearchOverlay = lazy(() =>
 const CommandPalette = lazy(() =>
   import('@/components/CommandPalette').then((m) => ({ default: m.CommandPalette }))
 );
+const ShortcutsModal = lazy(() =>
+  import('@/components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal }))
+);
 
 export function App() {
   const initialized = useFolioStore((s) => s.initialized);
@@ -49,9 +53,15 @@ export function App() {
   const toast = useFolioStore((s) => s.toast);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const globalFileInputRef = useRef<HTMLInputElement | null>(null);
+  const openIncomingPdfsRef = useRef<(payloads: ImportedPdfPayload[]) => Promise<void>>(
+    async () => {}
+  );
   const onExportRef = useRef<() => void>(() => {});
   const onInsertPageRef = useRef<() => void>(() => {});
   const onJumpPageRef = useRef<(pageNum: number) => void>(() => {});
+  const onRotatePageRef = useRef<(delta: 90 | -90) => void>(() => {});
+  const onTotalPagesRef = useRef<number>(1);
 
   useEffect(() => {
     let cancelled = false;
@@ -93,6 +103,7 @@ export function App() {
         await useFolioStore.getState().openDocument(lastImportedHash);
       }
     };
+    openIncomingPdfsRef.current = openIncomingPdfs;
 
     const bootstrap = async () => {
       try {
@@ -208,6 +219,7 @@ export function App() {
           clearTimeout(hiddenTrimTimer);
           hiddenTrimTimer = null;
         }
+        window.dispatchEvent(new CustomEvent('folio://restore-gpu-surfaces'));
         setNativeMemoryLevel(false);
       }
     };
@@ -270,20 +282,109 @@ export function App() {
     return undefined;
   }, [screen]);
 
+  const handleToggleFullscreen = async () => {
+    const store = useFolioStore.getState();
+    const hasTauri =
+      typeof window !== 'undefined' &&
+      Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+    if (hasTauri) {
+      try {
+        const { getCurrentWindow } = await import('@tauri-apps/api/window');
+        const win = getCurrentWindow();
+        const isFs = await win.isFullscreen();
+        const nextFs = !isFs;
+        await win.setFullscreen(nextFs);
+        if (store.screen === 'reader') {
+          if (nextFs) store.setMode('read');
+          store.setBookZenMode(nextFs);
+        }
+      } catch {
+        // Ignore if window fullscreen API is unavailable on this platform
+      }
+      return;
+    }
+    if (typeof document !== 'undefined') {
+      try {
+        if (document.fullscreenElement) {
+          await document.exitFullscreen();
+          if (store.screen === 'reader') store.setBookZenMode(false);
+        } else {
+          await document.documentElement.requestFullscreen();
+          if (store.screen === 'reader') {
+            store.setMode('read');
+            store.setBookZenMode(true);
+          }
+        }
+      } catch {
+        // Ignore rejected fullscreen requests
+      }
+    }
+  };
+
+  const handleGlobalFileInput = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const payloads: ImportedPdfPayload[] = [];
+    for (const file of Array.from(files)) {
+      payloads.push({
+        kind: 'memory',
+        fileName: file.name,
+        bytes: new Uint8Array(await file.arrayBuffer()),
+      });
+    }
+    if (globalFileInputRef.current) globalFileInputRef.current.value = '';
+    await openIncomingPdfsRef.current(payloads);
+  };
+
   useKeyboardShortcuts({
     onNextPage: () => {
       const s = useFolioStore.getState();
       if (!s.activeDocHash) return;
       const cur = s.sidecars[s.activeDocHash]?.currentPage ?? 1;
-      onJumpPageRef.current(cur + 1);
+      const isSpread =
+        s.mode === 'read' &&
+        s.preferences.readLayout === 'spread' &&
+        s.library.find((d) => d.docHash === s.activeDocHash)?.format !== 'epub';
+      const step = isSpread ? 2 : 1;
+      onJumpPageRef.current(Math.min(Math.max(1, onTotalPagesRef.current), cur + step));
     },
     onPrevPage: () => {
       const s = useFolioStore.getState();
       if (!s.activeDocHash) return;
       const cur = s.sidecars[s.activeDocHash]?.currentPage ?? 1;
-      onJumpPageRef.current(Math.max(1, cur - 1));
+      const isSpread =
+        s.mode === 'read' &&
+        s.preferences.readLayout === 'spread' &&
+        s.library.find((d) => d.docHash === s.activeDocHash)?.format !== 'epub';
+      const step = isSpread ? 2 : 1;
+      onJumpPageRef.current(Math.max(1, cur - step));
     },
+    onJumpToPage: (pageNum) => onJumpPageRef.current(pageNum),
+    onGetTotalPages: () => onTotalPagesRef.current,
     onInsertPageBelow: () => onInsertPageRef.current(),
+    onRotateCurrentPage: (delta) => onRotatePageRef.current(delta),
+    onOpenFilePicker: () => {
+      const s = useFolioStore.getState();
+      if (s.screen === 'desk') {
+        window.dispatchEvent(new CustomEvent('folio://open-file-picker'));
+        return;
+      }
+      void pickPdfFiles(globalFileInputRef.current, {
+        copyToStore: s.preferences.copyImportedPdfs,
+      }).then((picked) => {
+        if (picked && picked.length > 0) {
+          void openIncomingPdfsRef.current(picked);
+        }
+      });
+    },
+    onScrollByViewport: (direction) => {
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      const amount = Math.max(120, Math.round(el.clientHeight * 0.85));
+      el.scrollBy({ top: direction * amount, behavior: 'auto' });
+    },
+    onToggleFullscreen: () => {
+      void handleToggleFullscreen();
+    },
   });
 
   if (!initialized) {
@@ -303,6 +404,14 @@ export function App() {
 
   return (
     <div className="h-full w-full relative overflow-hidden">
+      <input
+        ref={globalFileInputRef}
+        type="file"
+        accept=".pdf,.epub,application/pdf,application/epub+zip"
+        multiple
+        className="hidden"
+        onChange={(e) => void handleGlobalFileInput(e.target.files)}
+      />
       <Suspense fallback={null}>
         {screen === 'desk' && <ReadingDesk />}
         {screen === 'reader' && (
@@ -311,6 +420,8 @@ export function App() {
             onExportRef={onExportRef}
             onInsertPageRef={onInsertPageRef}
             onJumpPageRef={onJumpPageRef}
+            onRotatePageRef={onRotatePageRef}
+            onTotalPagesRef={onTotalPagesRef}
           />
         )}
         {screen === 'settings' && <SettingsView />}
@@ -326,19 +437,36 @@ export function App() {
           onInsertPageBelow={() => onInsertPageRef.current()}
           onExportPdf={() => onExportRef.current()}
         />
+        <ShortcutsModal />
       </Suspense>
 
-      {/* Quiet Tactile Toast */}
+      {/* Quiet Tactile Toast with optional Undo action */}
       {toast && (
         <div
-          className="fixed top-14 left-1/2 -translate-x-1/2 z-[60] px-3.5 py-1.5 text-xs font-medium border folio-tray-shadow folio-radius-ui pointer-events-none"
+          role="status"
+          aria-live="polite"
+          className={`fixed top-14 left-1/2 -translate-x-1/2 z-[70] px-3.5 py-2 text-[13px] font-medium border folio-tray-shadow folio-radius-ui flex items-center gap-3 ${
+            toast.action ? 'pointer-events-auto' : 'pointer-events-none'
+          }`}
           style={{
             backgroundColor: 'var(--bg-surface)',
             borderColor: 'var(--border-subtle)',
             color: 'var(--text-ink)',
           }}
         >
-          {toast.text}
+          <span>{toast.text}</span>
+          {toast.action && (
+            <button
+              type="button"
+              onClick={() => {
+                toast.action?.onClick();
+              }}
+              className="text-xs font-semibold px-2 py-0.5 folio-radius-ui folio-hover cursor-pointer"
+              style={{ color: 'var(--accent)' }}
+            >
+              {toast.action.label}
+            </button>
+          )}
         </div>
       )}
     </div>

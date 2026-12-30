@@ -27,7 +27,8 @@ export type CornerGeometryId = 'tactile' | 'chamfer' | 'strict';
 export type ReadViewLayout = 'single' | 'continuous' | 'spread';
 export type EraserMode = 'whole' | 'precision';
 
-export type StudyToolId = 'fine' | 'coral' | 'highlighter' | 'eraser' | 'select';
+export type StudyToolId = 'fine' | 'coral' | 'highlighter' | 'homework' | 'eraser' | 'select';
+export type StrokeScaleId = 'thin' | 'medium' | 'bold';
 export type EditToolId =
   | 'select'
   | 'text'
@@ -88,6 +89,7 @@ export interface FolioDocumentMeta {
   progress: number; // 0..1
   thumbnailDataUrl?: string;
   isSample?: boolean;
+  quarantined?: boolean;
 }
 
 export interface NormalizedRect {
@@ -117,6 +119,7 @@ export interface InkStroke {
   id: string;
   pageId: string; // "pdf:0", "inserted:<id>", or "scratch:<docHash>"
   tool: 'fine' | 'coral' | 'highlighter' | 'pen';
+  inkRole?: 'fine' | 'coral' | 'highlighter' | 'homework';
   color: string;
   size: number; // normalized base width relative to 1000px page width
   opacity: number;
@@ -256,6 +259,7 @@ export interface AppPreferences {
   eraserMode: EraserMode;
   twoFingerTapUndo: boolean;
   penSmoothing: number; // 0..100
+  strokeScale?: StrokeScaleId;
   paperTemplate: PaperTemplateId;
   penSet: PenSetId;
   typography: TypographyPairingId;

@@ -37,24 +37,13 @@ import {
   type StorageBreakdown,
 } from '@/lib/storage';
 import { formatModelBytes } from '@/lib/ocrModels';
+import { getPdfSandboxStatus, type PdfSandboxStatus } from '@/lib/pdfSecurityScan';
+import { SHORTCUT_GROUPS } from '@/lib/shortcuts';
 import { exportWorkspaceBackupZip, restoreWorkspaceBackupBytes } from '@/lib/workspaceBackup';
 import { ensureSampleLibrary } from '@/lib/samplePdfs';
 import { usePlatform } from '@/lib/platform';
 import { useFolioStore } from '@/store/useFolioStore';
 import { WindowControls } from '@/components/WindowControls';
-
-const SHORTCUTS = [
-  { keys: 'j / k', desc: 'Next / previous page' },
-  { keys: 's', desc: 'Toggle pull-out scratchpad' },
-  { keys: 'i', desc: 'Insert grid solution page below' },
-  { keys: 'z', desc: 'Toggle Book Zen mode' },
-  { keys: '1 – 4', desc: 'Select pen / coral / highlighter / eraser' },
-  { keys: '/', desc: 'Search in document' },
-  { keys: 'Ctrl+Shift+F', desc: 'Cross-lecture search across all PDFs' },
-  { keys: 'Ctrl+K', desc: 'Open Command Palette' },
-  { keys: 'Ctrl+,', desc: 'Open Settings' },
-  { keys: 'Ctrl+Z / Ctrl+Shift+Z', desc: 'Undo / Redo (or two-finger tap on touch)' },
-];
 
 export const SettingsView: React.FC = () => {
   const preferences = useFolioStore((s) => s.preferences);
@@ -71,6 +60,7 @@ export const SettingsView: React.FC = () => {
   const [loadingStats, setLoadingStats] = useState(false);
   const [pruning, setPruning] = useState(false);
   const [backupBusy, setBackupBusy] = useState<'export' | 'restore' | null>(null);
+  const [sandboxStatus, setSandboxStatus] = useState<PdfSandboxStatus | null>(null);
   const restoreInputRef = useRef<HTMLInputElement>(null);
   const { isDesktopTauri } = usePlatform();
   const isNative = isTauriRuntime();
@@ -90,6 +80,18 @@ export const SettingsView: React.FC = () => {
   useEffect(() => {
     void refreshStorageStats();
   }, [refreshStorageStats]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getPdfSandboxStatus()
+      .then((st) => {
+        if (!cancelled) setSandboxStatus(st);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleRestoreFileBytes = async (zipBytes: Uint8Array) => {
     setBackupBusy('restore');
@@ -165,13 +167,13 @@ export const SettingsView: React.FC = () => {
           <button
             type="button"
             onClick={() => setScreen(activeDocHash ? 'reader' : 'desk')}
-            className="h-8 px-2.5 flex items-center gap-1.5 text-xs font-medium folio-radius-ui hover:bg-black/5 cursor-pointer"
+            className="folio-hover h-8 px-2.5 flex items-center gap-1.5 text-[13px] font-medium folio-radius-control cursor-pointer"
             style={{ color: 'var(--text-muted)' }}
           >
-            <ArrowLeft size={14} />
+            <ArrowLeft size={15} />
             <span>Back</span>
           </button>
-          <h1 className="text-sm font-semibold" {...dragProps}>
+          <h1 className="text-[15px] font-semibold" {...dragProps}>
             Settings
           </h1>
         </div>
@@ -285,11 +287,11 @@ export const SettingsView: React.FC = () => {
                     borderColor: 'var(--border-subtle)',
                   }}
                 >
-                  <option value="original">Original Print</option>
-                  <option value="warm">Warm Paper Tint</option>
-                  <option value="smartDark">Smart Dark Invert</option>
+                  <option value="original">Original</option>
+                  <option value="warm">Warm Paper</option>
+                  <option value="smartDark">Smart Dark</option>
                   <option value="cleanScans">Clean up messy scans</option>
-                  <option value="grayscale">True Grayscale</option>
+                  <option value="grayscale">Grayscale</option>
                 </select>
               </SettingRow>
 
@@ -884,6 +886,62 @@ export const SettingsView: React.FC = () => {
                 </button>
               </div>
 
+              <div
+                className="py-3.5 pl-3 flex flex-wrap items-center justify-between gap-3 border-b"
+                style={{ borderColor: 'var(--hairline-settings)' }}
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-medium flex items-center gap-1.5">
+                    <ShieldCheck
+                      size={13}
+                      style={{
+                        color:
+                          sandboxStatus?.mode === 'os-sandbox-appcontainer'
+                            ? 'var(--status-success)'
+                            : sandboxStatus?.mode === 'os-sandbox-low-il' ||
+                                sandboxStatus?.mode === 'in-process-fallback'
+                              ? 'var(--status-warning)'
+                              : 'var(--text-muted)',
+                      }}
+                    />
+                    <span>PDF Sandbox Isolation</span>
+                  </p>
+                  <p className="text-[11px] mt-0.5 break-words" style={{ color: 'var(--text-muted)' }}>
+                    {sandboxStatus
+                      ? sandboxStatus.details.find((d) =>
+                          d.startsWith('AppContainer fallback:')
+                        ) ?? sandboxStatus.details[0] ?? 'Active PDF rendering isolation status.'
+                      : 'Checking active PDF renderer isolation…'}
+                  </p>
+                </div>
+                <span
+                  className="px-2 py-0.5 text-[11px] font-mono border folio-radius-ui shrink-0"
+                  style={{
+                    backgroundColor: 'var(--bg-paper)',
+                    borderColor: 'var(--border-subtle)',
+                    color:
+                      sandboxStatus?.mode === 'os-sandbox-appcontainer'
+                        ? 'var(--status-success)'
+                        : sandboxStatus?.mode === 'os-sandbox-low-il' ||
+                            sandboxStatus?.mode === 'in-process-fallback'
+                          ? 'var(--status-warning)'
+                          : 'var(--text-muted)',
+                  }}
+                >
+                  {sandboxStatus
+                    ? sandboxStatus.mode === 'os-sandbox-appcontainer'
+                      ? 'AppContainer'
+                      : sandboxStatus.mode === 'os-sandbox-low-il'
+                        ? 'Low-IL'
+                        : sandboxStatus.active
+                          ? sandboxStatus.mode
+                          : sandboxStatus.mode === 'in-process-fallback'
+                            ? 'Fallback (PDF.js Safe View)'
+                            : sandboxStatus.mode
+                    : '…'}
+                </span>
+              </div>
+
               <div className="py-3.5 pl-3 flex items-center justify-between gap-3">
                 <div>
                   <p className="text-xs font-medium">Restore Sample Folios</p>
@@ -911,26 +969,46 @@ export const SettingsView: React.FC = () => {
             </SettingsSection>
           )}
 
-          {/* 6. Keyboard Shortcuts */}
-          {matches('keyboard', 'shortcut', 'hotkey', 'command') && (
+          {/* 7. Keyboard Shortcuts */}
+          {matches(
+            'keyboard',
+            'shortcut',
+            'hotkey',
+            'command',
+            'bookmark',
+            'zoom',
+            'rotate',
+            'print',
+            'fullscreen'
+          ) && (
             <SettingsSection title="7. Keyboard Shortcuts">
-              {SHORTCUTS.map((sc) => (
-                <div
-                  key={sc.keys}
-                  className="min-h-[48px] py-3.5 pl-3 flex items-center justify-between gap-4 border-b last:border-b-0"
-                  style={{ borderColor: 'var(--hairline-settings)' }}
-                >
-                  <span className="text-xs">{sc.desc}</span>
-                  <kbd
-                    className="px-2 py-0.5 text-[11px] border folio-radius-ui tabular-nums shrink-0"
-                    style={{
-                      backgroundColor: 'var(--bg-surface)',
-                      borderColor: 'var(--border-subtle)',
-                      fontFamily: 'var(--font-mono)',
-                    }}
+              {SHORTCUT_GROUPS.map((group) => (
+                <div key={group.title} className="pt-3 first:pt-1">
+                  <p
+                    className="pl-3 pb-1 text-[10.5px] font-semibold uppercase tracking-wider"
+                    style={{ color: 'var(--text-muted)' }}
                   >
-                    {sc.keys}
-                  </kbd>
+                    {group.title}
+                  </p>
+                  {group.items.map((sc) => (
+                    <div
+                      key={`${group.title}-${sc.keys}`}
+                      className="min-h-[42px] py-2.5 pl-3 flex items-center justify-between gap-4 border-b last:border-b-0"
+                      style={{ borderColor: 'var(--hairline-settings)' }}
+                    >
+                      <span className="text-xs">{sc.desc}</span>
+                      <kbd
+                        className="px-2 py-0.5 text-[11px] border folio-radius-ui tabular-nums shrink-0"
+                        style={{
+                          backgroundColor: 'var(--bg-surface)',
+                          borderColor: 'var(--border-subtle)',
+                          fontFamily: 'var(--font-mono)',
+                        }}
+                      >
+                        {sc.keys}
+                      </kbd>
+                    </div>
+                  ))}
                 </div>
               ))}
             </SettingsSection>
@@ -977,8 +1055,8 @@ const SettingRow: React.FC<{
       />
     )}
     <div className="min-w-0 flex-1">
-      <p className="text-xs font-medium">{label}</p>
-      <p className="text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+      <p className="text-[13px] font-medium">{label}</p>
+      <p className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
         {description}
       </p>
     </div>
@@ -987,7 +1065,7 @@ const SettingRow: React.FC<{
         <button
           type="button"
           onClick={onReset}
-          className="text-[11px] px-1.5 py-0.5 folio-radius-ui hover:bg-black/5 cursor-pointer"
+          className="folio-hover text-xs px-2 py-0.5 folio-radius-control cursor-pointer"
           style={{ color: 'var(--accent)' }}
         >
           Reset

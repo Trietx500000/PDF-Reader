@@ -418,6 +418,7 @@ export const EpubViewport: React.FC<EpubViewportProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
       if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      if (document.querySelector('dialog[open]')) return;
 
       if ((e.ctrlKey || e.metaKey) && (e.key === '=' || e.key === '+')) {
         e.preventDefault();
@@ -596,9 +597,11 @@ export const EpubViewport: React.FC<EpubViewportProps> = ({
         onScroll={handleScroll}
         onMouseUp={handleMouseUp}
         onClick={(e) => {
-          if (e.target === e.currentTarget && !bookZenMode) {
-            setHudVisible(!hudVisible);
-          }
+          const sel = window.getSelection();
+          if (sel && !sel.isCollapsed) return;
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('a, button, input, textarea, [role="button"]')) return;
+          if (!bookZenMode) setHudVisible(!hudVisible);
         }}
         className={`flex-1 w-full relative ${
           isPaginated ? 'overflow-hidden flex items-center justify-center' : 'overflow-y-auto'
@@ -609,11 +612,31 @@ export const EpubViewport: React.FC<EpubViewportProps> = ({
         }}
       >
         {loadError ? (
-          <div className="max-w-md mx-auto my-20 p-6 rounded-xl border text-center space-y-2" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-surface)' }}>
+          <div className="max-w-md mx-auto my-20 p-6 folio-radius-ui border text-center space-y-3" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-surface)' }}>
             <p className="text-sm font-medium">Unable to open book chapter</p>
             <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
               {loadError}
             </p>
+            <div className="flex items-center justify-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => goToChapter(activeSpineIndex, null, false)}
+                className="folio-hover px-3 py-1.5 text-xs font-medium folio-radius-control cursor-pointer"
+                style={{ backgroundColor: 'var(--bg-paper)', color: 'var(--text-ink)' }}
+              >
+                Retry
+              </button>
+              {pkg && activeSpineIndex < pkg.spine.length - 1 && (
+                <button
+                  type="button"
+                  onClick={() => goToChapter(activeSpineIndex + 1, null, false)}
+                  className="px-3 py-1.5 text-xs font-medium folio-radius-control cursor-pointer"
+                  style={{ backgroundColor: 'var(--accent)', color: 'var(--on-accent)' }}
+                >
+                  Next Chapter
+                </button>
+              )}
+            </div>
           </div>
         ) : !pkg || (loadingChapter && !chapter) ? (
           <div className="py-24 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
@@ -684,7 +707,7 @@ export const EpubViewport: React.FC<EpubViewportProps> = ({
                 type="button"
                 disabled={activeSpineIndex <= 0}
                 onClick={() => goToChapter(activeSpineIndex - 1, null, false)}
-                className="folio-tactile-btn inline-flex items-center gap-1.5 text-xs font-medium px-3 py-2 rounded-full hover:bg-black/5 disabled:opacity-25 disabled:pointer-events-none cursor-pointer"
+                className="folio-tactile-btn folio-hover inline-flex items-center gap-1.5 text-xs font-medium px-3 py-2 folio-radius-pill disabled:opacity-25 disabled:pointer-events-none cursor-pointer"
                 style={{ color: 'var(--text-muted)' }}
               >
                 <ChevronLeft size={14} />
@@ -714,10 +737,10 @@ export const EpubViewport: React.FC<EpubViewportProps> = ({
         <div className="pointer-events-none absolute inset-y-0 left-0 right-0 flex items-center justify-between px-3 z-20">
           <button
             type="button"
-            disabled={activeSpineIndex === 0 && subPage === 0}
-            onClick={() => turnPage(-1)}
-            aria-label="Previous page"
-            className="folio-tactile-btn pointer-events-auto w-9 h-9 flex items-center justify-center rounded-full opacity-30 hover:opacity-100 focus-visible:opacity-100 disabled:!opacity-0 disabled:pointer-events-none cursor-pointer transition-opacity"
+            disabled={isRtl ? activeSpineIndex >= pkg.spine.length - 1 && subPage >= totalSubPages - 1 : activeSpineIndex === 0 && subPage === 0}
+            onClick={() => turnPage(isRtl ? 1 : -1)}
+            aria-label={isRtl ? 'Next page' : 'Previous page'}
+            className="folio-tactile-btn pointer-events-auto w-9 h-9 flex items-center justify-center folio-radius-pill opacity-35 hover:opacity-100 focus-visible:opacity-100 disabled:!opacity-0 disabled:pointer-events-none cursor-pointer transition-opacity"
             style={{
               backgroundColor: 'color-mix(in srgb, var(--bg-surface) 88%, transparent)',
               boxShadow: 'var(--shadow-paper)',
@@ -729,10 +752,10 @@ export const EpubViewport: React.FC<EpubViewportProps> = ({
 
           <button
             type="button"
-            disabled={activeSpineIndex >= pkg.spine.length - 1 && subPage >= totalSubPages - 1}
-            onClick={() => turnPage(1)}
-            aria-label="Next page"
-            className="folio-tactile-btn pointer-events-auto w-9 h-9 flex items-center justify-center rounded-full opacity-30 hover:opacity-100 focus-visible:opacity-100 disabled:!opacity-0 disabled:pointer-events-none cursor-pointer transition-opacity"
+            disabled={isRtl ? activeSpineIndex === 0 && subPage === 0 : activeSpineIndex >= pkg.spine.length - 1 && subPage >= totalSubPages - 1}
+            onClick={() => turnPage(isRtl ? -1 : 1)}
+            aria-label={isRtl ? 'Previous page' : 'Next page'}
+            className="folio-tactile-btn pointer-events-auto w-9 h-9 flex items-center justify-center folio-radius-pill opacity-35 hover:opacity-100 focus-visible:opacity-100 disabled:!opacity-0 disabled:pointer-events-none cursor-pointer transition-opacity"
             style={{
               backgroundColor: 'color-mix(in srgb, var(--bg-surface) 88%, transparent)',
               boxShadow: 'var(--shadow-paper)',

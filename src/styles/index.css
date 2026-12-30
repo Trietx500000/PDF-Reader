@@ -11,15 +11,23 @@
   --text-ink: #1e1d1a;
   --text-muted: #6e6a61;
   --accent: #2b5b4e;
+  --on-accent: #fcfbf8;
   --ink-correct: #c84b31;
   --ink-coral: var(--ink-correct);
   --ink-homework: #1e3a8a;
+  --status-danger: #b83227;
+  --status-warning: #9a5b0a;
+  --status-success: #24634c;
+  --surface-hover: color-mix(in srgb, var(--text-ink) 7%, transparent);
+  --surface-scrim: rgba(20, 19, 17, 0.42);
 
   --font-ui: 'IBM Plex Sans', system-ui, -apple-system, sans-serif;
   --font-reading: 'IBM Plex Sans', system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, monospace;
 
   --radius-ui: 8px;
+  --radius-control: 12px;
+  --radius-pill: 9999px;
   --radius-paper: 3px;
   --shadow-paper: 0 1px 3px rgba(30, 29, 26, 0.04), 0 6px 18px rgba(30, 29, 26, 0.05);
   --shadow-tray: 0 6px 24px rgba(30, 29, 26, 0.09), 0 1px 3px rgba(30, 29, 26, 0.05);
@@ -35,6 +43,11 @@
 
 [data-dark='true'] {
   color-scheme: dark;
+  --status-danger: #f07b67;
+  --status-warning: #e6b35a;
+  --status-success: #79b898;
+  --surface-hover: color-mix(in srgb, var(--text-ink) 9%, transparent);
+  --surface-scrim: rgba(4, 8, 14, 0.62);
   --shadow-paper: 0 2px 14px rgba(0, 0, 0, 0.36);
   --shadow-tray: 0 8px 26px rgba(0, 0, 0, 0.5);
   --shadow-float: 0 12px 36px rgba(0, 0, 0, 0.58);
@@ -80,8 +93,28 @@ body,
   border-radius: var(--radius-ui);
 }
 
+.folio-radius-control {
+  border-radius: var(--radius-control);
+}
+
+.folio-radius-pill {
+  border-radius: var(--radius-pill);
+}
+
 .folio-radius-paper {
   border-radius: var(--radius-paper);
+}
+
+.folio-font-reading {
+  font-family: var(--font-reading);
+}
+
+.folio-hover:hover:not(:disabled) {
+  background-color: var(--surface-hover);
+}
+
+.folio-scrim {
+  background-color: var(--surface-scrim);
 }
 
 /* Tactile Paper Templates */
@@ -216,8 +249,15 @@ select optgroup {
   font-weight: 600;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse,
+  .folio-popover-enter {
+    animation: none !important;
+  }
+}
+
 .folio-menu-item:hover {
-  background-color: color-mix(in srgb, var(--text-ink) 8%, transparent);
+  background-color: var(--surface-hover);
 }
 
 /* Accessible keyboard focus & natural tactile press feedback (Modern Web Guidance) */

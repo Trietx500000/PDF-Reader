@@ -201,12 +201,14 @@ export const BatchOcrModal: React.FC<BatchOcrModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ backgroundColor: 'rgba(15, 23, 42, 0.56)' }}
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 folio-scrim"
       onClick={() => !running && onClose()}
     >
       <div
-        className="w-full max-w-xl rounded-2xl border shadow-2xl overflow-hidden"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Scan Book Text OCR"
+        className="w-full max-w-xl max-h-[88vh] flex flex-col folio-radius-ui border folio-tray-shadow overflow-hidden"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',
@@ -233,7 +235,7 @@ export const BatchOcrModal: React.FC<BatchOcrModalProps> = ({
             type="button"
             disabled={running}
             onClick={onClose}
-            className="w-7 h-7 flex items-center justify-center rounded-lg hover:bg-black/5 cursor-pointer disabled:opacity-40"
+            className="folio-hover w-7 h-7 flex items-center justify-center folio-radius-pill cursor-pointer disabled:opacity-40"
             style={{ color: 'var(--text-muted)' }}
             aria-label="Close Book OCR modal"
           >

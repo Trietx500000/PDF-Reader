@@ -47,7 +47,7 @@ const PAPER_LOOKS: {
   {
     id: 'warm',
     syncedThemeId: 'warm-washi',
-    label: 'Cream',
+    label: 'Warm Paper',
     bg: '#F6F1E3',
     line: '#D6CEBA',
     ink: '#26241E',
@@ -55,7 +55,7 @@ const PAPER_LOOKS: {
   {
     id: 'grayscale',
     syncedThemeId: 'kindle-eink',
-    label: 'Dim',
+    label: 'Grayscale',
     bg: '#E3E5E2',
     line: '#B9BCB8',
     ink: '#181918',
@@ -63,7 +63,7 @@ const PAPER_LOOKS: {
   {
     id: 'smartDark',
     syncedThemeId: 'kyoto-moss',
-    label: 'Night',
+    label: 'Smart Dark',
     bg: '#161A18',
     line: '#2E3631',
     ink: '#D8DFD9',
@@ -76,6 +76,8 @@ export const ComfortPopover: React.FC = () => {
   const setAppearanceStudioOpen = useFolioStore((s) => s.setAppearanceStudioOpen);
   const preferences = useFolioStore((s) => s.preferences);
   const updatePreference = useFolioStore((s) => s.updatePreference);
+  const lastDarkThemeId = useFolioStore((s) => s.lastDarkThemeId);
+  const lastLightThemeId = useFolioStore((s) => s.lastLightThemeId);
   const mode = useFolioStore((s) => s.mode);
   const screen = useFolioStore((s) => s.screen);
   const activeDocHash = useFolioStore((s) => s.activeDocHash);
@@ -90,7 +92,13 @@ export const ComfortPopover: React.FC = () => {
   const selectPaperLook = (look: (typeof PAPER_LOOKS)[number]) => {
     updatePreference('cleanScans', false);
     if (preferences.syncPageToTheme) {
-      updatePreference('themeId', look.syncedThemeId);
+      if (look.id === 'smartDark') {
+        updatePreference('themeId', lastDarkThemeId);
+      } else if (look.id === 'warm') {
+        updatePreference('themeId', lastLightThemeId);
+      } else {
+        updatePreference('themeId', look.syncedThemeId);
+      }
     } else {
       updatePreference('opticalFilter', look.id);
     }
@@ -238,7 +246,7 @@ export const ComfortPopover: React.FC = () => {
             label="E-Ink high-contrast mode"
             checked={preferences.themeId === 'kindle-eink'}
             onChange={(v) =>
-              updatePreference('themeId', v ? 'kindle-eink' : 'warm-washi')
+              updatePreference('themeId', v ? 'kindle-eink' : lastLightThemeId)
             }
           />
         </div>

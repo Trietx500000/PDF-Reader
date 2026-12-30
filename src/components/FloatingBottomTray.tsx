@@ -149,10 +149,10 @@ export const FloatingBottomTray: React.FC<FloatingBottomTrayProps> = ({
             inZoneRef.current = true;
             revealNow();
           }}
-          className="hidden md:flex fixed bottom-0 left-1/2 -translate-x-1/2 w-56 h-7 z-20 items-end justify-center pb-1.5 cursor-pointer"
+          className="hidden md:flex absolute bottom-0 left-1/2 -translate-x-1/2 w-56 h-7 z-20 items-end justify-center pb-1.5 cursor-pointer"
         >
           <div
-            className="w-10 h-1 rounded-full opacity-35"
+            className="w-10 h-1 folio-radius-pill opacity-35"
             style={{ backgroundColor: 'var(--text-muted)' }}
           />
         </div>
@@ -170,7 +170,7 @@ export const FloatingBottomTray: React.FC<FloatingBottomTrayProps> = ({
           overTrayRef.current = false;
           scheduleHideIfIdle();
         }}
-        className={`fixed left-1/2 -translate-x-1/2 z-30 max-w-[96vw] md:max-w-[calc(100vw-230px)] lg:max-w-[96vw] folio-bottom-tray transition-[transform,opacity] duration-200 ease-out ${
+        className={`hidden md:block absolute left-1/2 -translate-x-1/2 z-30 max-w-[calc(100%-24px)] folio-bottom-tray transition-[transform,opacity] duration-200 ease-out ${
           isVisible
             ? 'translate-y-0 opacity-100'
             : 'translate-y-[calc(100%+28px)] opacity-0 pointer-events-none'

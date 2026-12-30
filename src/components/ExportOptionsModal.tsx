@@ -224,7 +224,7 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/45"
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 folio-scrim"
       onClick={() => {
         if (!exporting) setOpen(false);
       }}
@@ -259,7 +259,7 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
             type="button"
             disabled={exporting}
             onClick={() => setOpen(false)}
-            className="w-8 h-8 flex items-center justify-center folio-radius-ui cursor-pointer hover:bg-black/5"
+            className="w-8 h-8 flex items-center justify-center folio-radius-ui cursor-pointer folio-hover"
             style={{ color: 'var(--text-muted)' }}
             aria-label="Close Export Studio"
           >
@@ -269,24 +269,30 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
 
         {/* Navigation Tabs */}
         <div
-          className="px-4 py-2 flex flex-wrap gap-1.5 border-b shrink-0"
+          role="tablist"
+          aria-label="Export settings"
+          className="px-4 py-2 flex flex-wrap gap-1 border-b shrink-0"
           style={{
-            backgroundColor: 'var(--bg-desk)',
+            backgroundColor: 'color-mix(in srgb, var(--bg-desk) 70%, transparent)',
             borderColor: 'var(--divider-hairline)',
           }}
         >
           {tabItems.map((t) => {
             const active = tab === t.id;
+            const disabledTab = options.format === 'sidecar-json' && t.id !== 'pages';
             return (
               <button
                 key={t.id}
                 type="button"
+                role="tab"
+                aria-selected={active}
+                disabled={disabledTab}
                 onClick={() => setTab(t.id)}
-                className="h-8 px-3 flex items-center gap-1.5 text-xs font-medium border folio-radius-ui cursor-pointer transition-colors"
+                className="folio-hover h-8 px-3 flex items-center gap-1.5 text-xs font-medium folio-radius-control cursor-pointer transition-colors disabled:opacity-35 disabled:cursor-not-allowed"
                 style={{
                   backgroundColor: active ? 'var(--bg-surface)' : 'transparent',
-                  borderColor: active ? 'var(--border-subtle)' : 'transparent',
                   color: active ? 'var(--text-ink)' : 'var(--text-muted)',
+                  boxShadow: active ? '0 1px 2px rgba(0,0,0,0.06)' : 'none',
                 }}
               >
                 <span style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }}>
@@ -295,11 +301,11 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
                 <span>{t.label}</span>
                 {t.badge && (
                   <span
-                    className="px-1.5 py-0.5 text-[10px] font-semibold rounded"
+                    className="px-1.5 py-0.5 text-[10px] font-semibold folio-radius-pill"
                     style={{
                       backgroundColor:
                         t.badge === 'ON' ? 'var(--accent)' : 'var(--bg-paper)',
-                      color: t.badge === 'ON' ? '#FCFBF8' : 'var(--text-muted)',
+                      color: t.badge === 'ON' ? 'var(--on-accent)' : 'var(--text-muted)',
                     }}
                   >
                     {t.badge}
@@ -353,16 +359,20 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
                         onClick={() =>
                           setOptions((prev) => ({ ...prev, format: fmt.id }))
                         }
-                        className="p-2.5 border text-left folio-radius-ui cursor-pointer transition-all"
+                        className="folio-hover p-3 text-left folio-radius-ui cursor-pointer transition-all"
                         style={{
-                          backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
-                          borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
-                          boxShadow: active ? '0 0 0 1px var(--accent)' : 'none',
+                          backgroundColor: active
+                            ? 'var(--bg-paper)'
+                            : 'color-mix(in srgb, var(--bg-desk) 55%, transparent)',
+                          boxShadow: active ? 'inset 0 0 0 1.5px var(--accent)' : 'none',
                         }}
                       >
-                        <div className="flex items-center gap-1.5 text-xs font-semibold">
-                          <span style={{ color: 'var(--accent)' }}>{fmt.icon}</span>
-                          <span>{fmt.title}</span>
+                        <div className="flex items-center justify-between gap-2 text-xs font-semibold">
+                          <span className="flex items-center gap-1.5">
+                            <span style={{ color: 'var(--accent)' }}>{fmt.icon}</span>
+                            <span>{fmt.title}</span>
+                          </span>
+                          {active && <Check size={13} style={{ color: 'var(--accent)' }} />}
                         </div>
                         <p className="text-[11px] mt-1" style={{ color: 'var(--text-muted)' }}>
                           {fmt.desc}
@@ -375,26 +385,28 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
 
               <section className="space-y-1.5">
                 <label className="block text-xs font-semibold">Output File Name</label>
-                <div className="flex items-center gap-2">
+                <div
+                  className="flex items-center h-9 px-3 folio-radius-ui border"
+                  style={inputStyle}
+                >
                   <input
                     type="text"
-                    value={options.fileName}
+                    aria-label="Output file name"
+                    value={options.fileName.replace(/\.(pdf|zip|png|json)$/i, '')}
                     onChange={(e) =>
-                      setOptions((prev) => ({ ...prev, fileName: e.target.value }))
+                      setOptions((prev) => ({
+                        ...prev,
+                        fileName: e.target.value.replace(/\.(pdf|zip|png|json)$/i, ''),
+                      }))
                     }
-                    className="flex-1 h-9 px-3 text-xs border folio-radius-ui outline-none"
-                    style={inputStyle}
+                    className="flex-1 bg-transparent text-xs outline-none min-w-0"
                     placeholder="document-folio-edited"
                   />
                   <span
-                    className="text-[11px] px-2.5 h-9 flex items-center border folio-radius-ui shrink-0 tabular-nums"
-                    style={{
-                      borderColor: 'var(--border-subtle)',
-                      color: 'var(--text-muted)',
-                      backgroundColor: 'var(--bg-desk)',
-                    }}
+                    className="text-xs font-mono pl-2 shrink-0 select-none"
+                    style={{ color: 'var(--text-muted)' }}
                   >
-                    → {resolvedFileName}
+                    .{resolvedFileName.split('.').pop()}
                   </span>
                 </div>
               </section>
@@ -417,32 +429,34 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    <div className="flex flex-wrap gap-1.5">
                       {(
                         [
-                          { id: 'all', label: `All Pages (${pageEntries.length})` },
-                          { id: 'current', label: `Current Page (#${options.currentPage})` },
-                          { id: 'custom', label: 'Custom Range' },
-                          { id: 'annotated', label: `Annotated (${annotatedCount})` },
-                          { id: 'inserted', label: `Study Sheets (${insertedCount})` },
-                          { id: 'original-pdf', label: `PDF Pages (${originalPdfCount})` },
-                        ] as { id: PdfExportPageScope; label: string }[]
+                          { id: 'all', label: `All (${pageEntries.length})`, count: pageEntries.length },
+                          { id: 'current', label: `Current (#${options.currentPage})`, count: 1 },
+                          { id: 'custom', label: 'Custom Range', count: 1 },
+                          { id: 'annotated', label: `Annotated (${annotatedCount})`, count: annotatedCount },
+                          { id: 'inserted', label: `Study Sheets (${insertedCount})`, count: insertedCount },
+                          { id: 'original-pdf', label: `PDF Pages (${originalPdfCount})`, count: originalPdfCount },
+                        ] as { id: PdfExportPageScope; label: string; count: number }[]
                       ).map((sc) => {
                         const active = options.pageScope === sc.id;
+                        const empty = sc.count === 0;
                         return (
                           <button
                             key={sc.id}
                             type="button"
+                            disabled={empty}
+                            aria-pressed={active}
                             onClick={() =>
                               setOptions((prev) => ({ ...prev, pageScope: sc.id }))
                             }
-                            className="h-8 px-2.5 text-xs font-medium border folio-radius-ui cursor-pointer text-left truncate"
+                            className="folio-hover h-8 px-3 text-xs font-medium folio-radius-pill cursor-pointer whitespace-nowrap disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
                             style={{
-                              backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
-                              borderColor: active
+                              backgroundColor: active
                                 ? 'var(--accent)'
-                                : 'var(--border-subtle)',
-                              color: active ? 'var(--text-ink)' : 'var(--text-muted)',
+                                : 'color-mix(in srgb, var(--bg-desk) 75%, transparent)',
+                              color: active ? 'var(--on-accent)' : 'var(--text-ink)',
                             }}
                           >
                             {sc.label}
@@ -567,7 +581,7 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
                     type="button"
                     onClick={() => setOptions((prev) => ({ ...prev, format: 'pdf' }))}
                     className="px-2.5 h-7 text-xs font-medium folio-radius-ui cursor-pointer shrink-0"
-                    style={{ backgroundColor: 'var(--accent)', color: '#FCFBF8' }}
+                    style={{ backgroundColor: 'var(--accent)', color: 'var(--on-accent)' }}
                   >
                     Switch to PDF
                   </button>
@@ -936,7 +950,7 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
                             borderColor: checked
                               ? 'var(--accent)'
                               : 'var(--border-subtle)',
-                            color: '#FCFBF8',
+                            color: 'var(--on-accent)',
                           }}
                         >
                           {checked && <Check size={11} />}
@@ -1565,10 +1579,10 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
               type="button"
               disabled={!canExport}
               onClick={() => void handleRunExport()}
-              className="h-8 px-3.5 flex items-center gap-1.5 text-xs font-medium folio-radius-ui cursor-pointer disabled:opacity-50"
+              className="h-8 px-3.5 flex items-center gap-1.5 text-xs font-semibold folio-radius-control cursor-pointer disabled:opacity-50"
               style={{
                 backgroundColor: 'var(--accent)',
-                color: '#FCFBF8',
+                color: 'var(--on-accent)',
               }}
             >
               <Download size={13} />

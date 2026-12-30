@@ -882,7 +882,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
 
       {/* Quiet Edge-Hover Page Turn Controls (Single / Spread) */}
       {(isSinglePage || isSpread) && (
-        <div className="pointer-events-none fixed inset-y-0 left-0 right-0 flex items-center justify-between px-3 z-20">
+        <div className="pointer-events-none absolute inset-y-0 left-0 right-0 flex items-center justify-between px-3 z-20">
           <button
             type="button"
             disabled={currentPage <= 1}
@@ -893,7 +893,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
                 pageEntries.length
               )
             }
-            className="folio-tactile-btn pointer-events-auto w-9 h-9 flex items-center justify-center rounded-full opacity-35 hover:opacity-100 focus-visible:opacity-100 disabled:!opacity-0 disabled:pointer-events-none cursor-pointer transition-opacity"
+            className="folio-tactile-btn pointer-events-auto w-9 h-9 flex items-center justify-center folio-radius-pill opacity-35 hover:opacity-100 focus-visible:opacity-100 disabled:!opacity-0 disabled:pointer-events-none cursor-pointer transition-opacity"
             style={{
               backgroundColor: 'color-mix(in srgb, var(--bg-surface) 88%, transparent)',
               boxShadow: 'var(--shadow-paper)',
@@ -914,7 +914,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
                 pageEntries.length
               )
             }
-            className="folio-tactile-btn pointer-events-auto w-9 h-9 flex items-center justify-center rounded-full opacity-35 hover:opacity-100 focus-visible:opacity-100 disabled:!opacity-0 disabled:pointer-events-none cursor-pointer transition-opacity"
+            className="folio-tactile-btn pointer-events-auto w-9 h-9 flex items-center justify-center folio-radius-pill opacity-35 hover:opacity-100 focus-visible:opacity-100 disabled:!opacity-0 disabled:pointer-events-none cursor-pointer transition-opacity"
             style={{
               backgroundColor: 'color-mix(in srgb, var(--bg-surface) 88%, transparent)',
               boxShadow: 'var(--shadow-paper)',
@@ -927,14 +927,14 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
         </div>
       )}
 
-      {/* Whisper-Quiet Bottom-Right Zoom Pill (fades into background during focused reading) */}
+      {/* Quiet Bottom-Right Zoom Pill (aligned with toolbar baseline inside canvas stage) */}
       <div
-        className={`hidden md:flex fixed right-4 z-20 items-center gap-0.5 px-1.5 py-0.5 border rounded-full folio-tray-shadow text-[11px] tabular-nums transition-opacity duration-200 ${
+        className={`hidden md:flex absolute right-4 z-20 items-center gap-0.5 px-1.5 py-1 border folio-radius-control folio-tray-shadow text-xs tabular-nums transition-opacity duration-200 ${
           bookZenMode
             ? 'opacity-0 pointer-events-none'
             : mode === 'read' && !hudVisible && Math.abs(zoom - 1) < 0.02
-              ? 'opacity-25 hover:opacity-100 focus-within:opacity-100'
-              : 'opacity-65 hover:opacity-100 focus-within:opacity-100'
+              ? 'opacity-30 hover:opacity-100 focus-within:opacity-100'
+              : 'opacity-80 hover:opacity-100 focus-within:opacity-100'
         }`}
         style={{
           bottom: 'calc(16px + var(--safe-bottom))',
@@ -946,11 +946,11 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
         <button
           type="button"
           onClick={() => adjustZoom(docHash, -0.15)}
-          className="folio-tactile-btn w-6 h-6 flex items-center justify-center rounded-full hover:bg-black/5 cursor-pointer"
+          className="folio-tactile-btn folio-hover w-7 h-7 flex items-center justify-center folio-radius-control cursor-pointer"
           title="Zoom out"
           aria-label="Zoom out"
         >
-          <Minus size={11.5} />
+          <Minus size={12} />
         </button>
         <button
           type="button"
@@ -963,11 +963,11 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
         <button
           type="button"
           onClick={() => adjustZoom(docHash, 0.15)}
-          className="folio-tactile-btn w-6 h-6 flex items-center justify-center rounded-full hover:bg-black/5 cursor-pointer"
+          className="folio-tactile-btn folio-hover w-7 h-7 flex items-center justify-center folio-radius-control cursor-pointer"
           title="Zoom in"
           aria-label="Zoom in"
         >
-          <Plus size={11.5} />
+          <Plus size={12} />
         </button>
       </div>
 

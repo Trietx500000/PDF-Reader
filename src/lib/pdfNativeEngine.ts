@@ -103,14 +103,22 @@ export class NativePdfiumEngine implements PdfEngine {
   private textCache = new SieveCache<string, TextLayerSpan[]>(MAX_TEXT_CACHE);
   private renderTokens = new WeakMap<HTMLCanvasElement, number>();
 
-  async loadDocument(docHash: string): Promise<never> {
+  async loadDocument(
+    docHash: string,
+    _bytes?: Uint8Array,
+    _diskByteLength?: number,
+    options?: { safeMode?: boolean }
+  ): Promise<never> {
     const existing = this.loadedDocs.get(docHash);
     if (existing) {
       this.loadedDocs.delete(docHash);
       this.loadedDocs.set(docHash, existing);
       return existing as unknown as never;
     }
-    const info = await invoke<NativeDocInfo>('pdf_native_doc_info', { docHash });
+    const info = await invoke<NativeDocInfo>('pdf_native_doc_info', {
+      docHash,
+      safeMode: Boolean(options?.safeMode),
+    });
     this.loadedDocs.set(docHash, info);
     if (Array.isArray(info.pageAspects) && info.pageAspects.length > 0) {
       this.pageAspectsCache.set(docHash, new Float32Array(info.pageAspects));
