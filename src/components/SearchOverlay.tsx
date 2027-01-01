@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { BookOpen, FileText, Search, X } from 'lucide-react';
 import type { SearchMatch } from '@/types/folio';
 import { searchLibrary, searchLibraryMetadata } from '@/lib/searchEngine';
@@ -7,6 +7,15 @@ import { ModalShell } from '@/components/ModalShell';
 
 export const SearchOverlay: React.FC = () => {
   const open = useFolioStore((s) => s.searchOpen);
+  const [query, setQuery] = useState('');
+  if (!open) return null;
+  return <SearchOverlayInner query={query} setQuery={setQuery} />;
+};
+
+const SearchOverlayInner: React.FC<{
+  query: string;
+  setQuery: React.Dispatch<React.SetStateAction<string>>;
+}> = ({ query, setQuery }) => {
   const setOpen = useFolioStore((s) => s.setSearchOpen);
   const globalMode = useFolioStore((s) => s.searchGlobalMode);
   const initialQuery = useFolioStore((s) => s.searchInitialQuery);
@@ -17,22 +26,21 @@ export const SearchOverlay: React.FC = () => {
   const setCurrentPage = useFolioStore((s) => s.setCurrentPage);
   const setPendingSearchJump = useFolioStore((s) => s.setPendingSearchJump);
 
-  const [query, setQuery] = useState('');
-  const [scopeAll, setScopeAll] = useState(true);
+  const [scopeAll, setScopeAll] = useState(
+    () => globalMode || !activeDocHash || screen === 'desk'
+  );
   const [matches, setMatches] = useState<SearchMatch[]>([]);
   const [activeIdx, setActiveIdx] = useState(0);
   const [loading, setLoading] = useState(false);
+  const resultsContainerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (open) {
-      setScopeAll(globalMode || !activeDocHash || screen === 'desk');
-      if (initialQuery) setQuery(initialQuery);
-      setActiveIdx(0);
-    }
-  }, [open, globalMode, activeDocHash, screen, initialQuery]);
+    setScopeAll(globalMode || !activeDocHash || screen === 'desk');
+    if (initialQuery) setQuery(initialQuery);
+    setActiveIdx(0);
+  }, [globalMode, activeDocHash, screen, initialQuery, setQuery]);
 
   useEffect(() => {
-    if (!open) return;
     const trimmed = query.trim();
     if (!trimmed) {
       setMatches([]);
@@ -51,21 +59,32 @@ export const SearchOverlay: React.FC = () => {
     const timer = setTimeout(() => {
       void searchLibrary(trimmed, {
         onlyDocHash: targetDoc,
-      }).then((pageHits) => {
-        if (cancelled) return;
-        const seen = new Set(titleHits.map((m) => `${m.docHash}:${m.pageNum}`));
-        const dedupedPages = pageHits.filter(
-          (m) => !seen.has(`${m.docHash}:${m.pageNum}`)
-        );
-        setMatches([...titleHits, ...dedupedPages]);
-        setLoading(false);
-      });
+      })
+        .then((pageHits) => {
+          if (cancelled) return;
+          const seen = new Set(titleHits.map((m) => `${m.docHash}:${m.pageNum}`));
+          const dedupedPages = pageHits.filter(
+            (m) => !seen.has(`${m.docHash}:${m.pageNum}`)
+          );
+          setMatches([...titleHits, ...dedupedPages]);
+          setLoading(false);
+        })
+        .catch(() => {
+          if (!cancelled) setLoading(false);
+        });
     }, 90);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [query, scopeAll, activeDocHash, library, open]);
+  }, [query, scopeAll, activeDocHash, library]);
+
+  useEffect(() => {
+    const container = resultsContainerRef.current;
+    if (!container) return;
+    const activeEl = container.querySelector<HTMLElement>(`[data-search-idx="${activeIdx}"]`);
+    activeEl?.scrollIntoView({ block: 'nearest' });
+  }, [activeIdx, matches.length]);
 
   const handleSelectMatch = async (m: SearchMatch) => {
     if (m.isTitleMatch) {
@@ -87,7 +106,7 @@ export const SearchOverlay: React.FC = () => {
 
   return (
     <ModalShell
-      open={open}
+      open
       onClose={() => setOpen(false)}
       ariaLabel="Search documents and passages"
       align="top"
@@ -147,7 +166,7 @@ export const SearchOverlay: React.FC = () => {
         </button>
       </div>
 
-      <div className="max-h-[56vh] overflow-y-auto p-2 space-y-1">
+      <div ref={resultsContainerRef} className="max-h-[56vh] overflow-y-auto p-2 space-y-1">
         {!query.trim() && (
           <div className="py-8 text-center text-[13px]" style={{ color: 'var(--text-muted)' }}>
             {library.length > 0
@@ -168,6 +187,7 @@ export const SearchOverlay: React.FC = () => {
             <button
               key={`${m.docHash}-${m.isTitleMatch ? 'doc' : m.pageNum}-${idx}`}
               type="button"
+              data-search-idx={idx}
               onMouseEnter={() => setActiveIdx(idx)}
               onClick={() => void handleSelectMatch(m)}
               className="folio-hover w-full text-left p-2.5 folio-radius-control transition-colors flex flex-col gap-1 cursor-pointer"

@@ -11,11 +11,14 @@ import { useFolioStore } from '@/store/useFolioStore';
 
 export const AppearanceStudioModal: React.FC = () => {
   const open = useFolioStore((s) => s.appearanceStudioOpen);
+  if (!open) return null;
+  return <AppearanceStudioInner />;
+};
+
+const AppearanceStudioInner: React.FC = () => {
   const setOpen = useFolioStore((s) => s.setAppearanceStudioOpen);
   const preferences = useFolioStore((s) => s.preferences);
   const updatePreference = useFolioStore((s) => s.updatePreference);
-
-  if (!open) return null;
 
   return (
     <aside

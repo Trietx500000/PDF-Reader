@@ -35,8 +35,11 @@ export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({ isEpub = false
   const editTool = useFolioStore((s) => s.editTool);
   const setEditTool = useFolioStore((s) => s.setEditTool);
   const activeDocHash = useFolioStore((s) => s.activeDocHash);
-  const sidecars = useFolioStore((s) => s.sidecars);
-  const selectedElement = useFolioStore((s) => s.selectedElement);
+  const selectedTextBox = useFolioStore((s) =>
+    s.activeDocHash && s.selectedElement?.kind === 'text'
+      ? s.sidecars[s.activeDocHash]?.textBoxes.find((tb) => tb.id === s.selectedElement!.id)
+      : undefined
+  );
   const defaultTextFont = useFolioStore((s) => s.defaultTextFont);
   const defaultTextSizePt = useFolioStore((s) => s.defaultTextSizePt);
   const defaultTextColor = useFolioStore((s) => s.defaultTextColor);
@@ -55,10 +58,6 @@ export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({ isEpub = false
   const canUndo = useFolioStore((s) => s.canUndo());
   const canRedo = useFolioStore((s) => s.canRedo());
 
-  const selectedTextBox =
-    activeDocHash && selectedElement?.kind === 'text'
-      ? sidecars[activeDocHash]?.textBoxes.find((tb) => tb.id === selectedElement.id)
-      : undefined;
   const showMobileTextBar =
     mode === 'edit' && (editTool === 'text' || Boolean(selectedTextBox));
 

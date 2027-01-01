@@ -2,12 +2,12 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@/styles/index.css';
 import { App } from '@/App';
+import { isTauriRuntime } from '@/lib/platform';
 
 const inTauriShell =
-  typeof window !== 'undefined' &&
-  (Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) ||
-    window.location.hostname === 'tauri.localhost' ||
-    window.location.protocol === 'tauri:');
+  isTauriRuntime() ||
+  (typeof window !== 'undefined' &&
+    (window.location.hostname === 'tauri.localhost' || window.location.protocol === 'tauri:'));
 
 if (typeof document !== 'undefined') {
   const fontsLink = document.getElementById('folio-google-fonts') as HTMLLinkElement | null;

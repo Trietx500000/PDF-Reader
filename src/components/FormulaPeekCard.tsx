@@ -13,8 +13,37 @@ import {
 } from 'lucide-react';
 import type { FormulaPeekItem } from '@/types/folio';
 import { prepareMixTexFromUrl, recognizeFormulaLatex } from '@/lib/ocrModels';
-import { renderLatexOnly } from '@/lib/mathRender';
 import { useFolioStore } from '@/store/useFolioStore';
+
+type MathRenderModule = typeof import('@/lib/mathRender');
+let cachedMathRender: MathRenderModule | null = null;
+let mathRenderLoadPromise: Promise<MathRenderModule> | null = null;
+
+function loadMathRender(): Promise<MathRenderModule> {
+  if (cachedMathRender) return Promise.resolve(cachedMathRender);
+  if (!mathRenderLoadPromise) {
+    mathRenderLoadPromise = Promise.all([
+      import('@/lib/mathRender'),
+      typeof document !== 'undefined'
+        ? // @ts-expect-error Vite bundles CSS side-effect import
+          import('katex/dist/katex.min.css').catch(() => undefined)
+        : Promise.resolve(undefined),
+    ]).then(([mod]) => {
+      cachedMathRender = mod;
+      return mod;
+    });
+  }
+  return mathRenderLoadPromise;
+}
+
+function escapeFallbackHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 interface FormulaPeekCardProps {
   docHash: string;
@@ -25,7 +54,6 @@ export const FormulaPeekCard: React.FC<FormulaPeekCardProps> = ({ docHash, peek 
   const updateFormulaPeek = useFolioStore((s) => s.updateFormulaPeek);
   const removeFormulaPeek = useFolioStore((s) => s.removeFormulaPeek);
   const preferences = useFolioStore((s) => s.preferences);
-  const sidecars = useFolioStore((s) => s.sidecars);
   const addMathNode = useFolioStore((s) => s.addMathNode);
   const setSelectedElement = useFolioStore((s) => s.setSelectedElement);
   const setScreen = useFolioStore((s) => s.setScreen);
@@ -35,12 +63,24 @@ export const FormulaPeekCard: React.FC<FormulaPeekCardProps> = ({ docHash, peek 
   const [ocrLatex, setOcrLatex] = useState<string | null>(null);
   const [ocrError, setOcrError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [mathRender, setMathRender] = useState<MathRenderModule | null>(() => cachedMathRender);
   const dragRef = useRef<{ sx: number; sy: number; ox: number; oy: number } | null>(null);
   const cleanupDragRef = useRef<(() => void) | null>(null);
   const updateRef = useRef(updateFormulaPeek);
   updateRef.current = updateFormulaPeek;
 
   useEffect(() => () => cleanupDragRef.current?.(), []);
+
+  useEffect(() => {
+    if (ocrLatex === null || mathRender) return;
+    let cancelled = false;
+    void loadMathRender().then((mod) => {
+      if (!cancelled) setMathRender(mod);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [ocrLatex, mathRender]);
 
   const maxVisibleWidth =
     typeof window !== 'undefined' ? Math.min(peek.widthPx, Math.max(220, window.innerWidth - 16)) : peek.widthPx;
@@ -106,6 +146,7 @@ export const FormulaPeekCard: React.FC<FormulaPeekCardProps> = ({ docHash, peek 
     setScanning(true);
     setOcrError(null);
     setCopied(false);
+    void loadMathRender().then((mod) => setMathRender(mod));
     try {
       const prepared = await prepareMixTexFromUrl(peek.dataUrl);
       const res = await recognizeFormulaLatex({
@@ -138,7 +179,7 @@ export const FormulaPeekCard: React.FC<FormulaPeekCardProps> = ({ docHash, peek 
 
   const handleInsertMathNote = () => {
     if (!ocrLatex) return;
-    const activeSidecar = sidecars[docHash];
+    const activeSidecar = useFolioStore.getState().sidecars[docHash];
     const pageOrder = activeSidecar?.pageOrder ?? [];
     const currentPage = Math.max(1, activeSidecar?.currentPage ?? 1);
     const targetEntry =
@@ -274,7 +315,9 @@ export const FormulaPeekCard: React.FC<FormulaPeekCardProps> = ({ docHash, peek 
                       borderColor: 'var(--border-subtle)',
                     }}
                     dangerouslySetInnerHTML={{
-                      __html: renderLatexOnly(ocrLatex ?? ''),
+                      __html: mathRender
+                        ? mathRender.renderLatexOnly(ocrLatex ?? '')
+                        : `<code>${escapeFallbackHtml(ocrLatex ?? '')}</code>`,
                     }}
                   />
                   <textarea

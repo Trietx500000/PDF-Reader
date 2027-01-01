@@ -171,6 +171,24 @@ export function hitTestStrokeNormalized(
 const MAX_INK_DPR = 1.5;
 const MAX_INK_CANVAS_PIXELS = 2_500_000;
 
+interface CommittedLayerPaintSnapshot {
+  canvas: HTMLCanvasElement;
+  targetW: number;
+  targetH: number;
+  coordW: number;
+  coordH: number;
+  widthPx: number;
+  heightPx: number;
+  dpr: number;
+  themeId: string;
+  penSetId: string;
+  isDarkPage: boolean;
+  penSmoothing: number;
+  gpuRestoreNonce: number;
+  selectedStrokeId: string | null;
+  strokes: InkStroke[];
+}
+
 interface CachedStrokeGeometry {
   coordH: number;
   smoothing: number;
@@ -289,6 +307,8 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
   const svgRef = useRef<SVGSVGElement>(null);
   const highlighterCanvasRef = useRef<HTMLCanvasElement>(null);
   const penCanvasRef = useRef<HTMLCanvasElement>(null);
+  const prevHighlighterPaintRef = useRef<CommittedLayerPaintSnapshot | null>(null);
+  const prevPenPaintRef = useRef<CommittedLayerPaintSnapshot | null>(null);
   const svgRectRef = useRef<DOMRect | null>(null);
   const draftPathRef = useRef<SVGPathElement>(null);
   const draftPointsRef = useRef<[number, number, number][] | null>(null);
@@ -577,14 +597,21 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
   // Bake unselected committed strokes onto 1-2 static GPU canvases (0 canvases when
   // page has no ink) so scrolling/zooming 500+ stroke pages composites flat textures
   // at 120-300Hz instead of hundreds of live mix-blend-mode SVG DOM nodes.
+  // Uses O(1) incremental canvas draw strictly when buffers, layout/visual deps,
+  // and element-wise prefix reference equality all hold.
   useEffect(() => {
     const paintLayer = (
       canvas: HTMLCanvasElement | null,
       active: boolean,
-      multiplyLayer: boolean
+      multiplyLayer: boolean,
+      prevRef: React.MutableRefObject<CommittedLayerPaintSnapshot | null>
     ) => {
-      if (!canvas) return;
+      if (!canvas) {
+        prevRef.current = null;
+        return;
+      }
       if (!active || widthPx <= 0 || heightPx <= 0) {
+        prevRef.current = null;
         if (canvas.width !== 0 || canvas.height !== 0) {
           canvas.width = 0;
           canvas.height = 0;
@@ -602,31 +629,108 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
         targetW = Math.max(1, Math.round(targetW * s));
         targetH = Math.max(1, Math.round(targetH * s));
       }
-      if (canvas.width !== targetW || canvas.height !== targetH) {
+
+      const prev = prevRef.current;
+      let canIncremental = false;
+      if (
+        prev !== null &&
+        prev.canvas === canvas &&
+        canvas.width > 0 &&
+        canvas.height > 0 &&
+        canvas.width === targetW &&
+        canvas.height === targetH &&
+        prev.targetW === targetW &&
+        prev.targetH === targetH &&
+        prev.coordW === coordW &&
+        prev.coordH === coordH &&
+        prev.widthPx === widthPx &&
+        prev.heightPx === heightPx &&
+        prev.dpr === rawDpr &&
+        prev.themeId === themeId &&
+        prev.penSetId === penSetId &&
+        prev.isDarkPage === isDarkPage &&
+        prev.penSmoothing === penSmoothing &&
+        prev.gpuRestoreNonce === gpuRestoreNonce &&
+        prev.selectedStrokeId === selectedStrokeId &&
+        strokes.length > prev.strokes.length
+      ) {
+        canIncremental = true;
+        for (let i = 0; i < prev.strokes.length; i++) {
+          if (prev.strokes[i] !== strokes[i]) {
+            canIncremental = false;
+            break;
+          }
+        }
+      }
+
+      if (!canIncremental && (canvas.width !== targetW || canvas.height !== targetH)) {
         canvas.width = targetW;
         canvas.height = targetH;
       }
       const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.clearRect(0, 0, targetW, targetH);
-      ctx.setTransform(targetW / coordW, 0, 0, targetH / coordH, 0, 0);
-
-      for (const { st, geom } of strokeGeometries) {
-        if (Boolean(st.multiply) !== multiplyLayer || st.id === selectedStrokeId) {
-          continue;
-        }
-        if (!geom.path2d) continue;
-        ctx.globalAlpha = st.opacity;
-        ctx.fillStyle = resolveStrokeDisplayColor(st, isDarkPage, themeId, penSetId);
-        ctx.fill(geom.path2d);
+      if (!ctx) {
+        prevRef.current = null;
+        return;
       }
-      ctx.globalAlpha = 1;
+
+      if (canIncremental && prev) {
+        ctx.setTransform(targetW / coordW, 0, 0, targetH / coordH, 0, 0);
+        for (let i = prev.strokes.length; i < strokeGeometries.length; i++) {
+          const { st, geom } = strokeGeometries[i];
+          if (Boolean(st.multiply) !== multiplyLayer || st.id === selectedStrokeId) {
+            continue;
+          }
+          if (!geom.path2d) continue;
+          ctx.globalAlpha = st.opacity;
+          ctx.fillStyle = resolveStrokeDisplayColor(st, isDarkPage, themeId, penSetId);
+          ctx.fill(geom.path2d);
+        }
+        ctx.globalAlpha = 1;
+      } else {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, targetW, targetH);
+        ctx.setTransform(targetW / coordW, 0, 0, targetH / coordH, 0, 0);
+
+        for (const { st, geom } of strokeGeometries) {
+          if (Boolean(st.multiply) !== multiplyLayer || st.id === selectedStrokeId) {
+            continue;
+          }
+          if (!geom.path2d) continue;
+          ctx.globalAlpha = st.opacity;
+          ctx.fillStyle = resolveStrokeDisplayColor(st, isDarkPage, themeId, penSetId);
+          ctx.fill(geom.path2d);
+        }
+        ctx.globalAlpha = 1;
+      }
+
+      prevRef.current = {
+        canvas,
+        targetW,
+        targetH,
+        coordW,
+        coordH,
+        widthPx,
+        heightPx,
+        dpr: rawDpr,
+        themeId,
+        penSetId,
+        isDarkPage,
+        penSmoothing,
+        gpuRestoreNonce,
+        selectedStrokeId,
+        strokes,
+      };
     };
 
-    paintLayer(highlighterCanvasRef.current, hasCommittedHighlighters, true);
-    paintLayer(penCanvasRef.current, hasCommittedPens, false);
+    paintLayer(
+      highlighterCanvasRef.current,
+      hasCommittedHighlighters,
+      true,
+      prevHighlighterPaintRef
+    );
+    paintLayer(penCanvasRef.current, hasCommittedPens, false, prevPenPaintRef);
   }, [
+    strokes,
     strokeGeometries,
     hasCommittedHighlighters,
     hasCommittedPens,
@@ -639,10 +743,13 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
     isDarkPage,
     themeId,
     penSetId,
+    penSmoothing,
   ]);
 
   useEffect(() => {
     const onReleaseGpu = () => {
+      prevHighlighterPaintRef.current = null;
+      prevPenPaintRef.current = null;
       const hi = highlighterCanvasRef.current;
       const pen = penCanvasRef.current;
       if (hi) {
@@ -669,6 +776,8 @@ export const InkCanvas: React.FC<InkCanvasProps> = ({
     const hi = highlighterCanvasRef.current;
     const pen = penCanvasRef.current;
     return () => {
+      prevHighlighterPaintRef.current = null;
+      prevPenPaintRef.current = null;
       if (hi) {
         hi.width = 0;
         hi.height = 0;

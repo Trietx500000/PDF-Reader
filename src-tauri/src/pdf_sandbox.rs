@@ -1169,9 +1169,98 @@ mod linux_os {
         }
     }
 
-    /// Enforces `PR_SET_NO_NEW_PRIVS`, `RLIMIT_CORE = 0`, and on x86_64 installs a
-    /// `seccomp-bpf` filter returning `EPERM` on networking, exec, fork, ptrace, and
-    /// filesystem mutations (while killing non-x86_64 ABI bypass attempts).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    unsafe fn install_seccomp_bpf(
+        audit_arch: u32,
+        sys_seccomp: i64,
+        reject_x32: bool,
+        blocked: &[u32],
+    ) -> bool {
+        const BPF_LD_W_ABS: u16 = 0x20;
+        const BPF_JMP_JEQ_K: u16 = 0x15;
+        const BPF_JMP_JGE_K: u16 = 0x35;
+        const BPF_RET_K: u16 = 0x06;
+        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+        const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM (1)
+        const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+        const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+        const SECCOMP_SET_MODE_FILTER: u64 = 1;
+
+        debug_assert!(blocked.len() < 254);
+        let mut prog: Vec<SockFilter> = Vec::with_capacity(blocked.len() + 7);
+        // Check arch == audit_arch (offset 4 in seccomp_data)
+        prog.push(SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: 4,
+        });
+        prog.push(SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 1,
+            jf: 0,
+            k: audit_arch,
+        });
+        prog.push(SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_KILL_PROCESS,
+        });
+        // Load syscall nr (offset 0 in seccomp_data)
+        prog.push(SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        });
+        if reject_x32 {
+            // Reject x32 ABI syscalls (nr >= 0x4000_0000) so callers cannot bypass x86_64 numbers
+            prog.push(SockFilter {
+                code: BPF_JMP_JGE_K,
+                jt: (blocked.len() + 1) as u8,
+                jf: 0,
+                k: X32_SYSCALL_BIT,
+            });
+        }
+        let total = blocked.len();
+        for (idx, &nr) in blocked.iter().enumerate() {
+            let jump_to_kill = (total - idx) as u8;
+            prog.push(SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: jump_to_kill,
+                jf: 0,
+                k: nr,
+            });
+        }
+        prog.push(SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        });
+        prog.push(SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO_EPERM,
+        });
+
+        let fprog = SockFprog {
+            len: prog.len() as u16,
+            filter: prog.as_ptr(),
+        };
+        syscall(
+            sys_seccomp,
+            SECCOMP_SET_MODE_FILTER,
+            0u64,
+            (&fprog as *const SockFprog) as u64,
+        ) == 0
+    }
+
+    /// Enforces `PR_SET_NO_NEW_PRIVS`, `RLIMIT_CORE = 0`, and on `x86_64` / `aarch64`
+    /// installs a `seccomp-bpf` filter returning `EPERM` on networking, exec, fork,
+    /// ptrace, and filesystem mutations (while killing foreign ABI bypass attempts).
     /// Note: `RLIMIT_AS` is intentionally omitted because `folio` links `libwebkit2gtk` /
     /// `libjavascriptcoregtk`, whose constructor reserves multi-GB `PROT_NONE` virtual
     /// address space before `main()` runs.
@@ -1197,18 +1286,9 @@ mod linux_os {
 
             #[cfg(target_arch = "x86_64")]
             {
-                // BPF constants for x86_64 seccomp-bpf
-                const BPF_LD_W_ABS: u16 = 0x20;
-                const BPF_JMP_JEQ_K: u16 = 0x15;
-                const BPF_RET_K: u16 = 0x06;
-                const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
-                const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM (1)
-                const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
                 const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
                 const SYS_SECCOMP: i64 = 317;
-                const SECCOMP_SET_MODE_FILTER: u64 = 1;
-
-                // Blocked x86_64 syscall numbers: networking, exec, process/fs mutation, ptrace
+                // Blocked x86_64 syscall numbers: networking, exec, process/fs mutation, ptrace, io_uring
                 const BLOCKED: &[u32] = &[
                     41,  // socket
                     42,  // connect
@@ -1219,87 +1299,88 @@ mod linux_os {
                     57,  // fork
                     58,  // vfork
                     59,  // execve
+                    76,  // truncate
+                    77,  // ftruncate
                     82,  // rename
                     83,  // mkdir
                     84,  // rmdir
+                    85,  // creat
+                    86,  // link
                     87,  // unlink
+                    88,  // symlink
                     90,  // chmod
                     91,  // fchmod
                     92,  // chown
+                    93,  // fchown
+                    94,  // lchown
                     101, // ptrace
+                    133, // mknod
                     165, // mount
                     166, // umount2
+                    258, // mkdirat
+                    259, // mknodat
+                    260, // fchownat
                     263, // unlinkat
                     264, // renameat
+                    265, // linkat
+                    266, // symlinkat
+                    268, // fchmodat
                     288, // accept4
                     310, // process_vm_readv
                     311, // process_vm_writev
                     316, // renameat2
                     322, // execveat
+                    425, // io_uring_setup
+                    426, // io_uring_enter
+                    427, // io_uring_register
+                    452, // fchmodat2
                 ];
-
-                let mut prog: Vec<SockFilter> = Vec::with_capacity(BLOCKED.len() + 6);
-                // Check arch == AUDIT_ARCH_X86_64 (offset 4 in seccomp_data)
-                prog.push(SockFilter {
-                    code: BPF_LD_W_ABS,
-                    jt: 0,
-                    jf: 0,
-                    k: 4,
-                });
-                prog.push(SockFilter {
-                    code: BPF_JMP_JEQ_K,
-                    jt: 1,
-                    jf: 0,
-                    k: AUDIT_ARCH_X86_64,
-                });
-                prog.push(SockFilter {
-                    code: BPF_RET_K,
-                    jt: 0,
-                    jf: 0,
-                    k: SECCOMP_RET_KILL_PROCESS,
-                });
-                // Load syscall nr (offset 0 in seccomp_data)
-                prog.push(SockFilter {
-                    code: BPF_LD_W_ABS,
-                    jt: 0,
-                    jf: 0,
-                    k: 0,
-                });
-                let total = BLOCKED.len();
-                for (idx, &nr) in BLOCKED.iter().enumerate() {
-                    let jump_to_kill = (total - idx) as u8;
-                    prog.push(SockFilter {
-                        code: BPF_JMP_JEQ_K,
-                        jt: jump_to_kill,
-                        jf: 0,
-                        k: nr,
-                    });
-                }
-                prog.push(SockFilter {
-                    code: BPF_RET_K,
-                    jt: 0,
-                    jf: 0,
-                    k: SECCOMP_RET_ALLOW,
-                });
-                prog.push(SockFilter {
-                    code: BPF_RET_K,
-                    jt: 0,
-                    jf: 0,
-                    k: SECCOMP_RET_ERRNO_EPERM,
-                });
-
-                let fprog = SockFprog {
-                    len: prog.len() as u16,
-                    filter: prog.as_ptr(),
-                };
-                if syscall(
-                    SYS_SECCOMP,
-                    SECCOMP_SET_MODE_FILTER,
-                    0u64,
-                    (&fprog as *const SockFprog) as u64,
-                ) == 0
-                {
+                if install_seccomp_bpf(AUDIT_ARCH_X86_64, SYS_SECCOMP, true, BLOCKED) {
                     applied.push("seccomp-bpf (No Network / Exec / Fork / Ptrace / FS Writes)".to_string());
+                }
+            }
+
+            #[cfg(target_arch = "aarch64")]
+            {
+                const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
+                const SYS_SECCOMP: i64 = 277;
+                // Blocked aarch64 (asm-generic/unistd.h) syscall numbers:
+                // networking, exec, fs mutation, ptrace, io_uring
+                const BLOCKED: &[u32] = &[
+                    33,  // mknodat
+                    34,  // mkdirat
+                    35,  // unlinkat
+                    36,  // symlinkat
+                    37,  // linkat
+                    38,  // renameat
+                    39,  // umount2
+                    40,  // mount
+                    45,  // truncate
+                    46,  // ftruncate
+                    52,  // fchmod
+                    53,  // fchmodat
+                    54,  // fchownat
+                    55,  // fchown
+                    117, // ptrace
+                    198, // socket
+                    199, // socketpair
+                    200, // bind
+                    201, // listen
+                    202, // accept
+                    203, // connect
+                    221, // execve
+                    242, // accept4
+                    270, // process_vm_readv
+                    271, // process_vm_writev
+                    276, // renameat2
+                    281, // execveat
+                    425, // io_uring_setup
+                    426, // io_uring_enter
+                    427, // io_uring_register
+                    452, // fchmodat2
+                ];
+                if install_seccomp_bpf(AUDIT_ARCH_AARCH64, SYS_SECCOMP, false, BLOCKED) {
+                    applied.push("seccomp-bpf (No Network / Exec / Ptrace / FS Writes)".to_string());
                 }
             }
         }
@@ -1765,7 +1846,7 @@ pub struct SandboxClient {
     open_order: VecDeque<u64>,
     crash_retries: HashMap<u64, u8>,
     read_buf: Vec<u8>,
-    touched_safe_mode: bool,
+    safe_mode_doc_ids: std::collections::HashSet<u64>,
     pub mode: String,
     pub mitigations: Vec<String>,
 }
@@ -1790,7 +1871,7 @@ impl SandboxClient {
             open_order: VecDeque::new(),
             crash_retries: HashMap::new(),
             read_buf: vec![0u8; MAX_BROKER_READ_BYTES],
-            touched_safe_mode: false,
+            safe_mode_doc_ids: std::collections::HashSet::new(),
             mode: "os-sandbox".to_string(),
             mitigations: Vec::new(),
         };
@@ -1804,7 +1885,7 @@ impl SandboxClient {
         self.open_order.clear();
         self.hash_to_id.clear();
         self.crash_retries.clear();
-        self.touched_safe_mode = false;
+        self.safe_mode_doc_ids.clear();
     }
 
     fn ensure_spawned(&mut self) -> Result<(), String> {
@@ -1885,14 +1966,22 @@ impl SandboxClient {
             .len();
         let id = self.next_doc_id;
         self.next_doc_id = self.next_doc_id.saturating_add(1);
-        // Evict only the oldest inactive handle instead of wiping active handles
+        // Evict only the oldest inactive handle instead of wiping active handles;
+        // if an evicted handle belonged to a Safe View document, recycle the worker.
+        let mut evicted_safe = false;
         while self.open_files.len() >= MAX_BROKER_OPEN_FILES {
             let Some(old_id) = self.open_order.pop_front() else {
                 break;
             };
+            if self.safe_mode_doc_ids.remove(&old_id) {
+                evicted_safe = true;
+            }
             self.open_files.remove(&old_id);
             self.crash_retries.remove(&old_id);
             self.hash_to_id.retain(|_, v| *v != old_id);
+        }
+        if evicted_safe {
+            self.recycle();
         }
         self.hash_to_id.insert(doc_hash.to_string(), id);
         self.open_files.insert(id, (file, len));
@@ -2019,8 +2108,16 @@ impl SandboxClient {
         }
     }
 
-    pub fn doc_info(&mut self, doc_hash: &str, path: &Path) -> Result<NativeDocInfo, String> {
+    pub fn doc_info(
+        &mut self,
+        doc_hash: &str,
+        path: &Path,
+        safe_mode: bool,
+    ) -> Result<NativeDocInfo, String> {
         let (doc_id, file_len) = self.register_doc(doc_hash, path)?;
+        if safe_mode {
+            self.safe_mode_doc_ids.insert(doc_id);
+        }
         let req = serde_json::to_vec(&DocOpenArgs { doc_id, file_len }).map_err(|e| e.to_string())?;
         let resp = self.call_raw(CMD_DOC_INFO, &req, Some(doc_id))?;
         serde_json::from_slice(&resp).map_err(|e| e.to_string())
@@ -2056,10 +2153,10 @@ impl SandboxClient {
         max_pixels: Option<i64>,
         safe_mode: bool,
     ) -> Result<Vec<u8>, String> {
-        if safe_mode {
-            self.touched_safe_mode = true;
-        }
         let (doc_id, file_len) = self.register_doc(doc_hash, path)?;
+        if safe_mode {
+            self.safe_mode_doc_ids.insert(doc_id);
+        }
         let req = serde_json::to_vec(&RenderRgbaArgs {
             doc_id,
             file_len,
@@ -2113,11 +2210,13 @@ impl SandboxClient {
     }
 
     pub fn evict(&mut self, doc_hash: &str) {
-        if self.touched_safe_mode {
-            // Recycle the sandbox process after any Safe View (high-risk) PDF closes
-            // so a compromised worker cannot inspect subsequent clean documents.
-            self.recycle();
-            return;
+        if let Some(&doc_id) = self.hash_to_id.get(doc_hash) {
+            if self.safe_mode_doc_ids.contains(&doc_id) {
+                // Recycle the sandbox process when a Safe View (high-risk) PDF closes
+                // so a compromised worker cannot inspect subsequent clean documents.
+                self.recycle();
+                return;
+            }
         }
         if let Some(doc_id) = self.hash_to_id.remove(doc_hash) {
             self.open_files.remove(&doc_id);
@@ -2130,26 +2229,25 @@ impl SandboxClient {
     }
 
     pub fn prune(&mut self, keep_hashes: &[String], max_keep: usize) {
-        if self.touched_safe_mode {
-            let still_kept = keep_hashes
-                .iter()
-                .take(max_keep)
-                .any(|h| self.hash_to_id.contains_key(h));
-            if !still_kept {
-                self.recycle();
-                return;
-            }
-        }
         let keep_ids: Vec<u64> = keep_hashes
             .iter()
             .take(max_keep)
             .filter_map(|h| self.hash_to_id.get(h).copied())
             .collect();
         let keep_set: std::collections::HashSet<u64> = keep_ids.iter().copied().collect();
+        if self
+            .safe_mode_doc_ids
+            .iter()
+            .any(|id| !keep_set.contains(id))
+        {
+            self.recycle();
+            return;
+        }
         self.hash_to_id.retain(|_, id| keep_set.contains(id));
         self.open_files.retain(|id, _| keep_set.contains(id));
         self.open_order.retain(|id| keep_set.contains(id));
         self.crash_retries.retain(|id, _| keep_set.contains(id));
+        self.safe_mode_doc_ids.retain(|id| keep_set.contains(id));
         if let Ok(req) = serde_json::to_vec(&PruneArgs { keep_ids, max_keep }) {
             let _ = self.call_raw(CMD_PRUNE, &req, None);
         }
@@ -2245,7 +2343,7 @@ trailer << /Size 6 /Root 1 0 R >>\nstartxref\n403\n%%EOF\n";
         let tmp = std::env::temp_dir().join(format!("folio_sandbox_e2e_{}.pdf", std::process::id()));
         std::fs::write(&tmp, pdf).unwrap();
 
-        let info = client.doc_info("sb_e2e", &tmp).unwrap();
+        let info = client.doc_info("sb_e2e", &tmp, true).unwrap();
         assert_eq!(info.num_pages, 1);
 
         let meta = client.page_meta("sb_e2e", &tmp, 1).unwrap();
@@ -2272,10 +2370,17 @@ trailer << /Size 6 /Root 1 0 R >>\nstartxref\n403\n%%EOF\n";
         // Evicting after safe_mode=true must recycle (terminate & clear) the worker process
         client.evict("sb_e2e");
         assert!(client.proc.is_none());
-        // Subsequent call must transparently respawn a fresh clean worker
-        let info2 = client.doc_info("sb_e2e_2", &tmp).unwrap();
+        // Subsequent call must transparently respawn a fresh clean worker;
+        // doc_info(safe_mode = true) alone also triggers recycle on prune/evict
+        let info2 = client.doc_info("sb_e2e_2", &tmp, false).unwrap();
         assert_eq!(info2.num_pages, 1);
         client.evict("sb_e2e_2");
+        assert!(client.proc.is_some());
+
+        let info3 = client.doc_info("sb_e2e_safe_only", &tmp, true).unwrap();
+        assert_eq!(info3.num_pages, 1);
+        client.prune(&[], 0);
+        assert!(client.proc.is_none());
         let _ = std::fs::remove_file(&tmp);
     }
 

@@ -72,6 +72,11 @@ const PAPER_LOOKS: {
 
 export const ComfortPopover: React.FC = () => {
   const comfortOpen = useFolioStore((s) => s.comfortOpen);
+  if (!comfortOpen) return null;
+  return <ComfortPopoverInner />;
+};
+
+const ComfortPopoverInner: React.FC = () => {
   const setComfortOpen = useFolioStore((s) => s.setComfortOpen);
   const setAppearanceStudioOpen = useFolioStore((s) => s.setAppearanceStudioOpen);
   const preferences = useFolioStore((s) => s.preferences);
@@ -80,13 +85,11 @@ export const ComfortPopover: React.FC = () => {
   const lastLightThemeId = useFolioStore((s) => s.lastLightThemeId);
   const mode = useFolioStore((s) => s.mode);
   const screen = useFolioStore((s) => s.screen);
-  const activeDocHash = useFolioStore((s) => s.activeDocHash);
-  const library = useFolioStore((s) => s.library);
+  const activeFormat = useFolioStore((s) =>
+    s.activeDocHash ? s.library.find((d) => d.docHash === s.activeDocHash)?.format : undefined
+  );
 
-  if (!comfortOpen) return null;
-
-  const activeMeta = activeDocHash ? library.find((d) => d.docHash === activeDocHash) : undefined;
-  const isEpubReader = screen === 'reader' && activeMeta?.format === 'epub';
+  const isEpubReader = screen === 'reader' && activeFormat === 'epub';
   const effectiveFilter = resolveEffectiveOpticalFilter(preferences);
 
   const selectPaperLook = (look: (typeof PAPER_LOOKS)[number]) => {

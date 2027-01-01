@@ -20,7 +20,7 @@ Folio (**v2.1.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and 
 - **Free-Form Reading Desk:** Drag book covers to reorder your shelf (order persists across sessions and is not reset by re-opening a book), drag a cover onto a collection tab to move it, or use **Move Earlier / Move Later** from the cover `...` menu for touch and keyboard.
 - **Smooth Cursor-Anchored Zoom & Low-RAM Rendering:** `Ctrl+Wheel` / trackpad pinch zoom uses a GPU `transform: scale()` preview anchored under the pointer (no React re-render or reflow per tick) and commits the exact layout ~110 ms after the gesture settles. Pages render through an opaque HiDPI canvas capped at ~8.5 MP, with high-zoom (`> 1.75x`) **viewport tile rendering** so VRAM stays bounded to roughly one screenful, adaptive neighbor pre-render, and WebP thumbnails.
 - **Memory Hygiene:** Only the active tab plus one recent tab keep a parsed PDF resident (LRU eviction), closing a tab frees its undo history, sidecar, and security report, PDF.js `doc.cleanup()` runs on tab switch and when returning to the Desk, the invisible text layer mounts only on the current, hovered, or searched page, and blur-backed overlays were replaced by plain translucent surfaces.
-- **Pre-Parse Security Quarantine Gate:** Every PDF is deep-scanned (`pdf_security.rs` natively, mirrored in `pdfSecurityScan.ts` for Web/PWA) **before** PDFium or PDF.js ever parses it. Detects JavaScript, `/Launch`, XFA, hex-obfuscated keywords, polyglot headers (PE/ELF/ZIP/RAR/shebang/PHP/HTML), hex-encoded and dangerous URIs (`javascript:`, `ms-msdt:`, `search-ms:`, `smb://`, quadruple-slash `file:` bypasses), embedded executable payloads (PE/ELF/Mach-O/LNK/CAB), bounded `/ObjStm` inflation, decompression bombs, filter-chain bombs, and nesting bombs. Clean and `caution` PDFs open instantly; `high`-risk PDFs pause at a quarantine screen offering **Close & Delete** or **Open Anyway (Safe View)**, which disables form/annotation rendering, high-zoom tiling, and background indexing. Context-scoped string checks keep false positives near zero on LaTeX, Word 365 MathML, and NotebookLM PDFs.
+- **Pre-Parse Security Quarantine Gate:** Every PDF is deep-scanned (`pdf_security/` natively, mirrored in `pdfSecurityScan.ts` for Web/PWA) **before** PDFium or PDF.js ever parses it. Detects JavaScript, `/Launch`, XFA, hex-obfuscated keywords, polyglot headers (PE/ELF/ZIP/RAR/shebang/PHP/HTML), hex-encoded and dangerous URIs (`javascript:`, `ms-msdt:`, `search-ms:`, `smb://`, quadruple-slash `file:` bypasses), embedded executable payloads (PE/ELF/Mach-O/LNK/CAB), bounded `/ObjStm` inflation, decompression bombs, filter-chain bombs, and nesting bombs. Clean and `caution` PDFs open instantly; `high`-risk PDFs pause at a quarantine screen offering **Close & Delete** or **Open Anyway (Safe View)**, which disables form/annotation rendering, high-zoom tiling, and background indexing. Context-scoped string checks keep false positives near zero on LaTeX, Word 365 MathML, and NotebookLM PDFs.
 - **OS-Sandboxed PDFium Worker (Windows & Linux):** Native PDFium runs out-of-process in a sealed child of `folio.exe` (`--pdf-sandbox-worker`). On Windows: Restricted Token + Low Integrity + Win32 Job Object (no child processes, UI isolation, 1.5 GiB cap, kill-on-close) + ACG (`ProhibitDynamicCode`) + image-load hardening. On Linux: `PR_SET_NO_NEW_PRIVS`, `RLIMIT_AS`, and an x86_64 `seccomp-bpf` filter blocking network, exec, fork, ptrace, and filesystem mutation. The worker never receives a file path — PDFium reads bytes through a brokered pipe reader, and pages return as raw RGBA frames. A hostile PDF crashing PDFium only kills the sandbox child; `folio.exe` stays alive and respawns it. Symlink and post-import tamper (`mtime`) checks guard linked PDFs.
 - **Sharp Zoom & Visible Scrollbars:** Warm-toned 10px scrollbars with a stable gutter stay clearly visible beside the desk and pages, and zooming never flashes blank thanks to double-buffered canvas swaps.
 - **Graceful Recovery From Missing/Corrupt PDFs:** If a document's stored binary is missing or unreadable, the page sheet shows an inline "Unable to load page" card with the reason, and the Contents sidebar and Page Organizer simply skip thumbnails — no unhandled errors or blank crashes.
@@ -35,6 +35,8 @@ Folio (**v2.1.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and 
 - **Book & Scanned-PDF Text OCR:** PDFs made of photos or scans of book pages become selectable, copyable, highlightable, and searchable. Use **Scan Text** in the top bar to OCR the current page, a page range, or all image-only pages (with progress and stop), or the **Scan Text** box tool in Edit mode to copy text from a region. Results persist in `workspace.db` and feed full-book search. English (PP-OCR Lite) is the default model.
 - **Browsable OCR Model Manager:** Search and filter a catalog of OCR models by task (Book & Document Text vs Math & Formulas), language, and size — English (Lite / High Accuracy), Latin/European, Chinese + English, Korean, Cyrillic, Arabic, Greek, Hindi, and MixTeX — with resumable verified downloads, custom folders, per-category active model, and one shared ONNX Runtime.
 - **Region Screenshot & Context-Aware Right-Click:** Press `Ctrl+Shift+X` (or use **Snip** in the top bar) and drag a box on any page to capture a crisp 2x / 3x image, with optional annotations and paper look, then copy, save PNG / JPG, pin, paste onto the page, or send to OCR. Right-clicking now works in every mode and adapts to selected text, pasted images, math / text / highlight elements, or an empty page.
+- **Consistent Speed Across Web & Desktop:** Search, storage, EPUB, and export paths share the same code on Web/PWA and Tauri, with the fast native path chosen automatically when available. Single-document search on desktop goes through SQLite FTS5; on Web it uses a lazily rebuilt trigram + per-document index. Large files (`> 16 MiB`) stream through OPFS / disk instead of being held in memory, and KaTeX plus secondary modals load only when first used.
+- **Native Window Chrome Per OS:** macOS uses native window decorations and traffic lights (`tauri.macos.conf.json`), while Windows and Linux keep the frameless custom title bar. Fullscreen works the same on every desktop OS.
 - **Installable PWA & Zero-Android-Studio Mobile Support:** Built-in `vite-plugin-pwa` Warm Washi manifest (`#F5F2EA`, `display: "standalone"`, Workbox offline precaching + Google Fonts runtime caching), mobile safe-area inset layout (`env(safe-area-inset-top/bottom)`), mobile window-control hiding, and automated GitHub Actions `.apk` builds.
 
 ---
@@ -104,7 +106,7 @@ You can also install the production web build (`bun run build && bun run preview
 
 ### Tauri v2 Desktop App (with optional native PDFium backend)
 ```bash
-bun scripts/fetch-pdfium.ts            # win-x64 / linux-x64 / --platform android-arm64
+bun scripts/fetch-pdfium.ts            # win-x64 / linux-x64 / macOS / --platform android-arm64
 bun run tauri dev -- --features pdfium
 ```
 When built with `--features pdfium`, Folio uses a single-threaded native PDFium worker (`chromium/8179`, SHA-256 pinned) with zero-`ImageBitmap` raw RGBA IPC, selectable text spans, bookmarks, and Lane-2 background search indexing—cutting 1,400-page PDF Private Commit from `667 MB` (original PDF.js) / `494 MB` (tuned PDF.js) down to **`305 MB`** (−54%) — with `pdfium.dll` loaded only inside the isolated sandbox worker (`folio.exe` host stays at ~8 MB). Native AVX2 / ARM64 NEON SIMD handles optical filters, OCR preprocessing, and security-scan stream skipping, and committed ink strokes are baked onto cached canvases. Without `--features pdfium` (e.g., Web/PWA or macOS default builds), Folio falls back cleanly to lazy-loaded PDF.js. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for license details.
@@ -121,7 +123,22 @@ bun test
 bun run typecheck
 bun run audit:paths
 cargo test --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path src-tauri/Cargo.toml --test rust_challenger
 ```
+
+The live OS-sandbox test (`live_os_sandbox_worker_renders_pdf_over_brokered_pipe`) needs a `folio` binary built with PDFium first, and cannot run inside another sandbox (it spawns a restricted child process):
+```bash
+cargo build --manifest-path src-tauri/Cargo.toml --features pdfium --bin folio
+cargo test --manifest-path src-tauri/Cargo.toml --lib --features pdfium
+```
+On Windows, run these from a Visual Studio Developer prompt (`vcvars64.bat`) so the MSVC `link.exe` is used.
+
+### Performance Benchmarks
+```bash
+bun scripts/bench/folio-bench.ts
+cargo test --manifest-path src-tauri/Cargo.toml --test perf_bench --release --features pdfium -- --ignored --nocapture
+```
+The first covers Web search, EPUB loading, ZIP building, and the PDF security scan; the second covers SQLite workspace writes / lookups, FTS5 search, and native EPUB parsing.
 
 ---
 
@@ -156,6 +173,32 @@ bun run tauri android build -- --apk
 ---
 
 ## Release Notes
+
+### Unreleased
+
+**Performance** (measured with the benchmark scripts above, before → after)
+- Web search, warm global query (`p50`): `2.523 ms` → `0.009 ms`; single-document query: `0.138 ms` → `0.004 ms`.
+- Desktop FTS5 search (`100x`): `254.98 ms` → `40.00 ms`.
+- SQLite workspace: `200` writes `1,967.52 ms` → `14.12 ms`; `100` single-document lookups `177.74 ms` → `0.32 ms` (cached WAL connections with `prepare_cached`, new `load_library_doc_sql`).
+- EPUB `loadPackage` (`p50`): `21.226 ms` → `1.039 ms` (reads only the ZIP central directory, then entries on demand).
+- ZIP build (16 MB): `48.985 ms` → `20.749 ms` (slice-by-8 CRC-32). PDF security scan (4.2 MB): `22.754 ms` → `14.930 ms`, yielding every 2 MiB so the UI stays responsive.
+- Smaller initial load: `ReaderWorkspace` chunk `261.55 kB` → `170.01 kB`, `index.css` `78.38 kB` → `49.55 kB` (KaTeX CSS/JS and secondary modals load on demand). Ink strokes append to a cached `Path2D` instead of redrawing.
+
+**Cross-platform consistency**
+- Single-document search on desktop now uses SQLite FTS5, matching global search; Web uses an equivalent in-memory index.
+- One `isTauriRuntime()` check in `platform.ts`; the file picker streams large files to OPFS / disk on every platform; OPFS storage handles both PDF and EPUB.
+- macOS: native window decorations, `libpdfium.dylib` support in `fetch-pdfium.ts`, and `tauri.macos.conf.json`. Fullscreen capabilities added for all desktop OSes.
+- Linux `aarch64`: the PDFium sandbox worker now gets the same `seccomp-bpf` syscall filter as `x86_64` (extended on both with `io_uring`, link/symlink, truncate, and chown/chmod variants).
+- Native EPUB XML/CDATA parsing aligned with the Web parser; fixed scroll-sync bounce in `PdfViewport` and pointer-selection differences in `EpubViewport`.
+- Multi-file PDF import on desktop is processed in parallel.
+
+**Refactoring (no user-facing behaviour change)**
+- `useFolioStore` split into slices (`types`, `saveScheduler`, `librarySlice`, `sidecarSlice`, `uiSlice`, `securitySlice`); `storage.ts` split into `storage/` (`idbAdapter`, `assetStore`, `sidecarDelta`); `pdfExporter.ts` split into `export/`; `ReadingDesk` split into `components/desk/`.
+- Rust: `pdf_security.rs` split into `pdf_security/` (`mod`, `pdf_tokens`, `epub_scan`); shared OCR helpers moved to `ocr_common.rs`.
+- Sandbox: Safe View recycling is now tracked per document, and queued jobs for evicted documents are dropped.
+
+**Tests**
+- New `tests/crossPlatformParity.test.ts`, `tests/adversarialRegression.test.ts`, and Rust `src-tauri/tests/rust_challenger.rs`; `bun test` 140 pass, `cargo test --lib --features pdfium` 61 pass.
 
 ### v2.1.0
 
@@ -317,6 +360,8 @@ bun run tauri android build -- --apk
 │   ├── favicon.svg
 │   └── icons/            # PWA & Apple touch icons
 ├── scripts/
+│   ├── bench/            # folio-bench.ts: reproducible Web/TS performance benchmarks
+│   ├── fetch-pdfium.ts   # Pinned PDFium binary downloader (Windows / Linux / macOS / Android)
 │   ├── audit-paths.ts    # Hardcoded local-path portability guard
 │   └── generate-icons.ts # App icon & PWA PNG generator
 ├── src/
@@ -325,21 +370,27 @@ bun run tauri android build -- --apk
 │   │                     # FloatingBottomTray, TextMiniToolbar, TextStyleControls, MobileBottomBar,
 │   │                     # ScratchpadDrawer, TocSidebar, ModalShell, ShortcutsModal, PageOrganizerModal,
 │   │                     # ExportOptionsModal, etc.
+│   │   ├── desk/         # Reading Desk header, collection tabs, document shelf & context menus
 │   │   └── pageSheet/    # Editable text / image / whiteout / stamp boxes & KaTeX math node overlays
 │   ├── hooks/            # useKeyboardShortcuts (global shortcuts & canvas nudging)
 │   ├── lib/              # pdfEngine, pdfNativeEngine, epubEngine, pdfExporter, pdfScreenshot, pdfEncrypt,
 │   │                     # zipBuilder, searchEngine, storage, fileBridge, fingerprint, textFonts, themes,
 │   │                     # shortcuts, mathRender, platform, samplePdfs
-│   ├── store/            # Zustand workspace, undo/redo history & preferences store
+│   │   ├── export/       # Export Studio internals (pdfBuilder, canvasRenderer, helpers, types)
+│   │   └── storage/      # IndexedDB adapter, asset store & sidecar delta writes
+│   ├── store/            # Zustand store composed from slices (library, sidecar, ui, security, save scheduler)
 │   ├── styles/           # Tailwind v4, KaTeX, tactile stationery CSS tokens & paper templates
 │   └── types/            # TypeScript schema for sidecars, fonts & preferences
 ├── src-tauri/
-│   ├── src/              # Tauri v2 backend (lib.rs, pdf_native.rs, pdf_sandbox.rs, pdf_security.rs, epub_native.rs,
+│   ├── src/              # Tauri v2 backend (lib.rs, pdf_native.rs, pdf_sandbox.rs, epub_native.rs,
 │   │                     # pdf_store.rs, search_index.rs, simd_pixels.rs, workspace_db.rs,
-│   │                     # ocr_models.rs, ocr_engine.rs, ocr_text.rs)
+│   │                     # ocr_models.rs, ocr_engine.rs, ocr_text.rs, ocr_common.rs,
+│   │                     # pdf_security/ [mod, pdf_tokens, epub_scan])
+│   ├── tests/            # Rust integration tests (rust_challenger.rs) & perf_bench.rs benchmarks
 │   ├── Cargo.toml        # Rust crate config (rusqlite bundled, tauri plugins)
-│   └── tauri.conf.json   # Tauri v2 cross-platform app & bundle config
-├── tests/                # Unit test suites (bun test: security, encryption, exporter, toolbar, shortcuts, themes, store, search, storage, fonts, math XSS)
+│   ├── tauri.conf.json   # Tauri v2 cross-platform app & bundle config
+│   └── tauri.macos.conf.json # macOS overrides (native window decorations)
+├── tests/                # Unit test suites (bun test: security, encryption, exporter, toolbar, shortcuts, themes, store, search, storage, fonts, math XSS, cross-platform parity, adversarial regressions)
 ├── index.html            # PWA metadata & Google Fonts stylesheet
 └── vite.config.ts        # Vite + Tailwind v4 + Workbox PWA configuration
 ```

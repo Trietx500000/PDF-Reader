@@ -631,7 +631,7 @@ export async function importPdfBytes(
           bytes.byteOffset,
           bytes.byteOffset + bytes.byteLength
         ) as ArrayBuffer;
-        return writeBlobToOpfs(docHash, new Blob([copy])).then(() => undefined);
+        return writeBlobToOpfs(docHash, new Blob([copy]), 'epub').then(() => undefined);
       }
       return saveDocumentBinary(docHash, bytes);
     };
@@ -744,7 +744,7 @@ export async function importPdfBytes(
         bytes.byteOffset,
         bytes.byteOffset + bytes.byteLength
       ) as ArrayBuffer;
-      return writeBlobToOpfs(docHash, new Blob([copy])).then(() => undefined);
+      return writeBlobToOpfs(docHash, new Blob([copy]), 'pdf').then(() => undefined);
     }
     return saveDocumentBinary(docHash, bytes);
   };

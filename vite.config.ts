@@ -56,10 +56,57 @@ ${original}
   };
 }
 
+function pdfjsStandardFontsPlugin(): Plugin {
+  const fontsDir = path.resolve(__dirname, 'node_modules/pdfjs-dist/standard_fonts');
+  const routePrefix = '/pdfjs-standard-fonts/';
+  const fontExtRe = /\.(pfb|ttf)$/i;
+
+  return {
+    name: 'folio-pdfjs-standard-fonts',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const rawUrl = req.url?.split('?')[0];
+        if (!rawUrl || !rawUrl.startsWith(routePrefix)) {
+          next();
+          return;
+        }
+        const fileName = path.basename(decodeURIComponent(rawUrl.slice(routePrefix.length)));
+        if (!fileName || !fontExtRe.test(fileName)) {
+          next();
+          return;
+        }
+        const fullPath = path.join(fontsDir, fileName);
+        if (!fullPath.startsWith(fontsDir) || !fs.existsSync(fullPath)) {
+          next();
+          return;
+        }
+        res.setHeader(
+          'Content-Type',
+          fileName.toLowerCase().endsWith('.ttf') ? 'font/ttf' : 'application/octet-stream'
+        );
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        res.end(fs.readFileSync(fullPath));
+      });
+    },
+    generateBundle() {
+      if (!fs.existsSync(fontsDir)) return;
+      for (const entry of fs.readdirSync(fontsDir, { withFileTypes: true })) {
+        if (!entry.isFile() || !fontExtRe.test(entry.name)) continue;
+        this.emitFile({
+          type: 'asset',
+          fileName: `pdfjs-standard-fonts/${entry.name}`,
+          source: fs.readFileSync(path.join(fontsDir, entry.name)),
+        });
+      }
+    },
+  };
+}
+
 export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
+    pdfjsStandardFontsPlugin(),
     VitePWA({
       registerType: 'autoUpdate',
       injectRegister: null,
@@ -104,7 +151,10 @@ export default defineConfig({
         ],
       },
       workbox: {
-        globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,woff,woff2}'],
+        globPatterns: [
+          '**/*.{js,mjs,css,html,ico,png,svg,woff,woff2}',
+          'pdfjs-standard-fonts/*.{pfb,ttf}',
+        ],
         maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
         cleanupOutdatedCaches: true,
         clientsClaim: true,
@@ -167,19 +217,16 @@ export default defineConfig({
           }
           if (id.includes('katex')) return 'vendor-katex';
           if (
-            id.includes('react-dom') ||
-            id.includes('/react/') ||
-            id.includes('\\react\\') ||
-            id.includes('scheduler')
-          ) {
-            return 'vendor-react';
-          }
-          if (
             id.includes('lucide-react') ||
             id.includes('zustand') ||
             id.includes('perfect-freehand')
           ) {
             return 'vendor-ui';
+          }
+          if (
+            /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)
+          ) {
+            return 'vendor-react';
           }
           return undefined;
         },

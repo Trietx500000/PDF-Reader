@@ -236,6 +236,10 @@ function matchesAsciiExact(bytes: Uint8Array, offset: number, word: number[]): b
 const STREAM_WORD = [0x73, 0x74, 0x72, 0x65, 0x61, 0x6d]; // stream
 const ENDSTREAM_WORD = [0x65, 0x6e, 0x64, 0x73, 0x74, 0x72, 0x65, 0x61, 0x6d]; // endstream
 const ENDOBJ_WORD = [0x65, 0x6e, 0x64, 0x6f, 0x62, 0x6a]; // endobj
+const MAX_OBJSTM_RAW_BYTES = 1024 * 1024;
+const MAX_OBJSTM_INFLATED_BYTES = 2 * 1024 * 1024;
+const MAX_TOTAL_OBJSTM_INFLATED_BYTES = 16 * 1024 * 1024;
+const MAX_OBJSTM_STREAMS = 128;
 const MAX_MATHML_RAW_BYTES = 64 * 1024;
 const MAX_MATHML_INFLATED_BYTES = 256 * 1024;
 const MAX_FILESPEC_NAME_BYTES = 80;
@@ -278,7 +282,12 @@ function isSafeMathmlXmlBytes(bytes: Uint8Array): boolean {
   return !FORBIDDEN_MATHML_TOKENS.some((tok) => lower.includes(tok));
 }
 
-async function inflateZlibOnce(data: Uint8Array, maxBytes: number): Promise<Uint8Array | null> {
+type InflateResult =
+  | { status: 'ok'; bytes: Uint8Array }
+  | { status: 'overflow' }
+  | { status: 'error' };
+
+async function inflateZlibOnce(data: Uint8Array, maxBytes: number): Promise<InflateResult> {
   try {
     const ds = new DecompressionStream('deflate');
     const writer = ds.writable.getWriter();
@@ -296,38 +305,40 @@ async function inflateZlibOnce(data: Uint8Array, maxBytes: number): Promise<Uint
         total += value.byteLength;
         if (total > maxBytes) {
           await reader.cancel().catch(() => {});
-          return null;
+          return { status: 'overflow' };
         }
         chunks.push(value);
       }
     } finally {
       await writePromise;
     }
-    if (total === 0) return null;
+    if (total === 0) return { status: 'error' };
     const out = new Uint8Array(total);
     let offset = 0;
     for (const c of chunks) {
       out.set(c, offset);
       offset += c.byteLength;
     }
-    return out;
+    return { status: 'ok', bytes: out };
   } catch {
-    return null;
+    return { status: 'error' };
   }
 }
 
-async function inflateZlibBounded(raw: Uint8Array, maxBytes: number): Promise<Uint8Array | null> {
-  if (typeof DecompressionStream === 'undefined' || raw.byteLength === 0) return null;
+async function inflateZlibBounded(raw: Uint8Array, maxBytes: number): Promise<InflateResult> {
+  if (typeof DecompressionStream === 'undefined' || raw.byteLength === 0) {
+    return { status: 'error' };
+  }
   // Try exact bytes first (preserves Adler-32 bytes ending in 0x0a/0x0d), then strip PDF EOL before `endstream`.
   const exact = await inflateZlibOnce(raw, maxBytes);
-  if (exact) return exact;
+  if (exact.status !== 'error') return exact;
   let end = raw.byteLength;
   if (end >= 2 && raw[end - 2] === 0x0d && raw[end - 1] === 0x0a) end -= 2;
   else if (end >= 1 && (raw[end - 1] === 0x0a || raw[end - 1] === 0x0d)) end -= 1;
   if (end > 0 && end < raw.byteLength) {
     return inflateZlibOnce(raw.subarray(0, end), maxBytes);
   }
-  return null;
+  return exact;
 }
 
 const MAX_SENSITIVE_HEX_BYTES = 512;
@@ -429,9 +440,67 @@ function isExecutableOrScriptPayload(probe: Uint8Array): boolean {
   return head.startsWith('<script') || head.startsWith('<?php');
 }
 
-interface ScanCoreResult {
-  report: PdfSecurityReport;
+interface PdfScanState {
+  counts: Map<string, number>;
   pendingFlateMathml: Uint8Array[];
+  pendingFlateObjstm: Uint8Array[];
+  openActionRefs: string[];
+  objBenignGoto: Map<string, boolean>;
+  obfuscatedNames: number;
+  riskyExtHits: number;
+  uncHits: number;
+  objstmStreamsScanned: number;
+  totalObjstmInflated: number;
+}
+
+function createScanState(): PdfScanState {
+  return {
+    counts: new Map<string, number>(),
+    pendingFlateMathml: [],
+    pendingFlateObjstm: [],
+    openActionRefs: [],
+    objBenignGoto: new Map<string, boolean>(),
+    obfuscatedNames: 0,
+    riskyExtHits: 0,
+    uncHits: 0,
+    objstmStreamsScanned: 0,
+    totalObjstmInflated: 0,
+  };
+}
+
+function bumpScanCount(state: PdfScanState, key: string, delta = 1): void {
+  state.counts.set(key, (state.counts.get(key) ?? 0) + delta);
+}
+
+function recordObjGotoVerdictInState(
+  state: PdfScanState,
+  id: string,
+  isBenign: boolean
+): void {
+  const existing = state.objBenignGoto.get(id);
+  if (existing !== undefined) {
+    if (!isBenign) state.objBenignGoto.set(id, false);
+    return;
+  }
+  if (state.objBenignGoto.size < MAX_OBJ_GOTO_MAP_ENTRIES) {
+    state.objBenignGoto.set(id, isBenign);
+  }
+}
+
+function mergeNestedScanState(parent: PdfScanState, nested: PdfScanState): void {
+  for (const [k, v] of nested.counts.entries()) {
+    bumpScanCount(parent, k, v);
+  }
+  parent.obfuscatedNames += nested.obfuscatedNames;
+  parent.riskyExtHits += nested.riskyExtHits;
+  parent.uncHits += nested.uncHits;
+  for (const refId of nested.openActionRefs) {
+    if (parent.openActionRefs.length >= MAX_OPEN_ACTION_REFS) break;
+    parent.openActionRefs.push(refId);
+  }
+  for (const [id, benign] of nested.objBenignGoto.entries()) {
+    recordObjGotoVerdictInState(parent, id, benign);
+  }
 }
 
 const MAX_OPEN_ACTION_REFS = 16;
@@ -596,30 +665,73 @@ function isInlineBenignGotoDict(bytes: Uint8Array, start: number): boolean {
   return false;
 }
 
-function scanPdfBytesSecurityCore(
+const ASYNC_SCAN_YIELD_BYTES = 2 * 1024 * 1024;
+
+function yieldToEventLoop(): Promise<void> {
+  const g = globalThis as { scheduler?: { yield?: () => Promise<void> } };
+  if (typeof g.scheduler?.yield === 'function') {
+    return g.scheduler.yield();
+  }
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function decodeSmallAscii(buf: Uint8Array, start: number, len: number): string {
+  switch (len) {
+    case 0:
+      return '';
+    case 1:
+      return String.fromCharCode(buf[start]);
+    case 2:
+      return String.fromCharCode(buf[start], buf[start + 1]);
+    case 3:
+      return String.fromCharCode(buf[start], buf[start + 1], buf[start + 2]);
+    case 4:
+      return String.fromCharCode(buf[start], buf[start + 1], buf[start + 2], buf[start + 3]);
+    case 5:
+      return String.fromCharCode(
+        buf[start],
+        buf[start + 1],
+        buf[start + 2],
+        buf[start + 3],
+        buf[start + 4]
+      );
+    case 6:
+      return String.fromCharCode(
+        buf[start],
+        buf[start + 1],
+        buf[start + 2],
+        buf[start + 3],
+        buf[start + 4],
+        buf[start + 5]
+      );
+    default: {
+      let s = '';
+      const end = start + len;
+      for (let k = start; k < end; k += 1) {
+        s += String.fromCharCode(buf[k]);
+      }
+      return s;
+    }
+  }
+}
+
+function* scanPdfTokensStepped(
   bytes: Uint8Array,
-  collectFlateMathml: boolean
-): ScanCoreResult {
-  const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
-  const totalBytes = bytes.byteLength;
-  const header = findHeaderOffset(bytes);
-  const polyglotReason =
-    header.offset > 0 ? detectPolyglotPrefix(bytes.subarray(0, header.offset)) : null;
-
-  const tailStart = Math.max(0, totalBytes - TAIL_PROBE_BYTES);
-  const { hasEof, trailingBytes, trailingExecReason } = findTrailingAfterEof(
-    bytes.subarray(tailStart)
-  );
-
-  const counts = new Map<string, number>();
-  const pendingFlateMathml: Uint8Array[] = [];
-  let obfuscatedNames = 0;
-  let riskyExtHits = 0;
-  let uncHits = 0;
-
-  const bump = (key: string) => counts.set(key, (counts.get(key) ?? 0) + 1);
+  state: PdfScanState,
+  disableObjstmInflate: boolean,
+  collectFlate: boolean,
+  yieldEveryBytes: number
+): Generator<void, void, void> {
+  const bump = (key: string) => bumpScanCount(state, key);
 
   const len = bytes.length;
+  let nextYield = yieldEveryBytes;
+  const hexBuf = new Uint8Array(MAX_SENSITIVE_HEX_BYTES);
+  let hexLen = 0;
+  const nameBuf = new Uint8Array(32);
+  const filespecBuf = new Uint8Array(MAX_FILESPEC_NAME_BYTES);
+  let filespecLen = 0;
+
   let inStream = false;
   let parenDepth = 0;
   let escapedInString = false;
@@ -629,13 +741,21 @@ function scanPdfBytesSecurityCore(
   let stringOffset = 0;
   let inHexString = false;
   let hexHighNibble = -1;
-  let hexBytes: number[] = [];
   let inFilterArray = false;
   let filterChainLen = 0;
+  let filterArrayDepth = 0;
+  let objHasFilter = false;
+  let expectFilterValue = false;
+  let objFilterCount = 0;
+  let objHasNonFlateFilter = false;
   let containerDepth = 0;
   let inEmbedProbe = false;
   let embedProbeStart = 0;
+  let isObjstmDict = false;
   let isFlateDict = false;
+  let inObjstmStream = false;
+  let objstmIsFlate = false;
+  let objstmStart = 0;
   let inMathmlStream = false;
   let mathmlIsFlate = false;
   let mathmlStart = 0;
@@ -650,7 +770,6 @@ function scanPdfBytesSecurityCore(
   let expectAfRelValue = false;
   let expectFilespecNameStr = false;
   let capturingFilespecName = false;
-  let filespecName = '';
   let filespecNameOverflowed = false;
   let currentObjId: string | null = null;
   let objHasDict = false;
@@ -660,17 +779,13 @@ function scanPdfBytesSecurityCore(
   let objHasNonGotoToken = false;
   let expectActionS = false;
   let expectActionType = false;
-  const openActionRefs: string[] = [];
-  const objBenignGoto = new Map<string, boolean>();
 
-  const recordObjGotoVerdict = (id: string, isBenign: boolean) => {
-    const existing = objBenignGoto.get(id);
-    if (existing !== undefined) {
-      if (!isBenign) objBenignGoto.set(id, false);
-      return;
-    }
-    if (objBenignGoto.size < MAX_OBJ_GOTO_MAP_ENTRIES) {
-      objBenignGoto.set(id, isBenign);
+  const markUnexpectedFilterToken = () => {
+    if (expectFilterValue) {
+      expectFilterValue = false;
+      objHasNonFlateFilter = true;
+    } else if (inFilterArray) {
+      objHasNonFlateFilter = true;
     }
   };
 
@@ -700,20 +815,20 @@ function scanPdfBytesSecurityCore(
       matchesAsciiLower(decoded, start, DAV_SCHEME) ||
       matchesAsciiLower(decoded, start, DAVS_SCHEME)
     ) {
-      uncHits += 1;
+      state.uncHits += 1;
     }
     for (let k = 0; k < decoded.length; k += 1) {
       const b = decoded[k];
       if (b === 0x5c && k + 3 < decoded.length && decoded[k + 1] === 0x5c) {
         const atStart = k === 0 || isPdfWs(decoded[k - 1]);
         if (atStart && matchesUncPath(decoded, k + 2)) {
-          uncHits += 1;
+          state.uncHits += 1;
           k += 1;
           continue;
         }
       }
       if ((b === 0x66 || b === 0x46) && matchesAsciiLower(decoded, k, FILE_SCHEME_BYTES)) {
-        if (!isLocalFileUriRest(decoded, k + 7)) uncHits += 1;
+        if (!isLocalFileUriRest(decoded, k + 7)) state.uncHits += 1;
         k += 6;
         continue;
       }
@@ -724,7 +839,7 @@ function scanPdfBytesSecurityCore(
         if (extBytes && matchesAsciiLower(decoded, k, extBytes)) {
           const afterIdx = k + extBytes.length;
           const after = afterIdx < decoded.length ? decoded[afterIdx] : 0;
-          if (!isAsciiAlnum(after)) riskyExtHits += 1;
+          if (!isAsciiAlnum(after)) state.riskyExtHits += 1;
         }
       }
     }
@@ -736,10 +851,16 @@ function scanPdfBytesSecurityCore(
     stringOffset = 0;
     inHexString = false;
     hexHighNibble = -1;
-    hexBytes = [];
+    hexLen = 0;
     inFilterArray = false;
     filterChainLen = 0;
+    filterArrayDepth = 0;
+    objHasFilter = false;
+    expectFilterValue = false;
+    objFilterCount = 0;
+    objHasNonFlateFilter = false;
     containerDepth = 0;
+    isObjstmDict = false;
     isFlateDict = false;
     objHasEmbeddedFile = false;
     objHasMathmlSubtype = false;
@@ -752,7 +873,7 @@ function scanPdfBytesSecurityCore(
     expectAfRelValue = false;
     expectFilespecNameStr = false;
     capturingFilespecName = false;
-    filespecName = '';
+    filespecLen = 0;
     filespecNameOverflowed = false;
     currentObjId = null;
     objHasDict = false;
@@ -769,7 +890,12 @@ function scanPdfBytesSecurityCore(
       const isBenign =
         !objHasNonGotoToken &&
         ((objHasDict && objHasGotoS && objHasDestD) || (objTopIsArray && !objHasDict));
-      recordObjGotoVerdict(currentObjId, isBenign);
+      recordObjGotoVerdictInState(state, currentObjId, isBenign);
+    }
+    if (inObjstmStream) {
+      inObjstmStream = false;
+      objstmIsFlate = false;
+      bump('objstm_overflow');
     }
     if (inMathmlStream) {
       inMathmlStream = false;
@@ -781,15 +907,24 @@ function scanPdfBytesSecurityCore(
   };
 
   for (let i = 0; i < len; ) {
-    const cur = bytes[i];
+    if (i >= nextYield) {
+      nextYield = i + yieldEveryBytes;
+      yield;
+    }
 
     if (inStream) {
+      const eIdx = bytes.indexOf(0x65, i);
+      if (eIdx < 0) {
+        i = len;
+        break;
+      }
+      const prev = eIdx === i ? prevByte : bytes[eIdx - 1];
       if (
-        cur === 0x65 &&
-        matchesAsciiExact(bytes, i, ENDSTREAM_WORD) &&
-        (prevByte === 0 || isPdfWs(prevByte)) &&
-        (i + 9 === len || isPdfBoundary(bytes[i + 9]))
+        (prev === 0 || isPdfWs(prev)) &&
+        matchesAsciiExact(bytes, eIdx, ENDSTREAM_WORD) &&
+        (eIdx + 9 === len || isPdfBoundary(bytes[eIdx + 9]))
       ) {
+        i = eIdx;
         inStream = false;
         if (inMathmlStream) {
           inMathmlStream = false;
@@ -799,8 +934,8 @@ function scanPdfBytesSecurityCore(
           } else {
             const raw = bytes.subarray(mathmlStart, i);
             if (mathmlIsFlate) {
-              if (collectFlateMathml) {
-                pendingFlateMathml.push(raw);
+              if (collectFlate) {
+                state.pendingFlateMathml.push(raw);
               } else {
                 bump('embedded_file');
               }
@@ -822,33 +957,64 @@ function scanPdfBytesSecurityCore(
           }
         }
         resetObjTracking();
+        if (inObjstmStream) {
+          inObjstmStream = false;
+          const wasFlate = objstmIsFlate;
+          objstmIsFlate = false;
+          const rawLen = i - objstmStart;
+          if (rawLen > MAX_OBJSTM_RAW_BYTES) {
+            bump('objstm_overflow');
+          } else if (rawLen > 0 && !disableObjstmInflate) {
+            const raw = bytes.subarray(objstmStart, i);
+            if (!wasFlate) {
+              if (
+                state.objstmStreamsScanned >= MAX_OBJSTM_STREAMS ||
+                state.totalObjstmInflated + rawLen > MAX_TOTAL_OBJSTM_INFLATED_BYTES
+              ) {
+                bump('objstm_budget_capped');
+              } else {
+                state.objstmStreamsScanned += 1;
+                state.totalObjstmInflated += rawLen;
+                const nestedState = createScanState();
+                scanPdfTokens(raw, nestedState, true, false);
+                mergeNestedScanState(state, nestedState);
+              }
+            } else if (collectFlate) {
+              state.pendingFlateObjstm.push(raw);
+            }
+          }
+        }
         prevByte = 0x6d;
         i += 9;
         continue;
       }
-      prevByte = cur;
-      i += 1;
+      prevByte = 0x65;
+      i = eIdx + 1;
       continue;
     }
 
+    const cur = bytes[i];
+
     if (inHexString) {
       if (cur === 0x3e) {
-        if (hexHighNibble >= 0 && hexBytes.length < MAX_SENSITIVE_HEX_BYTES) {
-          hexBytes.push(hexHighNibble << 4);
+        if (hexHighNibble >= 0 && hexLen < MAX_SENSITIVE_HEX_BYTES) {
+          hexBuf[hexLen++] = hexHighNibble << 4;
         }
-        const decoded = Uint8Array.from(hexBytes);
         const ctx = activeStringCtx;
+        const decodedLen = hexLen;
         inHexString = false;
         activeStringCtx = 'none';
         hexHighNibble = -1;
-        hexBytes = [];
-        inspectSensitiveBytes(decoded, ctx);
+        hexLen = 0;
+        if (decodedLen > 0) {
+          inspectSensitiveBytes(hexBuf.subarray(0, decodedLen), ctx);
+        }
       } else {
         const v = hexVal(cur);
         if (v >= 0) {
           if (hexHighNibble >= 0) {
-            if (hexBytes.length < MAX_SENSITIVE_HEX_BYTES) {
-              hexBytes.push((hexHighNibble << 4) | v);
+            if (hexLen < MAX_SENSITIVE_HEX_BYTES) {
+              hexBuf[hexLen++] = (hexHighNibble << 4) | v;
             }
             hexHighNibble = -1;
           } else {
@@ -880,7 +1046,7 @@ function scanPdfBytesSecurityCore(
           bytes[i + 1] === 0x5c &&
           matchesUncPath(bytes, i + 2)
         ) {
-          uncHits += 1;
+          state.uncHits += 1;
           stringOffset += 2;
           prevByte = 0x5c;
           i += 2;
@@ -908,10 +1074,15 @@ function scanPdfBytesSecurityCore(
           if (capturingFilespecName) {
             capturingFilespecName = false;
             objFilespecNameCount += 1;
-            if (filespecNameOverflowed || !isSafeMathmlFilename(filespecName)) {
+            if (filespecNameOverflowed) {
               objFilespecHasUnsafeName = true;
+            } else {
+              const decodedName = decodeSmallAscii(filespecBuf, 0, filespecLen);
+              if (!isSafeMathmlFilename(decodedName)) {
+                objFilespecHasUnsafeName = true;
+              }
             }
-            filespecName = '';
+            filespecLen = 0;
             filespecNameOverflowed = false;
           }
         }
@@ -920,8 +1091,8 @@ function scanPdfBytesSecurityCore(
         continue;
       }
       if (capturingFilespecName && parenDepth === 1) {
-        if (filespecName.length < MAX_FILESPEC_NAME_BYTES) {
-          filespecName += String.fromCharCode(cur);
+        if (filespecLen < MAX_FILESPEC_NAME_BYTES) {
+          filespecBuf[filespecLen++] = cur;
         } else {
           filespecNameOverflowed = true;
         }
@@ -935,12 +1106,12 @@ function scanPdfBytesSecurityCore(
           matchesAsciiLower(bytes, i, DAV_SCHEME) ||
           matchesAsciiLower(bytes, i, DAVS_SCHEME)
         ) {
-          uncHits += 1;
+          state.uncHits += 1;
         }
       }
       if (activeStringCtx !== 'none') {
         if ((cur === 0x66 || cur === 0x46) && matchesAsciiLower(bytes, i, FILE_SCHEME_BYTES)) {
-          if (!isLocalFileUriRest(bytes, i + 7)) uncHits += 1;
+          if (!isLocalFileUriRest(bytes, i + 7)) state.uncHits += 1;
           stringOffset += 7;
           prevByte = 0x2f;
           i += 7;
@@ -953,7 +1124,7 @@ function scanPdfBytesSecurityCore(
           if (extBytes && matchesAsciiLower(bytes, i, extBytes)) {
             const afterIdx = i + extBytes.length;
             const after = afterIdx < len ? bytes[afterIdx] : 0;
-            if (!isAsciiAlnum(after)) riskyExtHits += 1;
+            if (!isAsciiAlnum(after)) state.riskyExtHits += 1;
           }
         }
       }
@@ -971,6 +1142,7 @@ function scanPdfBytesSecurityCore(
       continue;
     }
     if (cur === 0x3c && i + 1 < len && bytes[i + 1] === 0x3c) {
+      markUnexpectedFilterToken();
       objHasDict = true;
       containerDepth += 1;
       if (containerDepth === 97) bump('nesting_bomb');
@@ -979,35 +1151,53 @@ function scanPdfBytesSecurityCore(
       continue;
     }
     if (cur === 0x3e && i + 1 < len && bytes[i + 1] === 0x3e) {
+      markUnexpectedFilterToken();
       containerDepth = Math.max(0, containerDepth - 1);
       prevByte = 0x3e;
       i += 2;
       continue;
     }
     if (cur === 0x5b) {
+      if (inFilterArray) {
+        filterArrayDepth += 1;
+        objHasNonFlateFilter = true;
+      } else if (expectFilterValue) {
+        expectFilterValue = false;
+        inFilterArray = true;
+        filterArrayDepth = 1;
+        filterChainLen = 0;
+      }
       if (containerDepth === 0 && !objHasDict) objTopIsArray = true;
       containerDepth += 1;
       if (containerDepth === 97) bump('nesting_bomb');
     }
     if (cur === 0x5d) {
       containerDepth = Math.max(0, containerDepth - 1);
-      if (inFilterArray) {
-        if (filterChainLen >= 5) bump('filter_chain_bomb');
-        inFilterArray = false;
-        filterChainLen = 0;
+      if (expectFilterValue) {
+        expectFilterValue = false;
+        objHasNonFlateFilter = true;
+      } else if (inFilterArray) {
+        filterArrayDepth = Math.max(0, filterArrayDepth - 1);
+        if (filterArrayDepth === 0) {
+          if (filterChainLen >= 5) bump('filter_chain_bomb');
+          inFilterArray = false;
+          filterChainLen = 0;
+        }
       }
     }
     if (cur === 0x3c && pendingStringCtx !== 'none' && (i + 1 >= len || bytes[i + 1] !== 0x3c)) {
+      markUnexpectedFilterToken();
       inHexString = true;
       activeStringCtx = pendingStringCtx;
       pendingStringCtx = 'none';
       hexHighNibble = -1;
-      hexBytes = [];
+      hexLen = 0;
       prevByte = cur;
       i += 1;
       continue;
     }
     if (cur === 0x28) {
+      markUnexpectedFilterToken();
       parenDepth = 1;
       escapedInString = false;
       activeStringCtx = pendingStringCtx;
@@ -1018,7 +1208,7 @@ function scanPdfBytesSecurityCore(
       if (expectFilespecNameStr) {
         expectFilespecNameStr = false;
         capturingFilespecName = true;
-        filespecName = '';
+        filespecLen = 0;
         filespecNameOverflowed = false;
       }
       prevByte = cur;
@@ -1033,6 +1223,9 @@ function scanPdfBytesSecurityCore(
         expectActionS = false;
         expectActionType = false;
         pendingStringCtx = 'none';
+        if (cur !== 0x5b && cur !== 0x5d) {
+          markUnexpectedFilterToken();
+        }
       }
     }
     if (
@@ -1073,8 +1266,28 @@ function scanPdfBytesSecurityCore(
       if (nextI < len && bytes[nextI] === 0x0d) nextI += 1;
       if (nextI < len && bytes[nextI] === 0x0a) nextI += 1;
       inStream = true;
+      const plainFlateObjstm =
+        objHasFilter && isFlateDict && !objHasNonFlateFilter && objFilterCount === 1;
+      if (!disableObjstmInflate && isObjstmDict) {
+        if (plainFlateObjstm) {
+          inObjstmStream = true;
+          objstmIsFlate = true;
+          objstmStart = nextI;
+        } else if (objHasFilter) {
+          inObjstmStream = false;
+          objstmIsFlate = false;
+          bump('objstm_overflow');
+        } else {
+          inObjstmStream = true;
+          objstmIsFlate = false;
+          objstmStart = nextI;
+        }
+      } else {
+        inObjstmStream = false;
+        objstmIsFlate = false;
+      }
       if (objHasEmbeddedFile) {
-        if (objHasMathmlSubtype) {
+        if (objHasMathmlSubtype && !disableObjstmInflate) {
           inMathmlStream = true;
           mathmlIsFlate = isFlateDict;
           mathmlStart = nextI;
@@ -1085,7 +1298,7 @@ function scanPdfBytesSecurityCore(
         }
       }
       if (currentObjId !== null) {
-        recordObjGotoVerdict(currentObjId, false);
+        recordObjGotoVerdictInState(state, currentObjId, false);
       }
       finalizeFilespecObj();
       resetObjTracking();
@@ -1099,34 +1312,39 @@ function scanPdfBytesSecurityCore(
       const prevExpectAfRel = expectAfRelValue;
       const prevExpectActionS = expectActionS;
       const prevExpectActionType = expectActionType;
+      const prevExpectFilter = expectFilterValue;
       expectSubtypeValue = false;
       expectAfRelValue = false;
       expectActionS = false;
       expectActionType = false;
+      expectFilterValue = false;
       // '/' PDF name token with #XX hex-escape decoding
       const start = i + 1;
       let j = start;
-      let name = '';
+      let nameLen = 0;
       let hadEscape = false;
-      while (j < len && name.length < 32) {
+      while (j < len && nameLen < 32) {
         const b = bytes[j];
         if (b === 0x23 && j + 2 < len) {
           const hi = hexVal(bytes[j + 1]);
           const lo = hexVal(bytes[j + 2]);
           if (hi >= 0 && lo >= 0) {
-            name += String.fromCharCode((hi << 4) | lo);
+            nameBuf[nameLen++] = (hi << 4) | lo;
             hadEscape = true;
             j += 3;
             continue;
           }
         }
         if (isAsciiAlnum(b) || b === 0x5f || b === 0x2d || b === 0x2e || b === 0x2b) {
-          name += String.fromCharCode(b);
+          nameBuf[nameLen++] = b;
           j += 1;
         } else {
           break;
         }
       }
+      const name = hadEscape
+        ? decodeSmallAscii(nameBuf, 0, nameLen)
+        : decodeSmallAscii(bytes, start, nameLen);
 
       if (currentObjId !== null && name.length > 0) {
         if (hadEscape) {
@@ -1146,16 +1364,21 @@ function scanPdfBytesSecurityCore(
         }
       }
 
-      if (inFilterArray) filterChainLen += 1;
       if (name === 'Filter') {
-        let p = j;
-        while (p < len && isPdfWs(bytes[p])) p += 1;
-        if (p < len && bytes[p] === 0x5b) {
-          inFilterArray = true;
-          filterChainLen = 0;
-        }
+        objHasFilter = true;
+        expectFilterValue = true;
+      } else if (prevExpectFilter) {
+        objFilterCount += 1;
+        if (name !== 'FlateDecode') objHasNonFlateFilter = true;
+      } else if (inFilterArray) {
+        filterChainLen += 1;
+        objFilterCount += 1;
+        if (name !== 'FlateDecode') objHasNonFlateFilter = true;
       }
-      if (name === 'FlateDecode') isFlateDict = true;
+      if (!disableObjstmInflate) {
+        if (name === 'ObjStm') isObjstmDict = true;
+        else if (name === 'FlateDecode') isFlateDict = true;
+      }
       if (prevExpectSubtype && name === 'application/mathml+xml') objHasMathmlSubtype = true;
       if (prevExpectAfRel && name === 'Supplement') objHasSupplementRel = true;
       pendingStringCtx = name === 'URI' ? 'uri' : FILE_REF_KEYS.has(name) ? 'file_ref' : 'none';
@@ -1176,9 +1399,9 @@ function scanPdfBytesSecurityCore(
           canonical = 'open_action_dest';
         } else if (!hadEscape && isInlineBenignGotoDict(bytes, p)) {
           canonical = 'open_action_dest';
-        } else if (!hadEscape && openActionRefs.length < MAX_OPEN_ACTION_REFS) {
+        } else if (!hadEscape && state.openActionRefs.length < MAX_OPEN_ACTION_REFS) {
           const refId = parsePdfIndirectRef(bytes, p);
-          if (refId) openActionRefs.push(refId);
+          if (refId) state.openActionRefs.push(refId);
           else canonical = 'open_action';
         } else {
           canonical = 'open_action';
@@ -1197,15 +1420,14 @@ function scanPdfBytesSecurityCore(
         name === 'GoTo3DView'
       ) {
         canonical = 'rich_media';
-      }
-      else if (name === 'JBIG2Decode') canonical = 'jbig2';
+      } else if (name === 'JBIG2Decode') canonical = 'jbig2';
       else if (name === 'Encrypt') canonical = 'encrypted';
       else if (name === 'AcroForm') canonical = 'acro_form';
       else if (name === 'URI') canonical = 'external_uri';
 
       if (canonical) {
         bump(canonical);
-        if (hadEscape && canonical !== 'open_action_dest') obfuscatedNames += 1;
+        if (hadEscape && canonical !== 'open_action_dest') state.obfuscatedNames += 1;
       }
       const next = Math.max(start, j);
       prevByte = bytes[Math.max(0, next - 1)];
@@ -1217,11 +1439,57 @@ function scanPdfBytesSecurityCore(
     i += 1;
   }
   finalizeCurrentObj();
-  for (const refId of openActionRefs) {
-    if (objBenignGoto.get(refId) === true) bump('open_action_dest');
-    else bump('open_action');
+}
+
+function scanPdfTokens(
+  bytes: Uint8Array,
+  state: PdfScanState,
+  disableObjstmInflate: boolean,
+  collectFlate: boolean
+): void {
+  const gen = scanPdfTokensStepped(bytes, state, disableObjstmInflate, collectFlate, Infinity);
+  gen.next();
+}
+
+async function scanPdfTokensAsync(
+  bytes: Uint8Array,
+  state: PdfScanState,
+  disableObjstmInflate: boolean,
+  collectFlate: boolean
+): Promise<void> {
+  const gen = scanPdfTokensStepped(
+    bytes,
+    state,
+    disableObjstmInflate,
+    collectFlate,
+    ASYNC_SCAN_YIELD_BYTES
+  );
+  while (!gen.next().done) {
+    await yieldToEventLoop();
+  }
+}
+
+function buildSecurityReport(
+  bytes: Uint8Array,
+  started: number,
+  state: PdfScanState
+): PdfSecurityReport {
+  const totalBytes = bytes.byteLength;
+  const header = findHeaderOffset(bytes);
+  const polyglotReason =
+    header.offset > 0 ? detectPolyglotPrefix(bytes.subarray(0, header.offset)) : null;
+
+  const tailStart = Math.max(0, totalBytes - TAIL_PROBE_BYTES);
+  const { hasEof, trailingBytes, trailingExecReason } = findTrailingAfterEof(
+    bytes.subarray(tailStart)
+  );
+
+  for (const refId of state.openActionRefs) {
+    if (state.objBenignGoto.get(refId) === true) bumpScanCount(state, 'open_action_dest');
+    else bumpScanCount(state, 'open_action');
   }
 
+  const { counts, obfuscatedNames, riskyExtHits, uncHits } = state;
   const findings: PdfSecurityFinding[] = [];
   const push = (
     code: string,
@@ -1268,6 +1536,15 @@ function scanPdfBytesSecurityCore(
       'Excessive Chained Stream Filters',
       'Stream chains 5 or more compression filters, a pattern used in parser decompression bombs.',
       counts.get('filter_chain_bomb') ?? 1
+    );
+  }
+  if (counts.has('decompression_bomb')) {
+    push(
+      'decompression_bomb',
+      'high',
+      'Decompression Bomb Suspected',
+      'Compressed object stream expanded more than 100x its raw size (>512 KiB), matching a zip-bomb DoS pattern.',
+      counts.get('decompression_bomb') ?? 1
     );
   }
   if (counts.has('nesting_bomb')) {
@@ -1378,6 +1655,15 @@ function scanPdfBytesSecurityCore(
       counts.get('remote_goto') ?? 1
     );
   }
+  if (counts.has('objstm_overflow')) {
+    push(
+      'objstm_overflow',
+      'high',
+      'Unscanned Compressed Object Stream',
+      'One or more /ObjStm streams exceeded inflation limits or failed zlib decoding, preventing full inspection.',
+      counts.get('objstm_overflow') ?? 1
+    );
+  }
   if (counts.has('embedded_file')) {
     push(
       'embedded_file',
@@ -1469,6 +1755,15 @@ function scanPdfBytesSecurityCore(
       counts.get('embedded_mathml') ?? 1
     );
   }
+  if (counts.has('objstm_budget_capped')) {
+    push(
+      'objstm_budget_capped',
+      'info',
+      'Large Object Stream Count Capped',
+      'Document exceeded the bounded /ObjStm scan budget; remaining streams were skipped for performance.',
+      counts.get('objstm_budget_capped') ?? 1
+    );
+  }
   if (counts.has('external_uri')) {
     push(
       'external_uri',
@@ -1487,20 +1782,17 @@ function scanPdfBytesSecurityCore(
 
   const ended = typeof performance !== 'undefined' ? performance.now() : Date.now();
   return {
-    pendingFlateMathml,
-    report: {
-      riskLevel,
-      pdfVersion: header.version,
-      hasEof,
-      leadingBytes: header.offset,
-      trailingBytes,
-      isEncrypted,
-      obfuscatedNames,
-      scannedBytes: totalBytes,
-      totalBytes,
-      elapsedMs: Math.round(ended - started),
-      findings,
-    },
+    riskLevel,
+    pdfVersion: header.version,
+    hasEof,
+    leadingBytes: header.offset,
+    trailingBytes,
+    isEncrypted,
+    obfuscatedNames,
+    scannedBytes: totalBytes,
+    totalBytes,
+    elapsedMs: Math.round(ended - started),
+    findings,
   };
 }
 
@@ -1509,55 +1801,64 @@ function scanPdfBytesSecurityCore(
  * Used automatically on Web/PWA or when raw bytes are inspected in memory.
  */
 export function scanPdfBytesSecurity(bytes: Uint8Array): PdfSecurityReport {
-  return scanPdfBytesSecurityCore(bytes, false).report;
+  const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const state = createScanState();
+  scanPdfTokens(bytes, state, false, false);
+  return buildSecurityReport(bytes, started, state);
 }
 
 export async function scanPdfBytesSecurityAsync(bytes: Uint8Array): Promise<PdfSecurityReport> {
-  const { report, pendingFlateMathml } = scanPdfBytesSecurityCore(bytes, true);
-  if (pendingFlateMathml.length === 0) return report;
+  const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const state = createScanState();
+  await scanPdfTokensAsync(bytes, state, false, true);
 
-  let verifiedCount = 0;
-  let unverifiedCount = 0;
-  for (const raw of pendingFlateMathml) {
-    const inflated = await inflateZlibBounded(raw, MAX_MATHML_INFLATED_BYTES);
-    if (inflated && isSafeMathmlXmlBytes(inflated)) verifiedCount += 1;
-    else unverifiedCount += 1;
-  }
-
-  const findings = [...report.findings];
-  if (verifiedCount > 0) {
-    const existing = findings.find((f) => f.code === 'embedded_mathml');
-    if (existing) existing.count += verifiedCount;
-    else {
-      findings.push({
-        code: 'embedded_mathml',
-        severity: 'info',
-        title: 'MathML Equation Supplements',
-        detail:
-          'Contains verified W3C MathML XML accessibility supplements (such as Microsoft Word equations). Folio does not execute attachments.',
-        count: verifiedCount,
-      });
+  for (const raw of state.pendingFlateMathml) {
+    const res = await inflateZlibBounded(raw, MAX_MATHML_INFLATED_BYTES);
+    if (res.status === 'ok' && isSafeMathmlXmlBytes(res.bytes)) {
+      bumpScanCount(state, 'embedded_mathml');
+    } else {
+      bumpScanCount(state, 'embedded_file');
     }
   }
-  if (unverifiedCount > 0) {
-    const existing = findings.find((f) => f.code === 'embedded_file');
-    if (existing) existing.count += unverifiedCount;
-    else {
-      findings.push({
-        code: 'embedded_file',
-        severity: 'warning',
-        title: 'Embedded File Attachments',
-        detail: 'Contains embedded files or file specifications inside the PDF container.',
-        count: unverifiedCount,
-      });
+
+  let nestedBytesSinceYield = 0;
+  for (const raw of state.pendingFlateObjstm) {
+    if (
+      state.objstmStreamsScanned >= MAX_OBJSTM_STREAMS ||
+      state.totalObjstmInflated >= MAX_TOTAL_OBJSTM_INFLATED_BYTES
+    ) {
+      bumpScanCount(state, 'objstm_budget_capped');
+      continue;
+    }
+    const remainingBudget = MAX_TOTAL_OBJSTM_INFLATED_BYTES - state.totalObjstmInflated;
+    const cap = Math.min(MAX_OBJSTM_INFLATED_BYTES, remainingBudget);
+    const res = await inflateZlibBounded(raw, cap);
+    if (res.status === 'ok') {
+      if (res.bytes.byteLength >= 512 * 1024 && res.bytes.byteLength > raw.byteLength * 100) {
+        bumpScanCount(state, 'decompression_bomb');
+      }
+      state.objstmStreamsScanned += 1;
+      state.totalObjstmInflated += res.bytes.byteLength;
+      const nestedState = createScanState();
+      scanPdfTokens(res.bytes, nestedState, true, false);
+      mergeNestedScanState(state, nestedState);
+      nestedBytesSinceYield += res.bytes.byteLength;
+      if (nestedBytesSinceYield >= ASYNC_SCAN_YIELD_BYTES) {
+        nestedBytesSinceYield = 0;
+        await yieldToEventLoop();
+      }
+    } else if (res.status === 'overflow') {
+      if (raw.byteLength <= 20 * 1024 && cap >= 512 * 1024) {
+        bumpScanCount(state, 'decompression_bomb');
+      } else {
+        bumpScanCount(state, 'objstm_overflow');
+      }
+    } else {
+      bumpScanCount(state, 'objstm_overflow');
     }
   }
-  const riskLevel: PdfSecurityRiskLevel = findings.some((f) => f.severity === 'high')
-    ? 'high'
-    : findings.some((f) => f.severity === 'warning')
-      ? 'caution'
-      : 'safe';
-  return { ...report, riskLevel, findings };
+
+  return buildSecurityReport(bytes, started, state);
 }
 
 const MAX_SECURITY_CACHE = 48;

@@ -43,8 +43,11 @@ export const EditToolbar: React.FC<EditToolbarProps> = ({ onInsertImageFile }) =
   const activeStamp = useFolioStore((s) => s.activeStamp);
   const setActiveStamp = useFolioStore((s) => s.setActiveStamp);
   const activeDocHash = useFolioStore((s) => s.activeDocHash);
-  const sidecars = useFolioStore((s) => s.sidecars);
-  const selectedElement = useFolioStore((s) => s.selectedElement);
+  const selectedTextBox = useFolioStore((s) =>
+    s.activeDocHash && s.selectedElement?.kind === 'text'
+      ? s.sidecars[s.activeDocHash]?.textBoxes.find((tb) => tb.id === s.selectedElement!.id)
+      : undefined
+  );
   const defaultTextFont = useFolioStore((s) => s.defaultTextFont);
   const defaultTextSizePt = useFolioStore((s) => s.defaultTextSizePt);
   const defaultTextColor = useFolioStore((s) => s.defaultTextColor);
@@ -63,10 +66,6 @@ export const EditToolbar: React.FC<EditToolbarProps> = ({ onInsertImageFile }) =
 
   if (mode !== 'edit') return null;
 
-  const selectedTextBox =
-    activeDocHash && selectedElement?.kind === 'text'
-      ? sidecars[activeDocHash]?.textBoxes.find((tb) => tb.id === selectedElement.id)
-      : undefined;
   const showTextStyleBar = editTool === 'text' || Boolean(selectedTextBox);
   const activeFont = selectedTextBox?.font ?? defaultTextFont;
   const activeFontSize = selectedTextBox?.fontSizePt ?? defaultTextSizePt;

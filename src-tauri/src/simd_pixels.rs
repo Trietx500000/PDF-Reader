@@ -1,7 +1,6 @@
 //! Architecture-tuned SIMD pixel kernels (`AVX2` on `x86_64`, `NEON` on `aarch64`)
 //! with bit-identical portable scalar fallbacks for page optical shaders and OCR preprocessing.
 
-#[cfg(any(feature = "pdfium", test))]
 #[derive(Debug, Clone, Copy)]
 pub struct Q12OpticalParams {
     pub has_matrix: bool,
@@ -18,7 +17,6 @@ pub fn div255_exact(v: i32) -> i32 {
     (t + (t >> 8)) >> 8
 }
 
-#[cfg(any(feature = "pdfium", test))]
 #[inline]
 pub fn apply_optical_params_scalar(rgba: &mut [u8], p: &Q12OpticalParams) {
     if !p.has_matrix && p.tint.is_none() {
@@ -63,7 +61,7 @@ pub fn apply_optical_params_scalar(rgba: &mut [u8], p: &Q12OpticalParams) {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", any(feature = "pdfium", test)))]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn apply_optical_params_avx2(rgba: &mut [u8], p: &Q12OpticalParams) {
     use core::arch::x86_64::*;
@@ -188,7 +186,7 @@ unsafe fn apply_optical_params_avx2(rgba: &mut [u8], p: &Q12OpticalParams) {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", any(feature = "pdfium", test)))]
+#[cfg(target_arch = "aarch64")]
 unsafe fn apply_optical_params_neon(rgba: &mut [u8], p: &Q12OpticalParams) {
     use core::arch::aarch64::*;
 
@@ -324,7 +322,6 @@ unsafe fn apply_optical_params_neon(rgba: &mut [u8], p: &Q12OpticalParams) {
 }
 
 /// Dispatches to AVX2 on `x86_64` (runtime detected), NEON on `aarch64`, or scalar fallback.
-#[cfg(any(feature = "pdfium", test))]
 pub fn apply_optical_matrix_and_tint_rgba(rgba: &mut [u8], p: &Q12OpticalParams) {
     let valid_len = rgba.len() & !3;
     if valid_len == 0 || (!p.has_matrix && p.tint.is_none()) {

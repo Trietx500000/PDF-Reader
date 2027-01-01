@@ -39,17 +39,24 @@ interface PageOrganizerModalProps {
   pageEntries: PageEntry[];
 }
 
-export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
+export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = (props) => {
+  const open = useFolioStore((s) => s.pageOrganizerOpen);
+  if (!open) return null;
+  return <PageOrganizerModalInner {...props} />;
+};
+
+const PageOrganizerModalInner: React.FC<PageOrganizerModalProps> = ({
   docHash,
   pageEntries,
 }) => {
-  const open = useFolioStore((s) => s.pageOrganizerOpen);
   const setOpen = useFolioStore((s) => s.setPageOrganizerOpen);
   const openExportModal = useFolioStore((s) => s.openExportModal);
   const setPageOrder = useFolioStore((s) => s.setPageOrder);
   const insertScratchPage = useFolioStore((s) => s.insertScratchPage);
   const sidecar = useFolioStore((s) => s.sidecars[docHash]);
-  const meta = useFolioStore((s) => s.library.find((d) => d.docHash === docHash));
+  const docFileName = useFolioStore(
+    (s) => s.library.find((d) => d.docHash === docHash)?.fileName
+  );
   const showToast = useFolioStore((s) => s.showToast);
 
   const [thumbs, setThumbs] = useState<Record<number, string>>({});
@@ -69,12 +76,6 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
   const gridContainerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!open) {
-      setThumbs({});
-    }
-  }, [open]);
-
-  useEffect(() => {
     setThumbs({});
     setSelectedKeys([]);
     setDragIdx(null);
@@ -90,15 +91,15 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!open || !gridContainerRef.current) return;
     const el = gridContainerRef.current;
+    if (!el) return;
     const ro = new ResizeObserver((entries) => {
       for (const e of entries) setViewportHeight(e.contentRect.height);
     });
     ro.observe(el);
     setViewportHeight(el.clientHeight || 520);
     return () => ro.disconnect();
-  }, [open]);
+  }, []);
 
   const gridWindow = useMemo(
     () =>
@@ -114,7 +115,6 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
   );
 
   useEffect(() => {
-    if (!open) return;
     let cancelled = false;
     const timer = setTimeout(() => {
       void (async () => {
@@ -138,9 +138,7 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [open, docHash, pageEntries, gridWindow.startIdx, gridWindow.endIdx]);
-
-  if (!open) return null;
+  }, [docHash, pageEntries, gridWindow.startIdx, gridWindow.endIdx]);
 
   const rotatePage = (idx: number) => {
     const next = pageEntries.map((entry, i) =>
@@ -197,7 +195,7 @@ export const PageOrganizerModal: React.FC<PageOrganizerModalProps> = ({
     try {
       await exportFlattenedPdf(
         docHash,
-        `${(meta?.fileName.replace(/\.pdf$/i, '') || 'folio')}-extract.pdf`,
+        `${(docFileName?.replace(/\.pdf$/i, '') || 'folio')}-extract.pdf`,
         subset,
         sidecar
       );

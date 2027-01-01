@@ -183,4 +183,42 @@ describe('useFolioStore workspace & undo behavior', () => {
     expect(useFolioStore.getState().sidecars[DOC].currentPage).toBe(3);
     expect(useFolioStore.getState().sidecars[DOC].scrollPageOffset).toBe(0);
   });
+
+  test('setCurrentPage performs a single atomic Zustand update and cancels debounced meta timer on direct actions', async () => {
+    const store = useFolioStore.getState();
+    store.setLibrary([
+      {
+        docHash: DOC,
+        title: 'Atomic Scroll Doc',
+        fileName: 'atomic.pdf',
+        collection: '',
+        pageCount: 20,
+        aspectRatio: 0.77,
+        fileSize: 4096,
+        lastOpenedAt: 1000,
+        addedAt: 1000,
+        currentPage: 1,
+        progress: 0.05,
+      },
+    ]);
+
+    let notifications = 0;
+    const unsub = useFolioStore.subscribe(() => {
+      notifications += 1;
+    });
+
+    useFolioStore.getState().setCurrentPage(DOC, 9, 20, 0.25);
+    expect(notifications).toBe(1);
+    expect(useFolioStore.getState().sidecars[DOC].currentPage).toBe(9);
+    expect(useFolioStore.getState().library[0].currentPage).toBe(9);
+    expect(useFolioStore.getState().library[0].progress).toBe(0.45);
+
+    // Direct metadata edit while debounced timer is pending preserves new collection
+    useFolioStore.getState().moveDocumentToCollection(DOC, 'Physics');
+    expect(useFolioStore.getState().library[0].collection).toBe('Physics');
+
+    unsub();
+    await flushPendingSaves();
+    expect(useFolioStore.getState().library[0].collection).toBe('Physics');
+  });
 });

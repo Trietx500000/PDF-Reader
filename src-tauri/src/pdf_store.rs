@@ -1,6 +1,9 @@
 use crate::{
     is_unsafe_unc_or_network_path, random_hex_token, take_approved_path, validate_doc_hash,
-    workspace_db::{register_pdf_link_in, resolve_linked_pdf_in, workspace_db_path},
+    workspace_db::{
+        register_pdf_link_cached, register_pdf_links_batch, resolve_linked_pdf_cached,
+        workspace_db_path,
+    },
     ApprovedLaunchPathsState,
 };
 use serde::Serialize;
@@ -9,6 +12,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 use tauri::{AppHandle, Manager};
@@ -86,7 +90,7 @@ fn digest_to_hex(hasher: Sha256) -> String {
 pub fn stream_hash_only_local_pdf(
     src_path: &Path,
     max_bytes: u64,
-) -> Result<(IngestedPdfInfo, i64), String> {
+) -> Result<(IngestedPdfInfo, PathBuf, i64), String> {
     if is_unsafe_unc_or_network_path(src_path) {
         return Err("Network/UNC PDF paths are not permitted".to_string());
     }
@@ -172,6 +176,7 @@ pub fn stream_hash_only_local_pdf(
             doc_hash: digest_to_hex(hasher),
             byte_length: total_read,
         },
+        canonical,
         mtime_ms,
     ))
 }
@@ -559,8 +564,8 @@ async fn ingest_local_pdf_path(
         if copy_to_store {
             return stream_copy_and_hash_to_store(&path, &dir, MAX_DISK_PDF_BYTES);
         }
-        let (info, mtime_ms) = stream_hash_only_local_pdf(&path, MAX_DISK_PDF_BYTES)?;
-        register_pdf_link_in(&db, &info.doc_hash, &path, info.byte_length, mtime_ms)?;
+        let (info, canonical, mtime_ms) = stream_hash_only_local_pdf(&path, MAX_DISK_PDF_BYTES)?;
+        register_pdf_link_cached(&db, &info.doc_hash, &canonical, info.byte_length, mtime_ms)?;
         Ok(info)
     })
     .await
@@ -578,6 +583,108 @@ async fn ingest_local_pdf_path(
 pub struct PickedPdfOutcome {
     pub ok: Option<LaunchIngestedPdf>,
     pub error: Option<String>,
+}
+
+#[cfg(any(desktop, test))]
+fn ingest_picked_paths_parallel(
+    paths: &[PathBuf],
+    dir: &Path,
+    db: &Path,
+    copy: bool,
+    use_db_cache: bool,
+) -> Result<Vec<PickedPdfOutcome>, String> {
+    let total = paths.len();
+    let slots: Vec<Mutex<Option<Result<(LaunchIngestedPdf, Option<(PathBuf, i64)>), String>>>> =
+        (0..total).map(|_| Mutex::new(None)).collect();
+    let next_idx = AtomicUsize::new(0);
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(4)
+        .min(total);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= total {
+                    break;
+                }
+                let path = &paths[idx];
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Document.pdf")
+                    .to_string();
+                let res = if copy {
+                    stream_copy_and_hash_to_store(path, dir, MAX_DISK_PDF_BYTES).map(|info| {
+                        (
+                            LaunchIngestedPdf {
+                                doc_hash: info.doc_hash,
+                                file_name,
+                                byte_length: info.byte_length,
+                            },
+                            None,
+                        )
+                    })
+                } else {
+                    stream_hash_only_local_pdf(path, MAX_DISK_PDF_BYTES).map(
+                        |(info, canonical, mtime_ms)| {
+                            (
+                                LaunchIngestedPdf {
+                                    doc_hash: info.doc_hash,
+                                    file_name,
+                                    byte_length: info.byte_length,
+                                },
+                                Some((canonical, mtime_ms)),
+                            )
+                        },
+                    )
+                };
+                *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            });
+        }
+    });
+
+    let mut results = Vec::with_capacity(total);
+    let mut pending_links: Vec<(String, PathBuf, u64, i64)> = Vec::new();
+    for slot in slots {
+        let entry = slot
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|| Err("Worker did not process picked file".to_string()));
+        match entry {
+            Ok((item, link_info)) => {
+                if let Some((canonical, mtime_ms)) = link_info {
+                    pending_links.push((
+                        item.doc_hash.clone(),
+                        canonical,
+                        item.byte_length,
+                        mtime_ms,
+                    ));
+                }
+                results.push(PickedPdfOutcome {
+                    ok: Some(item),
+                    error: None,
+                });
+            }
+            Err(err) => {
+                results.push(PickedPdfOutcome {
+                    ok: None,
+                    error: Some(err),
+                });
+            }
+        }
+    }
+
+    if !pending_links.is_empty() {
+        let link_refs: Vec<(&str, &Path, u64, i64)> = pending_links
+            .iter()
+            .map(|(h, p, len, mt)| (h.as_str(), p.as_path(), *len, *mt))
+            .collect();
+        register_pdf_links_batch(db, &link_refs, use_db_cache)?;
+    }
+
+    Ok(results)
 }
 
 #[cfg(desktop)]
@@ -601,34 +708,37 @@ pub async fn pick_and_ingest_desktop_pdfs(
         return Ok(Vec::new());
     };
 
+    let paths: Vec<PathBuf> = file_paths
+        .into_iter()
+        .filter_map(|fp| fp.into_path().ok())
+        .collect();
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let copy = copy_to_store.unwrap_or(false);
-    let mut results = Vec::with_capacity(file_paths.len());
-    for fp in file_paths {
-        let Ok(path) = fp.into_path() else {
-            continue;
-        };
-        let canonical = match fs::canonicalize(&path) {
-            Ok(c) => c,
-            Err(e) => {
-                results.push(PickedPdfOutcome {
-                    ok: None,
-                    error: Some(format!("Failed accessing selected file: {}", e)),
-                });
-                continue;
-            }
-        };
-        match ingest_local_pdf_path(&app, canonical, copy).await {
-            Ok(item) => results.push(PickedPdfOutcome {
+    if paths.len() == 1 {
+        let path = paths.into_iter().next().unwrap();
+        let outcome = match ingest_local_pdf_path(&app, path, copy).await {
+            Ok(item) => PickedPdfOutcome {
                 ok: Some(item),
                 error: None,
-            }),
-            Err(err) => results.push(PickedPdfOutcome {
+            },
+            Err(err) => PickedPdfOutcome {
                 ok: None,
                 error: Some(err),
-            }),
-        }
+            },
+        };
+        return Ok(vec![outcome]);
     }
-    Ok(results)
+
+    let dir = pdf_store_dir(&app)?;
+    let db = workspace_db_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        ingest_picked_paths_parallel(&paths, &dir, &db, copy, true)
+    })
+    .await
+    .map_err(|e| format!("Failed joining parallel PDF ingest task: {}", e))?
 }
 
 #[cfg(not(desktop))]
@@ -649,7 +759,7 @@ pub(crate) fn resolve_pdf_source_path(app: &AppHandle, doc_hash: &str) -> Result
         }
     }
     let db = workspace_db_path(app)?;
-    resolve_linked_pdf_in(&db, doc_hash)
+    resolve_linked_pdf_cached(&db, doc_hash)
 }
 
 #[tauri::command]
@@ -674,13 +784,20 @@ pub async fn read_pdf_range(
 }
 
 #[tauri::command]
-pub fn delete_pdf_file(app: AppHandle, doc_hash: String) -> Result<(), String> {
-    let dir = pdf_store_dir(&app)?;
-    let path = pdf_disk_path_in(&dir, &doc_hash)?;
-    if path.exists() {
-        fs::remove_file(path).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+pub async fn delete_pdf_file(app: AppHandle, doc_hash: String) -> Result<(), String> {
+    validate_doc_hash(&doc_hash)?;
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        crate::epub_native::evict_epub_archive_cache(&doc_hash);
+        let dir = pdf_store_dir(&app)?;
+        let path = pdf_disk_path_in(&dir, &doc_hash)?;
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+    .await
+    .map_err(|e| format!("Failed joining delete task: {}", e))?
 }
 
 #[cfg(test)]
@@ -764,5 +881,81 @@ mod tests {
         assert!(finish_ingest_in_dir(&sessions, &pdf_dir, &bad_sid).is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn symlink_paths_are_rejected_in_stream_hash_and_copy() {
+        let root = temp_store_dir("symlinks");
+        let target = root.join("real.pdf");
+        let link = root.join("alias.pdf");
+        let pdf_dir = root.join("pdfs");
+        fs::write(&target, b"%PDF-1.7\nhello").unwrap();
+
+        let mk_res = {
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(&target, &link)
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&target, &link)
+            }
+        };
+        if let Err(e) = mk_res {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                let _ = fs::remove_dir_all(&root);
+                return;
+            }
+            panic!("Unexpected symlink creation error: {}", e);
+        }
+
+        let err1 = stream_hash_only_local_pdf(&link, 1024 * 1024).unwrap_err();
+        assert!(err1.contains("Symlink"), "unexpected error: {}", err1);
+        let err2 = stream_copy_and_hash_to_store(&link, &pdf_dir, 1024 * 1024).unwrap_err();
+        assert!(err2.contains("Symlink"), "unexpected error: {}", err2);
+
+        let (_info, canonical, _mtime) =
+            stream_hash_only_local_pdf(&target, 1024 * 1024).unwrap();
+        assert_eq!(canonical, fs::canonicalize(&target).unwrap());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parallel_multi_file_ingest_preserves_order_and_registers_links() {
+        let root = temp_store_dir("parallel_ingest");
+        let pdf_dir = root.join("pdfs");
+        let db = root.join("workspace.db");
+
+        let p1 = root.join("first.pdf");
+        let bad = root.join("invalid.pdf");
+        let p2 = root.join("second.pdf");
+        fs::write(&p1, b"%PDF-1.7\nfirst document").unwrap();
+        fs::write(&bad, b"not a pdf").unwrap();
+        fs::write(&p2, b"%PDF-1.7\nsecond document").unwrap();
+
+        let outcomes = ingest_picked_paths_parallel(
+            &[p1, bad, p2],
+            &pdf_dir,
+            &db,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(outcomes.len(), 3);
+        assert_eq!(outcomes[0].ok.as_ref().unwrap().file_name, "first.pdf");
+        assert!(outcomes[1].error.is_some());
+        assert_eq!(outcomes[2].ok.as_ref().unwrap().file_name, "second.pdf");
+
+        let hash1 = &outcomes[0].ok.as_ref().unwrap().doc_hash;
+        let hash2 = &outcomes[2].ok.as_ref().unwrap().doc_hash;
+        assert!(crate::workspace_db::resolve_linked_pdf_in(&db, hash1)
+            .unwrap()
+            .is_some());
+        assert!(crate::workspace_db::resolve_linked_pdf_in(&db, hash2)
+            .unwrap()
+            .is_some());
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

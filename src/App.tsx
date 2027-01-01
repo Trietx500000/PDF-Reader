@@ -6,11 +6,21 @@ import {
 } from '@/lib/storage';
 import {
   listenForHostOpenedPdfs,
+  MAX_DISK_PDF_BYTES,
   openLaunchPdfsOnce,
   pickPdfFiles,
+  STREAM_INGEST_THRESHOLD_BYTES,
+  streamBlobToDiskStore,
   type ImportedPdfPayload,
 } from '@/lib/fileBridge';
-import { ensureSampleLibrary, importPdfPayload } from '@/lib/samplePdfs';
+import { computeStreamFingerprint } from '@/lib/fingerprint';
+import { hasOpfsSupport, writeBlobToOpfs } from '@/lib/opfsStore';
+import { isTauriRuntime } from '@/lib/platform';
+import {
+  ensureSampleLibrary,
+  importPdfPayload,
+  MAX_IMPORT_PDF_BYTES,
+} from '@/lib/samplePdfs';
 import { flushPendingSaves, useFolioStore } from '@/store/useFolioStore';
 import { pdfEngine } from '@/lib/pdfEngine';
 import { ComfortPopover } from '@/components/ComfortPopover';
@@ -189,9 +199,7 @@ export function App() {
     let disposed = false;
     let hiddenTrimTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const hasTauri =
-      typeof window !== 'undefined' &&
-      Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+    const hasTauri = isTauriRuntime();
 
     const setNativeMemoryLevel = (low: boolean) => {
       if (!hasTauri) return;
@@ -263,10 +271,7 @@ export function App() {
 
   // Lower WebView2 memory target while idling on Desk; restore immediately in Reader
   useEffect(() => {
-    const hasTauri =
-      typeof window !== 'undefined' &&
-      Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
-    if (!hasTauri) return;
+    if (!isTauriRuntime()) return;
 
     const invokeLevel = (low: boolean) => {
       void import('@tauri-apps/api/core')
@@ -284,10 +289,7 @@ export function App() {
 
   const handleToggleFullscreen = async () => {
     const store = useFolioStore.getState();
-    const hasTauri =
-      typeof window !== 'undefined' &&
-      Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
-    if (hasTauri) {
+    if (isTauriRuntime()) {
       try {
         const { getCurrentWindow } = await import('@tauri-apps/api/window');
         const win = getCurrentWindow();
@@ -324,7 +326,55 @@ export function App() {
   const handleGlobalFileInput = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     const payloads: ImportedPdfPayload[] = [];
+    const inTauri = isTauriRuntime();
+    const maxAllowed = inTauri ? MAX_DISK_PDF_BYTES : MAX_IMPORT_PDF_BYTES;
+    const store = useFolioStore.getState();
+    let skipped = 0;
+    let oversizedName: string | null = null;
+
     for (const file of Array.from(files)) {
+      const lowerName = file.name.toLowerCase();
+      const isEpub =
+        lowerName.endsWith('.epub') || file.type === 'application/epub+zip';
+      const isSupported =
+        lowerName.endsWith('.pdf') || isEpub || file.type === 'application/pdf';
+      if (!isSupported) {
+        skipped++;
+        continue;
+      }
+      if (file.size > maxAllowed) {
+        oversizedName = file.name;
+        continue;
+      }
+      if (file.size > STREAM_INGEST_THRESHOLD_BYTES && (inTauri || hasOpfsSupport())) {
+        try {
+          if (inTauri) {
+            const ingested = await streamBlobToDiskStore(file, file.size);
+            payloads.push({
+              kind: 'disk',
+              fileName: file.name,
+              docHash: ingested.docHash,
+              byteLength: ingested.byteLength,
+            });
+          } else {
+            const docHash = await computeStreamFingerprint(file);
+            await writeBlobToOpfs(docHash, file, isEpub ? 'epub' : 'pdf');
+            payloads.push({
+              kind: 'disk',
+              fileName: file.name,
+              docHash,
+              byteLength: file.size,
+            });
+          }
+        } catch (err) {
+          payloads.push({
+            kind: 'error',
+            fileName: file.name,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+        continue;
+      }
       payloads.push({
         kind: 'memory',
         fileName: file.name,
@@ -332,7 +382,18 @@ export function App() {
       });
     }
     if (globalFileInputRef.current) globalFileInputRef.current.value = '';
-    await openIncomingPdfsRef.current(payloads);
+    if (oversizedName) {
+      store.showToast(
+        `"${oversizedName}" exceeds the ${Math.round(maxAllowed / (1024 * 1024))} MB safety limit`
+      );
+    }
+    if (payloads.length === 0 && skipped > 0 && !oversizedName) {
+      store.showToast('Only PDF (.pdf) and EPUB (.epub) files can be imported onto your desk');
+      return;
+    }
+    if (payloads.length > 0) {
+      await openIncomingPdfsRef.current(payloads);
+    }
   };
 
   useKeyboardShortcuts({

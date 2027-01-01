@@ -27,12 +27,54 @@ import {
   recognizePageText,
 } from '@/lib/ocrModels';
 
+type ScreenshotDraft = NonNullable<ReturnType<typeof useFolioStore.getState>['screenshotDraft']>;
+
 export const ScreenshotModal: React.FC = () => {
   const draft = useFolioStore((s) => s.screenshotDraft);
+  const [includeAnnotations, setIncludeAnnotations] = useState(true);
+  const [matchPaperLook, setMatchPaperLook] = useState(false);
+  const [resolutionScale, setResolutionScale] = useState<2 | 3>(2);
+
+  if (!draft) return null;
+
+  return (
+    <ScreenshotModalInner
+      draft={draft}
+      includeAnnotations={includeAnnotations}
+      setIncludeAnnotations={setIncludeAnnotations}
+      matchPaperLook={matchPaperLook}
+      setMatchPaperLook={setMatchPaperLook}
+      resolutionScale={resolutionScale}
+      setResolutionScale={setResolutionScale}
+    />
+  );
+};
+
+interface ScreenshotModalInnerProps {
+  draft: ScreenshotDraft;
+  includeAnnotations: boolean;
+  setIncludeAnnotations: React.Dispatch<React.SetStateAction<boolean>>;
+  matchPaperLook: boolean;
+  setMatchPaperLook: React.Dispatch<React.SetStateAction<boolean>>;
+  resolutionScale: 2 | 3;
+  setResolutionScale: React.Dispatch<React.SetStateAction<2 | 3>>;
+}
+
+const ScreenshotModalInner: React.FC<ScreenshotModalInnerProps> = ({
+  draft,
+  includeAnnotations,
+  setIncludeAnnotations,
+  matchPaperLook,
+  setMatchPaperLook,
+  resolutionScale,
+  setResolutionScale,
+}) => {
   const setScreenshotDraft = useFolioStore((s) => s.setScreenshotDraft);
   const setScreenshotMode = useFolioStore((s) => s.setScreenshotMode);
-  const sidecars = useFolioStore((s) => s.sidecars);
-  const library = useFolioStore((s) => s.library);
+  const sidecar = useFolioStore((s) => s.sidecars[draft.docHash]);
+  const docTitle = useFolioStore(
+    (s) => s.library.find((d) => d.docHash === draft.docHash)?.title || 'Document'
+  );
   const preferences = useFolioStore((s) => s.preferences);
   const addFormulaPeek = useFolioStore((s) => s.addFormulaPeek);
   const addPastedImage = useFolioStore((s) => s.addPastedImage);
@@ -40,9 +82,6 @@ export const ScreenshotModal: React.FC = () => {
   const setSelectedElement = useFolioStore((s) => s.setSelectedElement);
   const showToast = useFolioStore((s) => s.showToast);
 
-  const [includeAnnotations, setIncludeAnnotations] = useState(true);
-  const [matchPaperLook, setMatchPaperLook] = useState(false);
-  const [resolutionScale, setResolutionScale] = useState<2 | 3>(2);
   const [capture, setCapture] = useState<CaptureScreenshotResult | null>(null);
   const [rendering, setRendering] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -51,9 +90,7 @@ export const ScreenshotModal: React.FC = () => {
 
   const autoCopiedDraftKeyRef = useRef<string | null>(null);
 
-  const draftKey = draft
-    ? `${draft.docHash}:${draft.pageId}:${draft.rectNorm.x.toFixed(4)}:${draft.rectNorm.y.toFixed(4)}:${draft.rectNorm.width.toFixed(4)}:${draft.rectNorm.height.toFixed(4)}`
-    : null;
+  const draftKey = `${draft.docHash}:${draft.pageId}:${draft.rectNorm.x.toFixed(4)}:${draft.rectNorm.y.toFixed(4)}:${draft.rectNorm.width.toFixed(4)}:${draft.rectNorm.height.toFixed(4)}`;
 
   const releaseCaptureCanvas = (item: CaptureScreenshotResult | null) => {
     if (item?.canvas) {
@@ -72,23 +109,12 @@ export const ScreenshotModal: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!draft) {
-      setCapture((prev) => {
-        releaseCaptureCanvas(prev);
-        return null;
-      });
-      setErrorMsg(null);
-      setCopied(false);
-      autoCopiedDraftKeyRef.current = null;
-      return;
-    }
-
-    const sidecar = sidecars[draft.docHash];
     if (!sidecar) return;
 
     let cancelled = false;
     setRendering(true);
     setErrorMsg(null);
+    setCopied(false);
 
     void capturePageRegionScreenshot({
       docHash: draft.docHash,
@@ -112,7 +138,7 @@ export const ScreenshotModal: React.FC = () => {
           if (prev && prev !== res) releaseCaptureCanvas(prev);
           return res;
         });
-        if (draftKey && autoCopiedDraftKeyRef.current !== draftKey) {
+        if (autoCopiedDraftKeyRef.current !== draftKey) {
           autoCopiedDraftKeyRef.current = draftKey;
           void copyPngBlobToClipboard(res.blob)
             .then(() => {
@@ -141,19 +167,13 @@ export const ScreenshotModal: React.FC = () => {
   }, [
     draft,
     draftKey,
-    sidecars,
+    sidecar,
     preferences,
     includeAnnotations,
     matchPaperLook,
     resolutionScale,
     showToast,
   ]);
-
-  if (!draft) return null;
-
-  const meta = library.find((d) => d.docHash === draft.docHash);
-  const docTitle = meta?.title || 'Document';
-  const sidecar = sidecars[draft.docHash];
 
   const handleCopy = async () => {
     if (!capture) return;

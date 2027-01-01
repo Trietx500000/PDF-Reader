@@ -2,14 +2,18 @@ use crate::{is_unsafe_unc_or_network_path, random_hex_token, validate_doc_hash};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
 
-static DB_GUARD: Mutex<()> = Mutex::new(());
+static INIT_GUARD: Mutex<()> = Mutex::new(());
+static INITIALIZED_DBS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+static CONN_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<Connection>>>>> = OnceLock::new();
+const MAX_CACHED_CONNS: usize = 8;
 const MAX_ASSET_BYTES: usize = 24 * 1024 * 1024;
 const MAX_SIDECAR_HEADER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SIDECAR_DELTA_PAGES: usize = 2_000;
@@ -101,6 +105,32 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn initialized_dbs() -> &'static Mutex<HashSet<PathBuf>> {
+    INITIALIZED_DBS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn conn_cache() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<Connection>>>> {
+    CONN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn db_file_ready(db_path: &Path) -> bool {
+    fs::metadata(db_path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+fn canonical_cache_key(db_path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(db_path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (db_path.parent(), db_path.file_name()) {
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    db_path.to_path_buf()
+}
+
 fn open_conn(db_path: &Path) -> Result<Connection, String> {
     if let Some(parent) = db_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -108,15 +138,37 @@ fn open_conn(db_path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
     conn.busy_timeout(Duration::from_millis(10_000))
         .map_err(|e| e.to_string())?;
+    conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;")
+        .map_err(|e| e.to_string())?;
+    conn.set_prepared_statement_cache_capacity(32);
     Ok(conn)
 }
 
 pub fn init_workspace_db(db_path: &Path) -> Result<(), String> {
-    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    if db_file_ready(db_path) {
+        let cache = initialized_dbs().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.contains(db_path) {
+            return Ok(());
+        }
+    }
+    let _guard = INIT_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    if db_file_ready(db_path) {
+        let cache = initialized_dbs().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.contains(db_path) {
+            return Ok(());
+        }
+    } else {
+        let mut cache = initialized_dbs().lock().unwrap_or_else(|e| e.into_inner());
+        cache.remove(db_path);
+        let key = canonical_cache_key(db_path);
+        cache.remove(&key);
+        let mut conns = conn_cache().lock().unwrap_or_else(|e| e.into_inner());
+        conns.remove(&key);
+        conns.remove(db_path);
+    }
     let conn = open_conn(db_path)?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
-         PRAGMA synchronous=NORMAL;
          CREATE TABLE IF NOT EXISTS kv_settings (
             key TEXT PRIMARY KEY,
             value_json TEXT NOT NULL,
@@ -156,7 +208,102 @@ pub fn init_workspace_db(db_path: &Path) -> Result<(), String> {
          );",
     )
     .map_err(|e| e.to_string())?;
+    let mut cache = initialized_dbs().lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(db_path.to_path_buf());
     Ok(())
+}
+
+fn with_workspace_conn<T, F>(db_path: &Path, use_cache: bool, f: F) -> Result<T, String>
+where
+    F: FnOnce(&mut Connection) -> Result<T, String>,
+{
+    init_workspace_db(db_path)?;
+    if !use_cache {
+        let mut conn = open_conn(db_path)?;
+        return f(&mut conn);
+    }
+
+    let key = canonical_cache_key(db_path);
+    let conn_arc = {
+        let mut cache = conn_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cache.get(&key) {
+            Arc::clone(existing)
+        } else {
+            if cache.len() >= MAX_CACHED_CONNS {
+                if let Some(evict_key) = cache.keys().next().cloned() {
+                    cache.remove(&evict_key);
+                }
+            }
+            let conn = open_conn(db_path)?;
+            let arc = Arc::new(Mutex::new(conn));
+            cache.insert(key, Arc::clone(&arc));
+            arc
+        }
+    };
+    let mut conn = conn_arc.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut conn)
+}
+
+/// Scoped persistent WAL connection for batched workspace DB operations without retaining global handles.
+pub struct WorkspaceDbConn {
+    conn: Connection,
+}
+
+impl WorkspaceDbConn {
+    pub fn open(db_path: &Path) -> Result<Self, String> {
+        init_workspace_db(db_path)?;
+        Ok(Self {
+            conn: open_conn(db_path)?,
+        })
+    }
+
+    pub fn load_bootstrap(&mut self) -> Result<WorkspaceBootstrap, String> {
+        load_bootstrap_on_conn(&mut self.conn)
+    }
+
+    pub fn save_kv(&mut self, key: &str, value_json: &str) -> Result<(), String> {
+        save_kv_on_conn(&mut self.conn, key, value_json)
+    }
+
+    pub fn load_library_doc(&mut self, doc_hash: &str) -> Result<Option<String>, String> {
+        load_library_doc_on_conn(&mut self.conn, doc_hash)
+    }
+
+    pub fn upsert_library_doc(
+        &mut self,
+        doc_hash: &str,
+        meta_json: &str,
+        last_opened_at: i64,
+        sort_order: Option<f64>,
+    ) -> Result<(), String> {
+        upsert_library_doc_on_conn(&mut self.conn, doc_hash, meta_json, last_opened_at, sort_order)
+    }
+
+    pub fn delete_library_doc(&mut self, doc_hash: &str) -> Result<(), String> {
+        delete_library_doc_on_conn(&mut self.conn, doc_hash)
+    }
+
+    pub fn load_sidecar(&mut self, doc_hash: &str) -> Result<Option<SqlSidecarPayload>, String> {
+        load_sidecar_on_conn(&mut self.conn, doc_hash)
+    }
+
+    pub fn save_sidecar_delta(
+        &mut self,
+        doc_hash: &str,
+        header_json: &str,
+        upserted_pages: &[SqlPageAnnotation],
+        deleted_page_ids: &[String],
+        updated_at: i64,
+    ) -> Result<(), String> {
+        save_sidecar_delta_on_conn(
+            &mut self.conn,
+            doc_hash,
+            header_json,
+            upserted_pages,
+            deleted_page_ids,
+            updated_at,
+        )
+    }
 }
 
 fn validate_kv_key(key: &str) -> Result<(), String> {
@@ -184,41 +331,31 @@ fn validate_asset_id(asset_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn load_bootstrap_in(db_path: &Path) -> Result<WorkspaceBootstrap, String> {
-    init_workspace_db(db_path)?;
-    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let conn = open_conn(db_path)?;
-
+fn load_bootstrap_on_conn(conn: &mut Connection) -> Result<WorkspaceBootstrap, String> {
     let preferences_json: Option<String> = conn
-        .query_row(
-            "SELECT value_json FROM kv_settings WHERE key = 'user_prefs'",
-            [],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT value_json FROM kv_settings WHERE key = 'user_prefs'")
+        .map_err(|e| e.to_string())?
+        .query_row([], |r| r.get(0))
         .optional()
         .map_err(|e| e.to_string())?;
 
     let collections_json: Option<String> = conn
-        .query_row(
-            "SELECT value_json FROM kv_settings WHERE key = 'user_collections'",
-            [],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT value_json FROM kv_settings WHERE key = 'user_collections'")
+        .map_err(|e| e.to_string())?
+        .query_row([], |r| r.get(0))
         .optional()
         .map_err(|e| e.to_string())?;
 
     let migration_done: bool = conn
-        .query_row(
-            "SELECT 1 FROM kv_settings WHERE key = 'migration_v2_done'",
-            [],
-            |_| Ok(true),
-        )
+        .prepare_cached("SELECT 1 FROM kv_settings WHERE key = 'migration_v2_done'")
+        .map_err(|e| e.to_string())?
+        .query_row([], |_| Ok(true))
         .optional()
         .map_err(|e| e.to_string())?
         .unwrap_or(false);
 
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT meta_json FROM library_docs
              ORDER BY CASE WHEN sort_order IS NOT NULL THEN 0 ELSE 1 END,
                       sort_order ASC,
@@ -242,18 +379,65 @@ pub fn load_bootstrap_in(db_path: &Path) -> Result<WorkspaceBootstrap, String> {
     })
 }
 
-pub fn save_kv_in(db_path: &Path, key: &str, value_json: &str) -> Result<(), String> {
+pub fn load_bootstrap_in(db_path: &Path) -> Result<WorkspaceBootstrap, String> {
+    with_workspace_conn(db_path, false, load_bootstrap_on_conn)
+}
+
+fn save_kv_on_conn(conn: &mut Connection, key: &str, value_json: &str) -> Result<(), String> {
     validate_kv_key(key)?;
-    init_workspace_db(db_path)?;
-    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let conn = open_conn(db_path)?;
-    conn.execute(
-        "INSERT INTO kv_settings (key, value_json, updated_at)
-         VALUES (?1, ?2, ?3)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
-        params![key, value_json, now_ms()],
-    )
-    .map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare_cached(
+            "INSERT INTO kv_settings (key, value_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        )
+        .map_err(|e| e.to_string())?;
+    stmt.execute(params![key, value_json, now_ms()])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn save_kv_in(db_path: &Path, key: &str, value_json: &str) -> Result<(), String> {
+    with_workspace_conn(db_path, false, |conn| save_kv_on_conn(conn, key, value_json))
+}
+
+fn load_library_doc_on_conn(conn: &mut Connection, doc_hash: &str) -> Result<Option<String>, String> {
+    validate_doc_hash(doc_hash)?;
+    let mut stmt = conn
+        .prepare_cached("SELECT meta_json FROM library_docs WHERE doc_hash = ?1")
+        .map_err(|e| e.to_string())?;
+    stmt.query_row(params![doc_hash], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
+pub fn load_library_doc_in(db_path: &Path, doc_hash: &str) -> Result<Option<String>, String> {
+    validate_doc_hash(doc_hash)?;
+    with_workspace_conn(db_path, false, |conn| {
+        load_library_doc_on_conn(conn, doc_hash)
+    })
+}
+
+fn upsert_library_doc_on_conn(
+    conn: &mut Connection,
+    doc_hash: &str,
+    meta_json: &str,
+    last_opened_at: i64,
+    sort_order: Option<f64>,
+) -> Result<(), String> {
+    validate_doc_hash(doc_hash)?;
+    let mut stmt = conn
+        .prepare_cached(
+            "INSERT INTO library_docs (doc_hash, meta_json, last_opened_at, sort_order)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(doc_hash) DO UPDATE SET
+                meta_json = excluded.meta_json,
+                last_opened_at = excluded.last_opened_at,
+                sort_order = excluded.sort_order",
+        )
+        .map_err(|e| e.to_string())?;
+    stmt.execute(params![doc_hash, meta_json, last_opened_at, sort_order])
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -264,63 +448,55 @@ pub fn upsert_library_doc_in(
     last_opened_at: i64,
     sort_order: Option<f64>,
 ) -> Result<(), String> {
-    validate_doc_hash(doc_hash)?;
-    init_workspace_db(db_path)?;
-    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let conn = open_conn(db_path)?;
-    conn.execute(
-        "INSERT INTO library_docs (doc_hash, meta_json, last_opened_at, sort_order)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(doc_hash) DO UPDATE SET
-            meta_json = excluded.meta_json,
-            last_opened_at = excluded.last_opened_at,
-            sort_order = excluded.sort_order",
-        params![doc_hash, meta_json, last_opened_at, sort_order],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    with_workspace_conn(db_path, false, |conn| {
+        upsert_library_doc_on_conn(conn, doc_hash, meta_json, last_opened_at, sort_order)
+    })
 }
 
-pub fn delete_library_doc_in(db_path: &Path, doc_hash: &str) -> Result<(), String> {
+fn delete_library_doc_on_conn(conn: &mut Connection, doc_hash: &str) -> Result<(), String> {
     validate_doc_hash(doc_hash)?;
-    init_workspace_db(db_path)?;
-    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let mut conn = open_conn(db_path)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM library_docs WHERE doc_hash = ?1", params![doc_hash])
+    tx.prepare_cached("DELETE FROM library_docs WHERE doc_hash = ?1")
+        .map_err(|e| e.to_string())?
+        .execute(params![doc_hash])
         .map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM pdf_links WHERE doc_hash = ?1", params![doc_hash])
+    tx.prepare_cached("DELETE FROM pdf_links WHERE doc_hash = ?1")
+        .map_err(|e| e.to_string())?
+        .execute(params![doc_hash])
         .map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM doc_view_state WHERE doc_hash = ?1", params![doc_hash])
+    tx.prepare_cached("DELETE FROM doc_view_state WHERE doc_hash = ?1")
+        .map_err(|e| e.to_string())?
+        .execute(params![doc_hash])
         .map_err(|e| e.to_string())?;
-    tx.execute(
-        "DELETE FROM doc_page_annotations WHERE doc_hash = ?1",
-        params![doc_hash],
-    )
-    .map_err(|e| e.to_string())?;
-    tx.execute(
-        "DELETE FROM doc_ocr_pages WHERE doc_hash = ?1",
-        params![doc_hash],
-    )
-    .map_err(|e| e.to_string())?;
+    tx.prepare_cached("DELETE FROM doc_page_annotations WHERE doc_hash = ?1")
+        .map_err(|e| e.to_string())?
+        .execute(params![doc_hash])
+        .map_err(|e| e.to_string())?;
+    tx.prepare_cached("DELETE FROM doc_ocr_pages WHERE doc_hash = ?1")
+        .map_err(|e| e.to_string())?
+        .execute(params![doc_hash])
+        .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(())
 }
 
-pub fn load_sidecar_in(db_path: &Path, doc_hash: &str) -> Result<Option<SqlSidecarPayload>, String> {
-    validate_doc_hash(doc_hash)?;
-    init_workspace_db(db_path)?;
-    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let conn = open_conn(db_path)?;
+pub fn delete_library_doc_in(db_path: &Path, doc_hash: &str) -> Result<(), String> {
+    with_workspace_conn(db_path, false, |conn| {
+        delete_library_doc_on_conn(conn, doc_hash)
+    })
+}
 
+fn load_sidecar_on_conn(
+    conn: &mut Connection,
+    doc_hash: &str,
+) -> Result<Option<SqlSidecarPayload>, String> {
+    validate_doc_hash(doc_hash)?;
     let view: Option<(String, i64)> = conn
-        .query_row(
-            "SELECT header_json, updated_at FROM doc_view_state WHERE doc_hash = ?1",
-            params![doc_hash],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .prepare_cached("SELECT header_json, updated_at FROM doc_view_state WHERE doc_hash = ?1")
+        .map_err(|e| e.to_string())?
+        .query_row(params![doc_hash], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .map_err(|e| e.to_string())?;
 
@@ -329,7 +505,7 @@ pub fn load_sidecar_in(db_path: &Path, doc_hash: &str) -> Result<Option<SqlSidec
     };
 
     let mut stmt = conn
-        .prepare("SELECT page_id, page_json FROM doc_page_annotations WHERE doc_hash = ?1")
+        .prepare_cached("SELECT page_id, page_json FROM doc_page_annotations WHERE doc_hash = ?1")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![doc_hash], |r| {
@@ -352,8 +528,12 @@ pub fn load_sidecar_in(db_path: &Path, doc_hash: &str) -> Result<Option<SqlSidec
     }))
 }
 
-pub fn save_sidecar_delta_in(
-    db_path: &Path,
+pub fn load_sidecar_in(db_path: &Path, doc_hash: &str) -> Result<Option<SqlSidecarPayload>, String> {
+    with_workspace_conn(db_path, false, |conn| load_sidecar_on_conn(conn, doc_hash))
+}
+
+fn save_sidecar_delta_on_conn(
+    conn: &mut Connection,
     doc_hash: &str,
     header_json: &str,
     upserted_pages: &[SqlPageAnnotation],
@@ -373,26 +553,26 @@ pub fn save_sidecar_delta_in(
     if total_page_bytes > MAX_SIDECAR_DELTA_TOTAL_BYTES {
         return Err("Sidecar delta payload exceeds maximum allowed size".to_string());
     }
-    init_workspace_db(db_path)?;
-    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let mut conn = open_conn(db_path)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
 
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO doc_view_state (doc_hash, header_json, updated_at)
          VALUES (?1, ?2, ?3)
          ON CONFLICT(doc_hash) DO UPDATE SET
             header_json = excluded.header_json,
             updated_at = excluded.updated_at",
-        params![doc_hash, header_json, updated_at],
     )
+    .map_err(|e| e.to_string())?
+    .execute(params![doc_hash, header_json, updated_at])
     .map_err(|e| e.to_string())?;
 
     if !deleted_page_ids.is_empty() {
         let mut del = tx
-            .prepare("DELETE FROM doc_page_annotations WHERE doc_hash = ?1 AND page_id = ?2")
+            .prepare_cached(
+                "DELETE FROM doc_page_annotations WHERE doc_hash = ?1 AND page_id = ?2",
+            )
             .map_err(|e| e.to_string())?;
         for pid in deleted_page_ids {
             del.execute(params![doc_hash, pid])
@@ -402,7 +582,7 @@ pub fn save_sidecar_delta_in(
 
     if !upserted_pages.is_empty() {
         let mut ins = tx
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO doc_page_annotations (doc_hash, page_id, page_json, updated_at)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(doc_hash, page_id) DO UPDATE SET
@@ -420,8 +600,28 @@ pub fn save_sidecar_delta_in(
     Ok(())
 }
 
-pub fn register_pdf_link_in(
+pub fn save_sidecar_delta_in(
     db_path: &Path,
+    doc_hash: &str,
+    header_json: &str,
+    upserted_pages: &[SqlPageAnnotation],
+    deleted_page_ids: &[String],
+    updated_at: i64,
+) -> Result<(), String> {
+    with_workspace_conn(db_path, false, |conn| {
+        save_sidecar_delta_on_conn(
+            conn,
+            doc_hash,
+            header_json,
+            upserted_pages,
+            deleted_page_ids,
+            updated_at,
+        )
+    })
+}
+
+fn register_pdf_link_on_conn(
+    conn: &mut Connection,
     doc_hash: &str,
     source_path: &Path,
     file_size: u64,
@@ -431,39 +631,103 @@ pub fn register_pdf_link_in(
     if is_unsafe_unc_or_network_path(source_path) {
         return Err("Network/UNC paths cannot be linked".to_string());
     }
-    init_workspace_db(db_path)?;
-    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let conn = open_conn(db_path)?;
-    conn.execute(
-        "INSERT INTO pdf_links (doc_hash, source_path, file_size, mtime_ms)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(doc_hash) DO UPDATE SET
-            source_path = excluded.source_path,
-            file_size = excluded.file_size,
-            mtime_ms = excluded.mtime_ms",
-        params![
-            doc_hash,
-            source_path.to_string_lossy().as_ref(),
-            file_size as i64,
-            mtime_ms
-        ],
-    )
+    let mut stmt = conn
+        .prepare_cached(
+            "INSERT INTO pdf_links (doc_hash, source_path, file_size, mtime_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(doc_hash) DO UPDATE SET
+                source_path = excluded.source_path,
+                file_size = excluded.file_size,
+                mtime_ms = excluded.mtime_ms",
+        )
+        .map_err(|e| e.to_string())?;
+    stmt.execute(params![
+        doc_hash,
+        source_path.to_string_lossy().as_ref(),
+        file_size as i64,
+        mtime_ms
+    ])
     .map_err(|e| e.to_string())?;
     Ok(())
 }
 
-pub fn resolve_linked_pdf_in(db_path: &Path, doc_hash: &str) -> Result<Option<(PathBuf, u64)>, String> {
-    validate_doc_hash(doc_hash)?;
-    init_workspace_db(db_path)?;
-    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let conn = open_conn(db_path)?;
+pub fn register_pdf_link_in(
+    db_path: &Path,
+    doc_hash: &str,
+    source_path: &Path,
+    file_size: u64,
+    mtime_ms: i64,
+) -> Result<(), String> {
+    with_workspace_conn(db_path, false, |conn| {
+        register_pdf_link_on_conn(conn, doc_hash, source_path, file_size, mtime_ms)
+    })
+}
 
+pub(crate) fn register_pdf_link_cached(
+    db_path: &Path,
+    doc_hash: &str,
+    source_path: &Path,
+    file_size: u64,
+    mtime_ms: i64,
+) -> Result<(), String> {
+    with_workspace_conn(db_path, true, |conn| {
+        register_pdf_link_on_conn(conn, doc_hash, source_path, file_size, mtime_ms)
+    })
+}
+
+pub(crate) fn register_pdf_links_batch(
+    db_path: &Path,
+    links: &[(&str, &Path, u64, i64)],
+    use_cache: bool,
+) -> Result<(), String> {
+    if links.is_empty() {
+        return Ok(());
+    }
+    for (doc_hash, source_path, _, _) in links {
+        validate_doc_hash(doc_hash)?;
+        if is_unsafe_unc_or_network_path(source_path) {
+            return Err("Network/UNC paths cannot be linked".to_string());
+        }
+    }
+    with_workspace_conn(db_path, use_cache, |conn| {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO pdf_links (doc_hash, source_path, file_size, mtime_ms)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(doc_hash) DO UPDATE SET
+                        source_path = excluded.source_path,
+                        file_size = excluded.file_size,
+                        mtime_ms = excluded.mtime_ms",
+                )
+                .map_err(|e| e.to_string())?;
+            for &(doc_hash, source_path, file_size, mtime_ms) in links {
+                stmt.execute(params![
+                    doc_hash,
+                    source_path.to_string_lossy().as_ref(),
+                    file_size as i64,
+                    mtime_ms
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
+fn resolve_linked_pdf_on_conn(
+    conn: &mut Connection,
+    doc_hash: &str,
+) -> Result<Option<(PathBuf, u64)>, String> {
+    validate_doc_hash(doc_hash)?;
     let row: Option<(String, i64, i64)> = conn
-        .query_row(
-            "SELECT source_path, file_size, mtime_ms FROM pdf_links WHERE doc_hash = ?1",
-            params![doc_hash],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+        .prepare_cached("SELECT source_path, file_size, mtime_ms FROM pdf_links WHERE doc_hash = ?1")
+        .map_err(|e| e.to_string())?
+        .query_row(params![doc_hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()
         .map_err(|e| e.to_string())?;
 
@@ -518,6 +782,21 @@ pub fn resolve_linked_pdf_in(db_path: &Path, doc_hash: &str) -> Result<Option<(P
     Ok(Some((canonical, meta.len())))
 }
 
+pub fn resolve_linked_pdf_in(db_path: &Path, doc_hash: &str) -> Result<Option<(PathBuf, u64)>, String> {
+    with_workspace_conn(db_path, false, |conn| {
+        resolve_linked_pdf_on_conn(conn, doc_hash)
+    })
+}
+
+pub(crate) fn resolve_linked_pdf_cached(
+    db_path: &Path,
+    doc_hash: &str,
+) -> Result<Option<(PathBuf, u64)>, String> {
+    with_workspace_conn(db_path, true, |conn| {
+        resolve_linked_pdf_on_conn(conn, doc_hash)
+    })
+}
+
 pub fn store_binary_asset_in(dir: &Path, bytes: &[u8], ext: &str) -> Result<String, String> {
     if bytes.is_empty() || bytes.len() > MAX_ASSET_BYTES {
         return Err("Asset size out of bounds".to_string());
@@ -563,7 +842,7 @@ fn dir_size_and_count(root: &Path) -> (u64, usize) {
     (total_bytes, count)
 }
 
-pub fn compute_storage_stats_in(app_dir: &Path) -> Result<StorageBreakdown, String> {
+fn compute_storage_stats_impl(app_dir: &Path, use_cache: bool) -> Result<StorageBreakdown, String> {
     let db_path = app_dir.join("workspace.db");
     init_workspace_db(&db_path)?;
 
@@ -578,13 +857,14 @@ pub fn compute_storage_stats_in(app_dir: &Path) -> Result<StorageBreakdown, Stri
     let search_db_bytes = file_len(app_dir.join("search.db"))
         .saturating_add(file_len(app_dir.join("search.db-wal")));
 
-    let linked_pdfs_count = {
-        let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        let conn = open_conn(&db_path)?;
-        conn.query_row("SELECT COUNT(*) FROM pdf_links", [], |r| r.get::<_, i64>(0))
+    let linked_pdfs_count = with_workspace_conn(&db_path, use_cache, |conn| {
+        Ok(conn
+            .prepare_cached("SELECT COUNT(*) FROM pdf_links")
+            .map_err(|e| e.to_string())?
+            .query_row([], |r| r.get::<_, i64>(0))
             .unwrap_or(0)
-            .max(0) as usize
-    };
+            .max(0) as usize)
+    })?;
 
     Ok(StorageBreakdown {
         data_dir: app_dir.to_string_lossy().into_owned(),
@@ -599,7 +879,11 @@ pub fn compute_storage_stats_in(app_dir: &Path) -> Result<StorageBreakdown, Stri
     })
 }
 
-pub fn prune_redundant_pdfs_in(app_dir: &Path) -> Result<PruneResult, String> {
+pub fn compute_storage_stats_in(app_dir: &Path) -> Result<StorageBreakdown, String> {
+    compute_storage_stats_impl(app_dir, false)
+}
+
+fn prune_redundant_pdfs_impl(app_dir: &Path, use_cache: bool) -> Result<PruneResult, String> {
     let db_path = app_dir.join("workspace.db");
     init_workspace_db(&db_path)?;
     let pdfs_dir = app_dir.join("pdfs");
@@ -637,21 +921,20 @@ pub fn prune_redundant_pdfs_in(app_dir: &Path) -> Result<PruneResult, String> {
             continue;
         }
 
-        let in_library = {
-            let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-            let conn = open_conn(&db_path)?;
-            conn.query_row(
-                "SELECT 1 FROM library_docs WHERE doc_hash = ?1",
-                params![doc_hash],
-                |_| Ok(true),
-            )
-            .optional()
-            .unwrap_or(None)
-            .unwrap_or(false)
-        };
-        let has_valid_link = resolve_linked_pdf_in(&db_path, doc_hash)?.is_some();
+        let (in_library, has_valid_link) = with_workspace_conn(&db_path, use_cache, |conn| {
+            let in_lib = conn
+                .prepare_cached("SELECT 1 FROM library_docs WHERE doc_hash = ?1")
+                .map_err(|e| e.to_string())?
+                .query_row(params![doc_hash], |_| Ok(true))
+                .optional()
+                .unwrap_or(None)
+                .unwrap_or(false);
+            let linked = resolve_linked_pdf_on_conn(conn, doc_hash)?.is_some();
+            Ok((in_lib, linked))
+        })?;
 
         if !in_library || has_valid_link {
+            crate::epub_native::evict_epub_archive_cache(doc_hash);
             let len = meta.len();
             if fs::remove_file(&path).is_ok() {
                 freed = freed.saturating_add(len);
@@ -666,44 +949,92 @@ pub fn prune_redundant_pdfs_in(app_dir: &Path) -> Result<PruneResult, String> {
     })
 }
 
-#[tauri::command]
-pub fn load_workspace_bootstrap(app: AppHandle) -> Result<WorkspaceBootstrap, String> {
-    let db = workspace_db_path(&app)?;
-    load_bootstrap_in(&db)
+pub fn prune_redundant_pdfs_in(app_dir: &Path) -> Result<PruneResult, String> {
+    prune_redundant_pdfs_impl(app_dir, false)
 }
 
 #[tauri::command]
-pub fn save_kv_setting(app: AppHandle, key: String, value_json: String) -> Result<(), String> {
-    let db = workspace_db_path(&app)?;
-    save_kv_in(&db, &key, &value_json)
+pub async fn load_workspace_bootstrap(app: AppHandle) -> Result<WorkspaceBootstrap, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<WorkspaceBootstrap, String> {
+        let db = workspace_db_path(&app)?;
+        with_workspace_conn(&db, true, load_bootstrap_on_conn)
+    })
+    .await
+    .map_err(|e| format!("Workspace bootstrap task failed: {}", e))?
 }
 
 #[tauri::command]
-pub fn upsert_library_doc_sql(
+pub async fn save_kv_setting(
+    app: AppHandle,
+    key: String,
+    value_json: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let db = workspace_db_path(&app)?;
+        with_workspace_conn(&db, true, |conn| save_kv_on_conn(conn, &key, &value_json))
+    })
+    .await
+    .map_err(|e| format!("Save setting task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn load_library_doc_sql(
+    app: AppHandle,
+    doc_hash: String,
+) -> Result<Option<String>, String> {
+    validate_doc_hash(&doc_hash)?;
+    tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
+        let db = workspace_db_path(&app)?;
+        with_workspace_conn(&db, true, |conn| load_library_doc_on_conn(conn, &doc_hash))
+    })
+    .await
+    .map_err(|e| format!("Load document task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn upsert_library_doc_sql(
     app: AppHandle,
     doc_hash: String,
     meta_json: String,
     last_opened_at: i64,
     sort_order: Option<f64>,
 ) -> Result<(), String> {
-    let db = workspace_db_path(&app)?;
-    upsert_library_doc_in(&db, &doc_hash, &meta_json, last_opened_at, sort_order)
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let db = workspace_db_path(&app)?;
+        with_workspace_conn(&db, true, |conn| {
+            upsert_library_doc_on_conn(conn, &doc_hash, &meta_json, last_opened_at, sort_order)
+        })
+    })
+    .await
+    .map_err(|e| format!("Upsert document task failed: {}", e))?
 }
 
 #[tauri::command]
-pub fn delete_library_doc_sql(app: AppHandle, doc_hash: String) -> Result<(), String> {
-    let db = workspace_db_path(&app)?;
-    delete_library_doc_in(&db, &doc_hash)
+pub async fn delete_library_doc_sql(app: AppHandle, doc_hash: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        crate::epub_native::evict_epub_archive_cache(&doc_hash);
+        let db = workspace_db_path(&app)?;
+        with_workspace_conn(&db, true, |conn| delete_library_doc_on_conn(conn, &doc_hash))
+    })
+    .await
+    .map_err(|e| format!("Delete document task failed: {}", e))?
 }
 
 #[tauri::command]
-pub fn load_sidecar_sql(app: AppHandle, doc_hash: String) -> Result<Option<SqlSidecarPayload>, String> {
-    let db = workspace_db_path(&app)?;
-    load_sidecar_in(&db, &doc_hash)
+pub async fn load_sidecar_sql(
+    app: AppHandle,
+    doc_hash: String,
+) -> Result<Option<SqlSidecarPayload>, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<Option<SqlSidecarPayload>, String> {
+        let db = workspace_db_path(&app)?;
+        with_workspace_conn(&db, true, |conn| load_sidecar_on_conn(conn, &doc_hash))
+    })
+    .await
+    .map_err(|e| format!("Load sidecar task failed: {}", e))?
 }
 
 #[tauri::command]
-pub fn save_sidecar_delta_sql(
+pub async fn save_sidecar_delta_sql(
     app: AppHandle,
     doc_hash: String,
     header_json: String,
@@ -711,15 +1042,21 @@ pub fn save_sidecar_delta_sql(
     deleted_page_ids: Vec<String>,
     updated_at: i64,
 ) -> Result<(), String> {
-    let db = workspace_db_path(&app)?;
-    save_sidecar_delta_in(
-        &db,
-        &doc_hash,
-        &header_json,
-        &upserted_pages,
-        &deleted_page_ids,
-        updated_at,
-    )
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let db = workspace_db_path(&app)?;
+        with_workspace_conn(&db, true, |conn| {
+            save_sidecar_delta_on_conn(
+                conn,
+                &doc_hash,
+                &header_json,
+                &upserted_pages,
+                &deleted_page_ids,
+                updated_at,
+            )
+        })
+    })
+    .await
+    .map_err(|e| format!("Save sidecar task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -735,31 +1072,45 @@ pub fn store_binary_asset(
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
         return Err("Expected raw binary asset payload".to_string());
     };
+    if bytes.is_empty() || bytes.len() > MAX_ASSET_BYTES {
+        return Err("Asset size out of bounds".to_string());
+    }
     let dir = assets_dir(&app)?;
     store_binary_asset_in(&dir, bytes, ext)
 }
 
 #[tauri::command]
-pub fn read_binary_asset(app: AppHandle, asset_id: String) -> Result<tauri::ipc::Response, String> {
+pub async fn read_binary_asset(
+    app: AppHandle,
+    asset_id: String,
+) -> Result<tauri::ipc::Response, String> {
     validate_asset_id(&asset_id)?;
-    let dir = assets_dir(&app)?;
-    let path = dir.join(&asset_id);
-    let meta = fs::symlink_metadata(&path)
-        .map_err(|e| format!("Failed inspecting asset: {}", e))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err("Asset path must be a regular file".to_string());
-    }
-    if meta.len() > MAX_ASSET_BYTES as u64 {
-        return Err("Asset exceeds maximum allowed size".to_string());
-    }
-    let bytes = fs::read(path).map_err(|e| format!("Failed reading asset: {}", e))?;
+    let bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let dir = assets_dir(&app)?;
+        let path = dir.join(&asset_id);
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("Failed inspecting asset: {}", e))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("Asset path must be a regular file".to_string());
+        }
+        if meta.len() > MAX_ASSET_BYTES as u64 {
+            return Err("Asset exceeds maximum allowed size".to_string());
+        }
+        fs::read(path).map_err(|e| format!("Failed reading asset: {}", e))
+    })
+    .await
+    .map_err(|e| format!("Read asset task failed: {}", e))??;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
-pub fn get_storage_stats(app: AppHandle) -> Result<StorageBreakdown, String> {
-    let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    compute_storage_stats_in(&app_dir)
+pub async fn get_storage_stats(app: AppHandle) -> Result<StorageBreakdown, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<StorageBreakdown, String> {
+        let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        compute_storage_stats_impl(&app_dir, true)
+    })
+    .await
+    .map_err(|e| format!("Storage stats task failed: {}", e))?
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -771,8 +1122,8 @@ pub struct OcrPageRecord {
     pub updated_at: i64,
 }
 
-pub fn save_ocr_page_in(
-    db_path: &Path,
+fn save_ocr_page_on_conn(
+    conn: &mut Connection,
     doc_hash: &str,
     page_num: u32,
     spans_json: &str,
@@ -785,20 +1136,56 @@ pub fn save_ocr_page_in(
     if spans_json.len() > MAX_OCR_SPANS_JSON_BYTES || plain_text.len() > MAX_OCR_PLAIN_TEXT_BYTES {
         return Err("OCR page payload exceeds maximum allowed size".to_string());
     }
-    init_workspace_db(db_path)?;
-    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let conn = open_conn(db_path)?;
-    conn.execute(
-        "INSERT INTO doc_ocr_pages (doc_hash, page_num, spans_json, plain_text, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(doc_hash, page_num) DO UPDATE SET
-            spans_json = excluded.spans_json,
-            plain_text = excluded.plain_text,
-            updated_at = excluded.updated_at",
-        params![doc_hash, page_num, spans_json, plain_text, now_ms()],
-    )
-    .map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare_cached(
+            "INSERT INTO doc_ocr_pages (doc_hash, page_num, spans_json, plain_text, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(doc_hash, page_num) DO UPDATE SET
+                spans_json = excluded.spans_json,
+                plain_text = excluded.plain_text,
+                updated_at = excluded.updated_at",
+        )
+        .map_err(|e| e.to_string())?;
+    stmt.execute(params![doc_hash, page_num, spans_json, plain_text, now_ms()])
+        .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+pub fn save_ocr_page_in(
+    db_path: &Path,
+    doc_hash: &str,
+    page_num: u32,
+    spans_json: &str,
+    plain_text: &str,
+) -> Result<(), String> {
+    with_workspace_conn(db_path, false, |conn| {
+        save_ocr_page_on_conn(conn, doc_hash, page_num, spans_json, plain_text)
+    })
+}
+
+fn load_ocr_page_on_conn(
+    conn: &mut Connection,
+    doc_hash: &str,
+    page_num: u32,
+) -> Result<Option<OcrPageRecord>, String> {
+    validate_doc_hash(doc_hash)?;
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT page_num, spans_json, plain_text, updated_at
+             FROM doc_ocr_pages
+             WHERE doc_hash = ?1 AND page_num = ?2",
+        )
+        .map_err(|e| e.to_string())?;
+    stmt.query_row(params![doc_hash, page_num], |row| {
+        Ok(OcrPageRecord {
+            page_num: row.get(0)?,
+            spans_json: row.get(1)?,
+            plain_text: row.get(2)?,
+            updated_at: row.get(3)?,
+        })
+    })
+    .optional()
+    .map_err(|e| e.to_string())
 }
 
 pub fn load_ocr_page_in(
@@ -806,40 +1193,15 @@ pub fn load_ocr_page_in(
     doc_hash: &str,
     page_num: u32,
 ) -> Result<Option<OcrPageRecord>, String> {
-    validate_doc_hash(doc_hash)?;
-    init_workspace_db(db_path)?;
-    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let conn = open_conn(db_path)?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT page_num, spans_json, plain_text, updated_at
-             FROM doc_ocr_pages
-             WHERE doc_hash = ?1 AND page_num = ?2",
-        )
-        .map_err(|e| e.to_string())?;
-    let mut rows = stmt
-        .query_map(params![doc_hash, page_num], |row| {
-            Ok(OcrPageRecord {
-                page_num: row.get(0)?,
-                spans_json: row.get(1)?,
-                plain_text: row.get(2)?,
-                updated_at: row.get(3)?,
-            })
-        })
-        .map_err(|e| e.to_string())?;
-    if let Some(res) = rows.next() {
-        return Ok(Some(res.map_err(|e| e.to_string())?));
-    }
-    Ok(None)
+    with_workspace_conn(db_path, false, |conn| {
+        load_ocr_page_on_conn(conn, doc_hash, page_num)
+    })
 }
 
-pub fn list_ocr_page_nums_in(db_path: &Path, doc_hash: &str) -> Result<Vec<u32>, String> {
+fn list_ocr_page_nums_on_conn(conn: &mut Connection, doc_hash: &str) -> Result<Vec<u32>, String> {
     validate_doc_hash(doc_hash)?;
-    init_workspace_db(db_path)?;
-    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let conn = open_conn(db_path)?;
     let mut stmt = conn
-        .prepare("SELECT page_num FROM doc_ocr_pages WHERE doc_hash = ?1 ORDER BY page_num ASC")
+        .prepare_cached("SELECT page_num FROM doc_ocr_pages WHERE doc_hash = ?1 ORDER BY page_num ASC")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![doc_hash], |row| row.get::<_, u32>(0))
@@ -851,54 +1213,85 @@ pub fn list_ocr_page_nums_in(db_path: &Path, doc_hash: &str) -> Result<Vec<u32>,
     Ok(nums)
 }
 
-pub fn delete_doc_ocr_in(db_path: &Path, doc_hash: &str) -> Result<(), String> {
+pub fn list_ocr_page_nums_in(db_path: &Path, doc_hash: &str) -> Result<Vec<u32>, String> {
+    with_workspace_conn(db_path, false, |conn| {
+        list_ocr_page_nums_on_conn(conn, doc_hash)
+    })
+}
+
+fn delete_doc_ocr_on_conn(conn: &mut Connection, doc_hash: &str) -> Result<(), String> {
     validate_doc_hash(doc_hash)?;
-    init_workspace_db(db_path)?;
-    let _guard = DB_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let conn = open_conn(db_path)?;
-    conn.execute("DELETE FROM doc_ocr_pages WHERE doc_hash = ?1", params![doc_hash])
+    conn.prepare_cached("DELETE FROM doc_ocr_pages WHERE doc_hash = ?1")
+        .map_err(|e| e.to_string())?
+        .execute(params![doc_hash])
         .map_err(|e| e.to_string())?;
     Ok(())
 }
 
+pub fn delete_doc_ocr_in(db_path: &Path, doc_hash: &str) -> Result<(), String> {
+    with_workspace_conn(db_path, false, |conn| delete_doc_ocr_on_conn(conn, doc_hash))
+}
+
 #[tauri::command]
-pub fn save_ocr_page(
+pub async fn save_ocr_page(
     app: AppHandle,
     doc_hash: String,
     page_num: u32,
     spans_json: String,
     plain_text: String,
 ) -> Result<(), String> {
-    let db = workspace_db_path(&app)?;
-    save_ocr_page_in(&db, &doc_hash, page_num, &spans_json, &plain_text)
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let db = workspace_db_path(&app)?;
+        with_workspace_conn(&db, true, |conn| {
+            save_ocr_page_on_conn(conn, &doc_hash, page_num, &spans_json, &plain_text)
+        })
+    })
+    .await
+    .map_err(|e| format!("Save OCR page task failed: {}", e))?
 }
 
 #[tauri::command]
-pub fn load_ocr_page(
+pub async fn load_ocr_page(
     app: AppHandle,
     doc_hash: String,
     page_num: u32,
 ) -> Result<Option<OcrPageRecord>, String> {
-    let db = workspace_db_path(&app)?;
-    load_ocr_page_in(&db, &doc_hash, page_num)
+    tauri::async_runtime::spawn_blocking(move || -> Result<Option<OcrPageRecord>, String> {
+        let db = workspace_db_path(&app)?;
+        with_workspace_conn(&db, true, |conn| load_ocr_page_on_conn(conn, &doc_hash, page_num))
+    })
+    .await
+    .map_err(|e| format!("Load OCR page task failed: {}", e))?
 }
 
 #[tauri::command]
-pub fn list_ocr_page_nums(app: AppHandle, doc_hash: String) -> Result<Vec<u32>, String> {
-    let db = workspace_db_path(&app)?;
-    list_ocr_page_nums_in(&db, &doc_hash)
+pub async fn list_ocr_page_nums(app: AppHandle, doc_hash: String) -> Result<Vec<u32>, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u32>, String> {
+        let db = workspace_db_path(&app)?;
+        with_workspace_conn(&db, true, |conn| list_ocr_page_nums_on_conn(conn, &doc_hash))
+    })
+    .await
+    .map_err(|e| format!("List OCR pages task failed: {}", e))?
 }
 
 #[tauri::command]
-pub fn delete_doc_ocr(app: AppHandle, doc_hash: String) -> Result<(), String> {
-    let db = workspace_db_path(&app)?;
-    delete_doc_ocr_in(&db, &doc_hash)
+pub async fn delete_doc_ocr(app: AppHandle, doc_hash: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let db = workspace_db_path(&app)?;
+        with_workspace_conn(&db, true, |conn| delete_doc_ocr_on_conn(conn, &doc_hash))
+    })
+    .await
+    .map_err(|e| format!("Delete OCR pages task failed: {}", e))?
 }
 
 #[tauri::command]
-pub fn prune_redundant_pdf_copies(app: AppHandle) -> Result<PruneResult, String> {
-    let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    prune_redundant_pdfs_in(&app_dir)
+pub async fn prune_redundant_pdf_copies(app: AppHandle) -> Result<PruneResult, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<PruneResult, String> {
+        let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        prune_redundant_pdfs_impl(&app_dir, true)
+    })
+    .await
+    .map_err(|e| format!("Prune storage task failed: {}", e))?
 }
 
 #[cfg(test)]
@@ -965,6 +1358,11 @@ mod tests {
         let boot = load_bootstrap_in(&db).unwrap();
         assert_eq!(boot.library_docs_json.len(), 1);
         assert!(boot.preferences_json.unwrap().contains("warm-daylight"));
+        assert_eq!(
+            load_library_doc_in(&db, "doc_abc_1").unwrap().as_deref(),
+            Some(r#"{"title":"Book A"}"#)
+        );
+        assert!(load_library_doc_in(&db, "missing_doc").unwrap().is_none());
 
         let sc = load_sidecar_in(&db, "doc_abc_1").unwrap().unwrap();
         assert_eq!(sc.pages.len(), 2);
@@ -973,10 +1371,22 @@ mod tests {
             .iter()
             .any(|p| p.page_id == "pdf:11" && p.page_json == r#"{"strokes":[2,3]}"#));
 
+        {
+            let mut conn = WorkspaceDbConn::open(&db).unwrap();
+            conn.upsert_library_doc("doc_abc_2", r#"{"title":"Book B"}"#, 200, Some(2.0))
+                .unwrap();
+            assert_eq!(
+                conn.load_library_doc("doc_abc_2").unwrap().as_deref(),
+                Some(r#"{"title":"Book B"}"#)
+            );
+            conn.delete_library_doc("doc_abc_2").unwrap();
+            assert!(conn.load_library_doc("doc_abc_2").unwrap().is_none());
+        }
+
         delete_library_doc_in(&db, "doc_abc_1").unwrap();
         assert!(load_sidecar_in(&db, "doc_abc_1").unwrap().is_none());
 
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

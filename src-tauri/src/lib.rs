@@ -1,18 +1,19 @@
-mod epub_native;
+pub mod epub_native;
+mod ocr_common;
 mod ocr_engine;
 mod ocr_models;
 mod ocr_text;
-mod pdf_native;
+pub mod pdf_native;
 mod pdf_sandbox;
 mod pdf_security;
 mod pdf_store;
-mod search_index;
-mod simd_pixels;
-mod workspace_db;
+pub mod search_index;
+pub mod simd_pixels;
+pub mod workspace_db;
 
 pub use pdf_sandbox::maybe_run_pdf_sandbox_worker;
 
-use epub_native::{epub_index_search, epub_inspect_package, epub_read_entry};
+use epub_native::{epub_evict_cache, epub_index_search, epub_inspect_package, epub_read_entry};
 use ocr_engine::{
     download_onnx_runtime, get_ocr_runtime_status, recognize_formula_latex, test_ocr_endpoint,
     OcrEngineState,
@@ -29,10 +30,10 @@ use pdf_store::{
 };
 use workspace_db::{
     delete_doc_ocr, delete_library_doc_sql, get_storage_stats, init_workspace_db,
-    list_ocr_page_nums, load_ocr_page, load_sidecar_sql, load_workspace_bootstrap,
-    prune_redundant_pdf_copies, read_binary_asset, save_kv_setting, save_ocr_page,
-    save_sidecar_delta_sql, store_binary_asset, upsert_library_doc_sql, workspace_db_path,
-    write_bytes_atomic,
+    list_ocr_page_nums, load_library_doc_sql, load_ocr_page, load_sidecar_sql,
+    load_workspace_bootstrap, prune_redundant_pdf_copies, read_binary_asset, save_kv_setting,
+    save_ocr_page, save_sidecar_delta_sql, store_binary_asset, upsert_library_doc_sql,
+    workspace_db_path, write_bytes_atomic,
 };
 
 use pdf_native::{
@@ -41,7 +42,10 @@ use pdf_native::{
     pdf_native_render_rgba, pdf_native_status, pdf_native_text_spans, pdf_sandbox_status,
 };
 use pdf_security::scan_pdf_security;
-use search_index::{clear_all, delete_doc, index_pages, init_db, search_fts, PageTextInput, SearchHit};
+use search_index::{
+    clear_all_cached, delete_doc_cached, index_pages_cached, init_db, search_fts_filtered_cached,
+    PageTextInput, SearchHit,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -161,6 +165,10 @@ fn validate_local_pdf_path_with_cap(path: &Path, max_bytes: u64) -> Option<PathB
         return None;
     }
 
+    let sym_meta = fs::symlink_metadata(path).ok()?;
+    if sym_meta.file_type().is_symlink() {
+        return None;
+    }
     let canonical = fs::canonicalize(path).ok()?;
     if is_unsafe_unc_or_network_path(&canonical) {
         return None;
@@ -271,7 +279,17 @@ fn read_bounded_local_pdf(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String
     if is_unsafe_unc_or_network_path(path) {
         return Err("Network/UNC PDF paths are not permitted".to_string());
     }
-    let file = File::open(path).map_err(|e| format!("Failed to open PDF file: {}", e))?;
+    let sym_meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Failed to inspect PDF file: {}", e))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err("Symlink PDF paths are not permitted".to_string());
+    }
+    let canonical = fs::canonicalize(path)
+        .map_err(|e| format!("Failed to resolve PDF path: {}", e))?;
+    if is_unsafe_unc_or_network_path(&canonical) {
+        return Err("Network/UNC PDF paths are not permitted".to_string());
+    }
+    let file = File::open(&canonical).map_err(|e| format!("Failed to open PDF file: {}", e))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("Failed to inspect PDF file: {}", e))?;
@@ -529,7 +547,7 @@ fn index_document_pages(
         return Err("Search index page body exceeds maximum size".to_string());
     }
     let db = search_db_path(&app)?;
-    index_pages(&db, &doc_hash, &title, pages, replace_existing.unwrap_or(true))
+    index_pages_cached(&db, &doc_hash, &title, pages, replace_existing.unwrap_or(true))
 }
 
 #[tauri::command]
@@ -537,22 +555,30 @@ fn search_library_fts(
     app: AppHandle,
     query: String,
     limit: Option<usize>,
+    doc_hash: Option<String>,
 ) -> Result<Vec<SearchHit>, String> {
+    let filtered_hash = doc_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(h) = filtered_hash {
+        validate_doc_hash(h)?;
+    }
     let db = search_db_path(&app)?;
-    search_fts(&db, &query, limit.unwrap_or(40))
+    search_fts_filtered_cached(&db, &query, limit.unwrap_or(40), filtered_hash)
 }
 
 #[tauri::command]
 fn delete_document_index(app: AppHandle, doc_hash: String) -> Result<(), String> {
     validate_doc_hash(&doc_hash)?;
     let db = search_db_path(&app)?;
-    delete_doc(&db, &doc_hash)
+    delete_doc_cached(&db, &doc_hash)
 }
 
 #[tauri::command]
 fn clear_search_index(app: AppHandle) -> Result<(), String> {
     let db = search_db_path(&app)?;
-    clear_all(&db)
+    clear_all_cached(&db)
 }
 
 fn drain_launches_into_approved(
@@ -690,7 +716,7 @@ pub fn run() {
                     }
                     start_single_instance_server(app.handle().clone(), lock_path);
                 }
-                tauri::WebviewWindowBuilder::new(
+                let win_builder = tauri::WebviewWindowBuilder::new(
                     app,
                     "main",
                     tauri::WebviewUrl::App("index.html".into()),
@@ -698,10 +724,13 @@ pub fn run() {
                 .title("Folio")
                 .inner_size(1360.0, 860.0)
                 .min_inner_size(360.0, 640.0)
-                .decorations(false)
                 .resizable(true)
-                .fullscreen(false)
-                .build()?;
+                .fullscreen(false);
+                #[cfg(target_os = "macos")]
+                let win_builder = win_builder.decorations(true);
+                #[cfg(not(target_os = "macos"))]
+                let win_builder = win_builder.decorations(false);
+                win_builder.build()?;
             }
             #[cfg(not(desktop))]
             {
@@ -796,6 +825,7 @@ pub fn run() {
             scan_pdf_security,
             epub_inspect_package,
             epub_read_entry,
+            epub_evict_cache,
             epub_index_search,
             begin_pdf_ingest,
             append_pdf_ingest_chunk,
@@ -808,6 +838,7 @@ pub fn run() {
             delete_pdf_file,
             load_workspace_bootstrap,
             save_kv_setting,
+            load_library_doc_sql,
             upsert_library_doc_sql,
             delete_library_doc_sql,
             load_sidecar_sql,
@@ -1024,5 +1055,39 @@ mod tests {
         let _ = std::fs::remove_file(&lock_path);
         let _ = std::fs::remove_file(&pdf_path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn launch_validation_and_bounded_read_reject_symlinks() {
+        let dir = std::env::temp_dir().join(format!("folio_sym_lib_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("Target.pdf");
+        let link = dir.join("Link.pdf");
+        std::fs::write(&target, b"%PDF-1.7\n").unwrap();
+
+        let mk_res = {
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(&target, &link)
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&target, &link)
+            }
+        };
+        if let Err(e) = mk_res {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            panic!("Unexpected symlink creation error: {}", e);
+        }
+
+        assert!(validate_local_pdf_path(&link).is_none());
+        let err = read_bounded_local_pdf(&link, 1024).unwrap_err();
+        assert!(err.contains("Symlink"), "unexpected error: {}", err);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

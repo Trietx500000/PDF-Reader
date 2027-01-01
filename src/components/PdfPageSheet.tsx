@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { Sparkles } from 'lucide-react';
 import type {
   HighlightItem,
@@ -21,17 +21,12 @@ import { computePageFilterStyle } from '@/lib/themes';
 import { isTauriRuntime } from '@/lib/storage';
 import { useFolioStore } from '@/store/useFolioStore';
 import { InkCanvas } from '@/components/InkCanvas';
-import { NoteOverlay } from '@/components/NoteOverlay';
-import {
-  CanvasContextMenu,
-  type ContextMenuState,
-} from '@/components/CanvasContextMenu';
+import type { ContextMenuState } from '@/components/CanvasContextMenu';
 import {
   findSnappedBaselineY,
   sampleCanvasBackgroundHex,
 } from '@/components/pageSheet/canvasHelpers';
 import { EditableTextBox } from '@/components/pageSheet/EditableTextBox';
-import { MathNodeOverlay } from '@/components/pageSheet/MathNodeOverlay';
 import { EditableStampItem } from '@/components/pageSheet/EditableStampItem';
 import { EditableWhiteoutBox } from '@/components/pageSheet/EditableWhiteoutBox';
 import { EditableImageBox } from '@/components/pageSheet/EditableImageBox';
@@ -41,6 +36,22 @@ import {
   runOcrTextCrop,
   type OcrScanBox,
 } from '@/components/pageSheet/pageCropActions';
+
+const NoteOverlay = React.lazy(() =>
+  import('@/components/NoteOverlay').then((m) => ({
+    default: m.NoteOverlay,
+  }))
+);
+const MathNodeOverlay = React.lazy(() =>
+  import('@/components/pageSheet/MathNodeOverlay').then((m) => ({
+    default: m.MathNodeOverlay,
+  }))
+);
+const CanvasContextMenu = React.lazy(() =>
+  import('@/components/CanvasContextMenu').then((m) => ({
+    default: m.CanvasContextMenu,
+  }))
+);
 
 export interface PageOverlaySlice {
   highlights: HighlightItem[];
@@ -112,14 +123,23 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
   onPinPeekCaptured,
   onTextSelected,
 }) => {
+  const pageId = entry.key;
   const mode = useFolioStore((s) => s.mode);
-  const studyTool = useFolioStore((s) => s.studyTool);
-  const editTool = useFolioStore((s) => s.editTool);
-  const activeStamp = useFolioStore((s) => s.activeStamp);
+  const studyTool = useFolioStore((s) => (s.mode === 'study' ? s.studyTool : null));
+  const editTool = useFolioStore((s) => (s.mode === 'edit' ? s.editTool : null));
+  const activeStamp = useFolioStore((s) =>
+    s.mode === 'edit' && s.editTool === 'stamp' ? s.activeStamp : 'check'
+  );
   const screenshotMode = useFolioStore((s) => s.screenshotMode);
   const setScreenshotDraft = useFolioStore((s) => s.setScreenshotDraft);
-  const selectedTextBoxId = useFolioStore((s) => s.selectedTextBoxId);
-  const selectedElement = useFolioStore((s) => s.selectedElement);
+  const selectedTextBoxId = useFolioStore((s) => {
+    const id = s.selectedTextBoxId;
+    if (!id || !overlays?.textBoxes?.length) return null;
+    return overlays.textBoxes.some((tb) => tb.id === id) ? id : null;
+  });
+  const selectedElement = useFolioStore((s) =>
+    s.selectedElement?.pageId === pageId ? s.selectedElement : null
+  );
   const setSelectedElement = useFolioStore((s) => s.setSelectedElement);
   const recordHistorySnapshot = useFolioStore((s) => s.recordHistorySnapshot);
   const createDraftTextBox = useFolioStore((s) => s.createDraftTextBox);
@@ -141,9 +161,6 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
   const addFormulaPeek = useFolioStore((s) => s.addFormulaPeek);
   const duplicateElement = useFolioStore((s) => s.duplicateElement);
   const showToast = useFolioStore((s) => s.showToast);
-  const defaultTextFont = useFolioStore((s) => s.defaultTextFont);
-  const defaultTextSizePt = useFolioStore((s) => s.defaultTextSizePt);
-  const defaultTextColor = useFolioStore((s) => s.defaultTextColor);
   const setDefaultTextStyle = useFolioStore((s) => s.setDefaultTextStyle);
   const isSafeMode = useFolioStore((s) => Boolean(s.safeModeDocs[docHash]));
 
@@ -165,7 +182,6 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
     curY: number;
   } | null>(null);
 
-  const pageId = entry.key;
   const opticalStyle = useMemo(
     () => opticalStyleProp ?? computePageFilterStyle(useFolioStore.getState().preferences),
     [opticalStyleProp]
@@ -224,7 +240,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
 
   const activeInkTool = useMemo(() => {
     if (pinPeekMode) return 'none' as const;
-    if (mode === 'study') {
+    if (mode === 'study' && studyTool) {
       return studyTool === 'select' ? ('none' as const) : studyTool;
     }
     if (mode === 'edit') {
@@ -398,6 +414,7 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
 
       const snapped = findSnappedBaselineY(canvasRef.current, nx, ny);
       const id = `tb-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const { defaultTextFont, defaultTextSizePt, defaultTextColor } = useFolioStore.getState();
       const item: TextBoxItem = {
         id,
         pageId,
@@ -1021,42 +1038,50 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
         })}
 
         {/* Rendered KaTeX Math Nodes */}
-        {mathNodes.map((mn) => (
-          <MathNodeOverlay
-            key={mn.id}
-            node={mn}
-            pageWidthPx={pageWidthPx}
-            sheetRef={sheetRef}
-            selected={selectedElement?.kind === 'math' && selectedElement.id === mn.id}
-            isEditing={editingMathId === mn.id}
-            editable={mode !== 'read'}
-            eraserActive={mode === 'edit' && editTool === 'eraser'}
-            onSelect={() => setSelectedElement({ kind: 'math', id: mn.id, pageId })}
-            onStartDrag={() => recordHistorySnapshot(docHash)}
-            onStartEdit={() => {
-              setSelectedElement({ kind: 'math', id: mn.id, pageId });
-              setEditingMathId(mn.id);
-            }}
-            onStopEdit={() => setEditingMathId(null)}
-            onChange={(patch, record = false) =>
-              updateMathNode(docHash, mn.id, patch, record)
-            }
-            onDelete={() => removeMathNode(docHash, mn.id)}
-            onContextMenu={(cx, cy) =>
-              openElementContextMenu({ kind: 'math', id: mn.id, pageId }, cx, cy)
-            }
-          />
-        ))}
+        {mathNodes.length > 0 && (
+          <Suspense fallback={null}>
+            {mathNodes.map((mn) => (
+              <MathNodeOverlay
+                key={mn.id}
+                node={mn}
+                pageWidthPx={pageWidthPx}
+                sheetRef={sheetRef}
+                selected={selectedElement?.kind === 'math' && selectedElement.id === mn.id}
+                isEditing={editingMathId === mn.id}
+                editable={mode !== 'read'}
+                eraserActive={mode === 'edit' && editTool === 'eraser'}
+                onSelect={() => setSelectedElement({ kind: 'math', id: mn.id, pageId })}
+                onStartDrag={() => recordHistorySnapshot(docHash)}
+                onStartEdit={() => {
+                  setSelectedElement({ kind: 'math', id: mn.id, pageId });
+                  setEditingMathId(mn.id);
+                }}
+                onStopEdit={() => setEditingMathId(null)}
+                onChange={(patch, record = false) =>
+                  updateMathNode(docHash, mn.id, patch, record)
+                }
+                onDelete={() => removeMathNode(docHash, mn.id)}
+                onContextMenu={(cx, cy) =>
+                  openElementContextMenu({ kind: 'math', id: mn.id, pageId }, cx, cy)
+                }
+              />
+            ))}
+          </Suspense>
+        )}
 
         {/* Study Markdown + KaTeX Note Boxes */}
-        {noteBoxes.map((nb) => (
-          <NoteOverlay
-            key={nb.id}
-            docHash={docHash}
-            note={nb}
-            containerRef={sheetRef}
-          />
-        ))}
+        {noteBoxes.length > 0 && (
+          <Suspense fallback={null}>
+            {noteBoxes.map((nb) => (
+              <NoteOverlay
+                key={nb.id}
+                docHash={docHash}
+                note={nb}
+                containerRef={sheetRef}
+              />
+            ))}
+          </Suspense>
+        )}
 
         {/* Drag Preview Box for Whiteout, Formula Peek, OCR, or Screenshot */}
         {dragBox && (
@@ -1132,71 +1157,75 @@ const PdfPageSheetInner: React.FC<PdfPageSheetProps> = ({
         )}
       </div>
 
-      <CanvasContextMenu
-        docHash={docHash}
-        menu={contextMenu}
-        onClose={() => setContextMenu(null)}
-        onEditElement={(el) => {
-          if (el.kind === 'text') setEditingTextId(el.id);
-          if (el.kind === 'math') setEditingMathId(el.id);
-        }}
-        onQuickAddAt={(kind, targetPageId, nx, ny) => {
-          const st = useFolioStore.getState();
-          const ink = st.getActiveInkColor('pen');
-          if (kind === 'text') {
-            st.setMode('edit');
-            const id = `tb-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-            createDraftTextBox(docHash, {
-              id,
-              pageId: targetPageId,
-              x: Math.min(0.84, nx),
-              y: Math.min(0.92, ny),
-              width: 0.34,
-              text: '',
-              font: defaultTextFont,
-              fontSizePt: defaultTextSizePt,
-              color: defaultTextColor ?? ink,
-              createdAt: Date.now(),
-            });
-            setEditingTextId(id);
-          } else if (kind === 'math') {
-            st.setMode('edit');
-            const id = `math-${Date.now()}`;
-            addMathNode(docHash, {
-              id,
-              pageId: targetPageId,
-              x: Math.min(0.8, nx),
-              y: Math.min(0.88, ny),
-              latex: '',
-              fontSizePt: 16,
-              color: ink,
-              createdAt: Date.now(),
-            });
-            setSelectedElement({ kind: 'math', id, pageId: targetPageId });
-            setEditingMathId(id);
-          } else {
-            const id = `note-${Date.now()}`;
-            st.addNoteBox(docHash, {
-              id,
-              pageId: targetPageId,
-              x: Math.min(0.65, nx),
-              y: Math.min(0.82, ny),
-              width: 0.34,
-              content: '',
-              createdAt: Date.now(),
-            });
-          }
-        }}
-        onPasteAt={(targetPageId, nx, ny) => {
-          if (selectedElement && selectedElement.pageId === targetPageId) {
-            duplicateElement(docHash, selectedElement);
-            return;
-          }
-          void nx;
-          void ny;
-          showToast('Use Ctrl+V to paste an image, or select an item to duplicate');
-        }}
-      />
+      {contextMenu && (
+        <Suspense fallback={null}>
+          <CanvasContextMenu
+            docHash={docHash}
+            menu={contextMenu}
+            onClose={() => setContextMenu(null)}
+            onEditElement={(el) => {
+              if (el.kind === 'text') setEditingTextId(el.id);
+              if (el.kind === 'math') setEditingMathId(el.id);
+            }}
+            onQuickAddAt={(kind, targetPageId, nx, ny) => {
+              const st = useFolioStore.getState();
+              const ink = st.getActiveInkColor('pen');
+              if (kind === 'text') {
+                st.setMode('edit');
+                const id = `tb-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+                createDraftTextBox(docHash, {
+                  id,
+                  pageId: targetPageId,
+                  x: Math.min(0.84, nx),
+                  y: Math.min(0.92, ny),
+                  width: 0.34,
+                  text: '',
+                  font: st.defaultTextFont,
+                  fontSizePt: st.defaultTextSizePt,
+                  color: st.defaultTextColor ?? ink,
+                  createdAt: Date.now(),
+                });
+                setEditingTextId(id);
+              } else if (kind === 'math') {
+                st.setMode('edit');
+                const id = `math-${Date.now()}`;
+                addMathNode(docHash, {
+                  id,
+                  pageId: targetPageId,
+                  x: Math.min(0.8, nx),
+                  y: Math.min(0.88, ny),
+                  latex: '',
+                  fontSizePt: 16,
+                  color: ink,
+                  createdAt: Date.now(),
+                });
+                setSelectedElement({ kind: 'math', id, pageId: targetPageId });
+                setEditingMathId(id);
+              } else {
+                const id = `note-${Date.now()}`;
+                st.addNoteBox(docHash, {
+                  id,
+                  pageId: targetPageId,
+                  x: Math.min(0.65, nx),
+                  y: Math.min(0.82, ny),
+                  width: 0.34,
+                  content: '',
+                  createdAt: Date.now(),
+                });
+              }
+            }}
+            onPasteAt={(targetPageId, nx, ny) => {
+              if (selectedElement && selectedElement.pageId === targetPageId) {
+                duplicateElement(docHash, selectedElement);
+                return;
+              }
+              void nx;
+              void ny;
+              showToast('Use Ctrl+V to paste an image, or select an item to duplicate');
+            }}
+          />
+        </Suspense>
+      )}
     </>
   );
 };

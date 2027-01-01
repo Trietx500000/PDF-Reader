@@ -9,11 +9,16 @@ interface CommandPaletteProps {
   onExportPdf: () => void;
 }
 
-export const CommandPalette: React.FC<CommandPaletteProps> = ({
+export const CommandPalette: React.FC<CommandPaletteProps> = (props) => {
+  const open = useFolioStore((s) => s.commandPaletteOpen);
+  if (!open) return null;
+  return <CommandPaletteInner {...props} />;
+};
+
+const CommandPaletteInner: React.FC<CommandPaletteProps> = ({
   onInsertPageBelow,
   onExportPdf,
 }) => {
-  const open = useFolioStore((s) => s.commandPaletteOpen);
   const setOpen = useFolioStore((s) => s.setCommandPaletteOpen);
   const library = useFolioStore((s) => s.library);
   const openDocument = useFolioStore((s) => s.openDocument);
@@ -190,11 +195,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   useEffect(() => {
     setActiveIdx(0);
-  }, [query, open]);
+  }, [query]);
 
   return (
     <ModalShell
-      open={open}
+      open
       onClose={() => setOpen(false)}
       ariaLabel="Command palette"
       align="top"

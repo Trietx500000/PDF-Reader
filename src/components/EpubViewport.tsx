@@ -595,7 +595,7 @@ export const EpubViewport: React.FC<EpubViewportProps> = ({
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
-        onMouseUp={handleMouseUp}
+        onPointerUp={handleMouseUp}
         onClick={(e) => {
           const sel = window.getSelection();
           if (sel && !sel.isCollapsed) return;

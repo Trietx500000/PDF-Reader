@@ -1,4 +1,5 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import type { PageEntry } from '@/types/folio';
 import { rotatePageQuarterTurn } from '@/lib/shortcuts';
 import { useFolioStore } from '@/store/useFolioStore';
@@ -12,12 +13,28 @@ import type { PageOverlaySlice } from '@/components/PdfPageSheet';
 import { ScratchpadDrawer } from '@/components/ScratchpadDrawer';
 import { StudyToolbar } from '@/components/StudyToolbar';
 import { EditToolbar } from '@/components/EditToolbar';
-import { FormulaPeekCard } from '@/components/FormulaPeekCard';
-import { PageOrganizerModal } from '@/components/PageOrganizerModal';
-import { BatchOcrModal } from '@/components/BatchOcrModal';
-import { ScreenshotModal } from '@/components/ScreenshotModal';
 import { MobileBottomBar } from '@/components/MobileBottomBar';
 
+const FormulaPeekCard = React.lazy(() =>
+  import('@/components/FormulaPeekCard').then((m) => ({
+    default: m.FormulaPeekCard,
+  }))
+);
+const PageOrganizerModal = React.lazy(() =>
+  import('@/components/PageOrganizerModal').then((m) => ({
+    default: m.PageOrganizerModal,
+  }))
+);
+const BatchOcrModal = React.lazy(() =>
+  import('@/components/BatchOcrModal').then((m) => ({
+    default: m.BatchOcrModal,
+  }))
+);
+const ScreenshotModal = React.lazy(() =>
+  import('@/components/ScreenshotModal').then((m) => ({
+    default: m.ScreenshotModal,
+  }))
+);
 const ExportOptionsModal = React.lazy(() =>
   import('@/components/ExportOptionsModal').then((m) => ({
     default: m.ExportOptionsModal,
@@ -102,8 +119,24 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
   const isQuarantined = useFolioStore((s) =>
     Boolean(s.activeDocHash && s.quarantinedDocs[s.activeDocHash])
   );
-  const library = useFolioStore((s) => s.library);
-  const sidecars = useFolioStore((s) => s.sidecars);
+  const meta = useFolioStore(
+    useShallow((s) => {
+      const m = s.activeDocHash
+        ? s.library.find((d) => d.docHash === s.activeDocHash)
+        : undefined;
+      if (!m) return undefined;
+      return {
+        docHash: m.docHash,
+        title: m.title,
+        fileName: m.fileName,
+        format: m.format,
+        collection: m.collection,
+        pageCount: m.pageCount,
+        aspectRatio: m.aspectRatio,
+      };
+    })
+  );
+  const sidecar = useFolioStore((s) => (s.activeDocHash ? s.sidecars[s.activeDocHash] : undefined));
   const mode = useFolioStore((s) => s.mode);
   const insertScratchPage = useFolioStore((s) => s.insertScratchPage);
   const setPageOrder = useFolioStore((s) => s.setPageOrder);
@@ -112,6 +145,8 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
   const setCurrentPage = useFolioStore((s) => s.setCurrentPage);
   const openExportModal = useFolioStore((s) => s.openExportModal);
   const exportModalOpen = useFolioStore((s) => s.exportModalOpen);
+  const pageOrganizerOpen = useFolioStore((s) => s.pageOrganizerOpen);
+  const hasScreenshotDraft = useFolioStore((s) => Boolean(s.screenshotDraft));
   const tocOpen = useFolioStore((s) => s.tocOpen);
   const setTocOpen = useFolioStore((s) => s.setTocOpen);
   const scratchpadOpen = useFolioStore((s) => s.scratchpadOpen);
@@ -144,9 +179,7 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
     ((spineIndex: number, fragment?: string | null) => void) | null
   >(null);
 
-  const meta = library.find((d) => d.docHash === activeDocHash);
   const isEpub = meta?.format === 'epub';
-  const sidecar = activeDocHash ? sidecars[activeDocHash] : undefined;
   const pageCount = Math.max(1, meta?.pageCount ?? 1);
   const pageOrder = sidecar?.pageOrder;
   const insertedPages = sidecar?.insertedPages;
@@ -486,26 +519,39 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
       )}
 
       {/* Pinned Reference Formula Peek Cards */}
-      {!isEpub &&
-        (sidecar?.formulaPeeks ?? []).map((peek) => (
-          <FormulaPeekCard key={peek.id} docHash={activeDocHash} peek={peek} />
-        ))}
-
-      {!isEpub && <PageOrganizerModal docHash={activeDocHash} pageEntries={pageEntries} />}
-
-      {!isEpub && (
-        <BatchOcrModal
-          open={batchOcrOpen}
-          docHash={activeDocHash}
-          docTitle={meta.title}
-          collection={meta.collection}
-          pageCount={meta.pageCount || pageEntries.length}
-          currentPage={currentVisual}
-          onClose={() => setBatchOcrOpen(false)}
-        />
+      {!isEpub && (sidecar?.formulaPeeks?.length ?? 0) > 0 && (
+        <Suspense fallback={null}>
+          {(sidecar?.formulaPeeks ?? []).map((peek) => (
+            <FormulaPeekCard key={peek.id} docHash={activeDocHash} peek={peek} />
+          ))}
+        </Suspense>
       )}
 
-      {!isEpub && <ScreenshotModal />}
+      {!isEpub && pageOrganizerOpen && (
+        <Suspense fallback={null}>
+          <PageOrganizerModal docHash={activeDocHash} pageEntries={pageEntries} />
+        </Suspense>
+      )}
+
+      {!isEpub && batchOcrOpen && (
+        <Suspense fallback={null}>
+          <BatchOcrModal
+            open={batchOcrOpen}
+            docHash={activeDocHash}
+            docTitle={meta.title}
+            collection={meta.collection}
+            pageCount={meta.pageCount || pageEntries.length}
+            currentPage={currentVisual}
+            onClose={() => setBatchOcrOpen(false)}
+          />
+        </Suspense>
+      )}
+
+      {!isEpub && hasScreenshotDraft && (
+        <Suspense fallback={null}>
+          <ScreenshotModal />
+        </Suspense>
+      )}
       {!isEpub && exportModalOpen && sidecar && (
         <Suspense fallback={null}>
           <ExportOptionsModal

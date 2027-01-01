@@ -2,7 +2,36 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Sigma, Trash2 } from 'lucide-react';
 import type { MathNodeItem } from '@/types/folio';
-import { renderLatexOnly } from '@/lib/mathRender';
+
+type MathRenderModule = typeof import('@/lib/mathRender');
+let cachedMathRender: MathRenderModule | null = null;
+let mathRenderLoadPromise: Promise<MathRenderModule> | null = null;
+
+function loadMathRender(): Promise<MathRenderModule> {
+  if (cachedMathRender) return Promise.resolve(cachedMathRender);
+  if (!mathRenderLoadPromise) {
+    mathRenderLoadPromise = Promise.all([
+      import('@/lib/mathRender'),
+      typeof document !== 'undefined'
+        ? // @ts-expect-error Vite bundles CSS side-effect import
+          import('katex/dist/katex.min.css').catch(() => undefined)
+        : Promise.resolve(undefined),
+    ]).then(([mod]) => {
+      cachedMathRender = mod;
+      return mod;
+    });
+  }
+  return mathRenderLoadPromise;
+}
+
+function escapeFallbackHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 export interface MathNodeOverlayProps {
   node: MathNodeItem;
@@ -45,7 +74,26 @@ export const MathNodeOverlay: React.FC<MathNodeOverlayProps> = ({
   onDelete,
   onContextMenu,
 }) => {
-  const html = useMemo(() => renderLatexOnly(node.latex || '\\text{fx}', true), [node.latex]);
+  const [mathRender, setMathRender] = useState<MathRenderModule | null>(() => cachedMathRender);
+
+  useEffect(() => {
+    if (mathRender) return;
+    let cancelled = false;
+    void loadMathRender().then((mod) => {
+      if (!cancelled) setMathRender(mod);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [mathRender]);
+
+  const html = useMemo(() => {
+    const expr = node.latex || '\\text{fx}';
+    if (mathRender) {
+      return mathRender.renderLatexOnly(expr, true);
+    }
+    return `<code>${escapeFallbackHtml(node.latex || 'fx')}</code>`;
+  }, [mathRender, node.latex]);
   const scaledFontPx = Math.max(10, Math.round(node.fontSizePt * (pageWidthPx / 760)));
   const anchorRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);

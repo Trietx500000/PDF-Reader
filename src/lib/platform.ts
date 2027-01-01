@@ -1,7 +1,13 @@
 import { useEffect, useState } from 'react';
-import { isTauriRuntime } from '@/lib/storage';
 
 export type RuntimeOs = 'windows' | 'macos' | 'linux' | 'android' | 'ios' | 'web';
+
+export function isTauriRuntime(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__)
+  );
+}
 
 export interface PlatformInfo {
   isTauri: boolean;

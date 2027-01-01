@@ -32,6 +32,50 @@ const MODES: { id: AppMode; label: string }[] = [
   { id: 'edit', label: 'Edit' },
 ];
 
+interface TopBarTabItemProps {
+  docHash: string;
+  active: boolean;
+  onSelect: (hash: string) => void;
+  onClose: (hash: string) => void;
+}
+
+const TopBarTabItem: React.FC<TopBarTabItemProps> = React.memo(
+  ({ docHash, active, onSelect, onClose }) => {
+    const title = useFolioStore(
+      (s) => s.library.find((d) => d.docHash === docHash)?.title
+    );
+    if (!title) return null;
+    return (
+      <div
+        className="group flex items-center gap-1 pl-2.5 pr-1.5 h-7 text-xs folio-radius-pill shrink-0 max-w-[144px] transition-colors"
+        style={{
+          backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
+          color: active ? 'var(--text-ink)' : 'var(--text-muted)',
+          boxShadow: active
+            ? 'inset 0 0 0 1px color-mix(in srgb, var(--text-ink) 12%, transparent)'
+            : 'none',
+        }}
+      >
+        <button
+          type="button"
+          onClick={() => onSelect(docHash)}
+          className="truncate cursor-pointer"
+        >
+          {title}
+        </button>
+        <button
+          type="button"
+          onClick={() => onClose(docHash)}
+          className="opacity-0 group-hover:opacity-75 group-focus-within:opacity-75 hover:!opacity-100 transition-opacity cursor-pointer"
+          aria-label={`Close ${title}`}
+        >
+          <X size={11} />
+        </button>
+      </div>
+    );
+  }
+);
+
 export const TopBar: React.FC<TopBarProps> = ({
   totalVisualPages,
   isEpub = false,
@@ -42,13 +86,11 @@ export const TopBar: React.FC<TopBarProps> = ({
 }) => {
   const mode = useFolioStore((s) => s.mode);
   const setMode = useFolioStore((s) => s.setMode);
-  const library = useFolioStore((s) => s.library);
   const openTabs = useFolioStore((s) => s.openTabs);
   const activeDocHash = useFolioStore((s) => s.activeDocHash);
   const openDocument = useFolioStore((s) => s.openDocument);
   const closeTab = useFolioStore((s) => s.closeTab);
   const goToDesk = useFolioStore((s) => s.goToDesk);
-  const sidecars = useFolioStore((s) => s.sidecars);
   const tocOpen = useFolioStore((s) => s.tocOpen);
   const setTocOpen = useFolioStore((s) => s.setTocOpen);
   const scratchpadOpen = useFolioStore((s) => s.scratchpadOpen);
@@ -91,10 +133,20 @@ export const TopBar: React.FC<TopBarProps> = ({
     };
   }, [moreOpen]);
 
-  const activeMeta = library.find((d) => d.docHash === activeDocHash);
-  const activeSidecar = activeDocHash ? sidecars[activeDocHash] : undefined;
-  const currentPage = activeSidecar?.currentPage ?? 1;
-  const isBookmarked = activeSidecar?.bookmarks.includes(currentPage) ?? false;
+  const activeTitle = useFolioStore((s) =>
+    s.activeDocHash
+      ? s.library.find((d) => d.docHash === s.activeDocHash)?.title
+      : undefined
+  );
+  const currentPage = useFolioStore((s) =>
+    s.activeDocHash ? s.sidecars[s.activeDocHash]?.currentPage ?? 1 : 1
+  );
+  const isBookmarked = useFolioStore((s) => {
+    if (!s.activeDocHash) return false;
+    const sc = s.sidecars[s.activeDocHash];
+    if (!sc) return false;
+    return sc.bookmarks.includes(sc.currentPage ?? 1);
+  });
 
   useEffect(() => {
     const onFocusJump = () => {
@@ -184,42 +236,15 @@ export const TopBar: React.FC<TopBarProps> = ({
 
           {openTabs.length > 1 && (
             <div className="hidden md:flex items-center gap-0.5 ml-1 max-w-[360px] overflow-x-auto no-scrollbar">
-              {openTabs.map((hash) => {
-                const doc = library.find((d) => d.docHash === hash);
-                if (!doc) return null;
-                const active = hash === activeDocHash;
-                return (
-                  <div
-                    key={hash}
-                    className="group flex items-center gap-1 pl-2.5 pr-1.5 h-7 text-xs folio-radius-pill shrink-0 max-w-[144px] transition-colors"
-                    style={{
-                      backgroundColor: active
-                        ? 'var(--bg-paper)'
-                        : 'transparent',
-                      color: active ? 'var(--text-ink)' : 'var(--text-muted)',
-                      boxShadow: active
-                        ? 'inset 0 0 0 1px color-mix(in srgb, var(--text-ink) 12%, transparent)'
-                        : 'none',
-                    }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => void openDocument(hash)}
-                      className="truncate cursor-pointer"
-                    >
-                      {doc.title}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => closeTab(hash)}
-                      className="opacity-0 group-hover:opacity-75 group-focus-within:opacity-75 hover:!opacity-100 transition-opacity cursor-pointer"
-                      aria-label={`Close ${doc.title}`}
-                    >
-                      <X size={11} />
-                    </button>
-                  </div>
-                );
-              })}
+              {openTabs.map((hash) => (
+                <TopBarTabItem
+                  key={hash}
+                  docHash={hash}
+                  active={hash === activeDocHash}
+                  onSelect={(h) => void openDocument(h)}
+                  onClose={closeTab}
+                />
+              ))}
             </div>
           )}
         </div>
@@ -234,7 +259,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             style={{ color: 'var(--text-ink)' }}
             {...dragProps}
           >
-            {activeMeta?.title ?? 'Untitled'}
+            {activeTitle ?? 'Untitled'}
           </span>
 
           {editingPage ? (

@@ -3,22 +3,48 @@ export interface ZipEntryInput {
   bytes: Uint8Array;
 }
 
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
+const CRC32_TABLES = (() => {
+  const tables = new Uint32Array(8 * 256);
   for (let i = 0; i < 256; i++) {
     let c = i;
     for (let j = 0; j < 8; j++) {
       c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
     }
-    table[i] = c >>> 0;
+    tables[i] = c >>> 0;
   }
-  return table;
+  for (let t = 1; t < 8; t++) {
+    const prevBase = (t - 1) * 256;
+    const curBase = t * 256;
+    for (let i = 0; i < 256; i++) {
+      const c = tables[prevBase + i];
+      tables[curBase + i] = (tables[c & 0xff] ^ (c >>> 8)) >>> 0;
+    }
+  }
+  return tables;
 })();
 
 export function crc32(data: Uint8Array): number {
   let crc = 0xffffffff;
-  for (let i = 0; i < data.length; i++) {
-    crc = CRC32_TABLE[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
+  let i = 0;
+  const len = data.length;
+  const t = CRC32_TABLES;
+  const limit8 = len - 7;
+  while (i < limit8) {
+    crc ^= data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24);
+    crc =
+      t[7 * 256 + (crc & 0xff)] ^
+      t[6 * 256 + ((crc >>> 8) & 0xff)] ^
+      t[5 * 256 + ((crc >>> 16) & 0xff)] ^
+      t[4 * 256 + (crc >>> 24)] ^
+      t[3 * 256 + data[i + 4]] ^
+      t[2 * 256 + data[i + 5]] ^
+      t[1 * 256 + data[i + 6]] ^
+      t[data[i + 7]];
+    i += 8;
+  }
+  while (i < len) {
+    crc = t[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
+    i++;
   }
   return (crc ^ 0xffffffff) >>> 0;
 }
@@ -136,8 +162,10 @@ async function inflateRawBytes(
   if (typeof DecompressionStream === 'undefined') {
     throw new Error('Deflate-compressed ZIP entries are not supported in this runtime');
   }
-  const limit =
-    expectedSize > 0 ? Math.min(expectedSize, maxAllowedBytes) : maxAllowedBytes;
+  if (!Number.isFinite(expectedSize) || expectedSize < 0) {
+    throw new Error('Invalid expected Deflate output size in ZIP archive');
+  }
+  const limit = Math.min(expectedSize, maxAllowedBytes);
   const slice = compressed.buffer.slice(
     compressed.byteOffset,
     compressed.byteOffset + compressed.byteLength
@@ -176,7 +204,7 @@ async function inflateRawBytes(
     await writePromise;
   }
 
-  if (expectedSize > 0 && actualTotal !== expectedSize) {
+  if (actualTotal !== expectedSize) {
     throw new Error('Deflate output size mismatch in ZIP archive');
   }
 
@@ -189,7 +217,16 @@ async function inflateRawBytes(
   return out;
 }
 
-export async function parseZipArchive(zipBytes: Uint8Array): Promise<ZipEntryInput[]> {
+export interface ZipDirectoryEntry {
+  name: string;
+  method: number;
+  expectedCrc: number;
+  compressedSize: number;
+  uncompressedSize: number;
+  localHeaderOffset: number;
+}
+
+export function parseZipDirectory(zipBytes: Uint8Array): ZipDirectoryEntry[] {
   if (zipBytes.byteLength < 22) {
     throw new Error('Invalid ZIP archive (file too small)');
   }
@@ -217,9 +254,9 @@ export async function parseZipArchive(zipBytes: Uint8Array): Promise<ZipEntryInp
   }
 
   const decoder = new TextDecoder();
-  const entries: ZipEntryInput[] = [];
+  const entries: ZipDirectoryEntry[] = [];
   let cursor = cdOffset;
-  let totalExtracted = 0;
+  let declaredTotal = 0;
 
   for (let idx = 0; idx < totalEntries; idx++) {
     if (cursor + 46 > eocdOffset || view.getUint32(cursor, true) !== 0x02014b50) {
@@ -243,50 +280,84 @@ export async function parseZipArchive(zipBytes: Uint8Array): Promise<ZipEntryInp
       throw new Error(`Unsafe ZIP entry path rejected: ${name}`);
     }
 
-    if (totalExtracted + uncompressedSize > MAX_ZIP_TOTAL_BYTES) {
+    if (declaredTotal + uncompressedSize > MAX_ZIP_TOTAL_BYTES) {
       throw new Error('ZIP archive exceeds maximum supported extracted size (128 MB)');
     }
+    declaredTotal += uncompressedSize;
 
-    if (
-      localHeaderOffset + 30 > zipBytes.byteLength ||
-      view.getUint32(localHeaderOffset, true) !== 0x04034b50
-    ) {
-      throw new Error(`Corrupt local header for ZIP entry: ${name}`);
-    }
-    const localNameLen = view.getUint16(localHeaderOffset + 26, true);
-    const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
-    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
-    const dataEnd = dataStart + compressedSize;
-    if (dataEnd > zipBytes.byteLength) {
-      throw new Error(`Truncated payload for ZIP entry: ${name}`);
-    }
+    entries.push({
+      name,
+      method,
+      expectedCrc,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+    });
+  }
 
-    const rawSlice = zipBytes.subarray(dataStart, dataEnd);
+  return entries;
+}
+
+export async function readZipEntry(
+  zipBytes: Uint8Array,
+  entry: ZipDirectoryEntry,
+  maxAllowedBytes = MAX_ZIP_TOTAL_BYTES
+): Promise<Uint8Array> {
+  const view = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
+  const { name, method, expectedCrc, compressedSize, uncompressedSize, localHeaderOffset } = entry;
+
+  if (
+    localHeaderOffset + 30 > zipBytes.byteLength ||
+    view.getUint32(localHeaderOffset, true) !== 0x04034b50
+  ) {
+    throw new Error(`Corrupt local header for ZIP entry: ${name}`);
+  }
+  const localNameLen = view.getUint16(localHeaderOffset + 26, true);
+  const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
+  const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+  const dataEnd = dataStart + compressedSize;
+  if (dataEnd > zipBytes.byteLength) {
+    throw new Error(`Truncated payload for ZIP entry: ${name}`);
+  }
+
+  const rawSlice = zipBytes.subarray(dataStart, dataEnd);
+  let extracted: Uint8Array;
+  if (method === 0) {
+    if (compressedSize !== uncompressedSize) {
+      throw new Error(`Stored ZIP entry size mismatch for ${name}`);
+    }
+    if (compressedSize > maxAllowedBytes) {
+      throw new Error('ZIP archive exceeds maximum supported extracted size (128 MB)');
+    }
+    extracted = new Uint8Array(rawSlice);
+  } else if (method === 8) {
+    if (uncompressedSize > maxAllowedBytes) {
+      throw new Error('ZIP archive exceeds maximum supported extracted size (128 MB)');
+    }
+    extracted = await inflateRawBytes(rawSlice, uncompressedSize, maxAllowedBytes);
+  } else {
+    throw new Error(`Unsupported ZIP compression method (${method}) for ${name}`);
+  }
+
+  if (crc32(extracted) !== expectedCrc) {
+    throw new Error(`CRC-32 checksum mismatch for ZIP entry: ${name}`);
+  }
+  return extracted;
+}
+
+export async function parseZipArchive(zipBytes: Uint8Array): Promise<ZipEntryInput[]> {
+  const directory = parseZipDirectory(zipBytes);
+  const entries: ZipEntryInput[] = [];
+  let totalExtracted = 0;
+
+  for (const dirEntry of directory) {
     const remainingBudget = MAX_ZIP_TOTAL_BYTES - totalExtracted;
-    let extracted: Uint8Array;
-    if (method === 0) {
-      if (compressedSize !== uncompressedSize) {
-        throw new Error(`Stored ZIP entry size mismatch for ${name}`);
-      }
-      if (compressedSize > remainingBudget) {
-        throw new Error('ZIP archive exceeds maximum supported extracted size (128 MB)');
-      }
-      extracted = new Uint8Array(rawSlice);
-    } else if (method === 8) {
-      extracted = await inflateRawBytes(rawSlice, uncompressedSize, remainingBudget);
-    } else {
-      throw new Error(`Unsupported ZIP compression method (${method}) for ${name}`);
-    }
-
+    const extracted = await readZipEntry(zipBytes, dirEntry, remainingBudget);
     totalExtracted += extracted.byteLength;
     if (totalExtracted > MAX_ZIP_TOTAL_BYTES) {
       throw new Error('ZIP archive exceeds maximum supported extracted size (128 MB)');
     }
-
-    if (crc32(extracted) !== expectedCrc) {
-      throw new Error(`CRC-32 checksum mismatch for ZIP entry: ${name}`);
-    }
-    entries.push({ name, bytes: extracted });
+    entries.push({ name: dirEntry.name, bytes: extracted });
   }
 
   return entries;

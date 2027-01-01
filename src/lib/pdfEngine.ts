@@ -15,6 +15,69 @@ import {
 
 type PdfJsModule = typeof import('pdfjs-dist');
 let pdfjsModulePromise: Promise<PdfJsModule> | null = null;
+let cachedStandardFontDataUrl: string | null | undefined;
+
+function resolveStandardFontDataUrl(): string | undefined {
+  if (cachedStandardFontDataUrl !== undefined) {
+    return cachedStandardFontDataUrl ?? undefined;
+  }
+  const proc = (
+    globalThis as {
+      process?: {
+        versions?: { node?: string };
+        getBuiltinModule?: <T = unknown>(id: string) => T | undefined;
+        cwd?: () => string;
+      };
+    }
+  ).process;
+  const isNodeOrBun = Boolean(proc?.versions?.node);
+  if (!isNodeOrBun && typeof window !== 'undefined' && typeof document !== 'undefined') {
+    cachedStandardFontDataUrl = '/pdfjs-standard-fonts/';
+    return cachedStandardFontDataUrl;
+  }
+  try {
+    const pathMod = proc?.getBuiltinModule?.<{
+      dirname: (p: string) => string;
+      resolve: (...parts: string[]) => string;
+      sep: string;
+    }>('node:path');
+    const fsMod = proc?.getBuiltinModule?.<{
+      existsSync: (p: string) => boolean;
+    }>('node:fs');
+    const urlMod = proc?.getBuiltinModule?.<{
+      fileURLToPath: (u: string | URL) => string;
+    }>('node:url');
+
+    if (pathMod && fsMod) {
+      const candidates: string[] = [];
+      if (urlMod && typeof import.meta?.url === 'string') {
+        try {
+          const curDir = pathMod.dirname(urlMod.fileURLToPath(import.meta.url));
+          candidates.push(
+            pathMod.resolve(curDir, '..', '..', 'node_modules', 'pdfjs-dist', 'standard_fonts')
+          );
+        } catch {
+          // ignore non-file import.meta.url
+        }
+      }
+      if (typeof proc?.cwd === 'function') {
+        candidates.push(
+          pathMod.resolve(proc.cwd(), 'node_modules', 'pdfjs-dist', 'standard_fonts')
+        );
+      }
+      for (const dir of candidates) {
+        if (fsMod.existsSync(dir)) {
+          cachedStandardFontDataUrl = dir.endsWith(pathMod.sep) ? dir : `${dir}${pathMod.sep}`;
+          return cachedStandardFontDataUrl;
+        }
+      }
+    }
+  } catch {
+    // ignore in non-Node runtimes
+  }
+  cachedStandardFontDataUrl = null;
+  return undefined;
+}
 
 /**
  * Loads pdfjs-dist lazily so neither the library nor its Web Worker initializes
@@ -407,6 +470,26 @@ class PdfJsEngine implements PdfEngine {
   private scratchCanvas: HTMLCanvasElement | null = null;
   private scratchInUse = false;
 
+  getInternalDocCache(): Map<string, Promise<PDFDocumentProxy>> {
+    return this.docCache;
+  }
+
+  getInternalMetaCache(): SieveCache<string, PdfPageMeta> {
+    return this.metaCache;
+  }
+
+  getInternalThumbCache(): SieveCache<string, string> {
+    return this.thumbCache;
+  }
+
+  getInternalTextCache(): SieveCache<string, TextLayerSpan[]> {
+    return this.textCache;
+  }
+
+  getInternalFocusPageByDoc(): Map<string, number> {
+    return this.focusPageByDoc;
+  }
+
   private acquireScratchCanvas(): { canvas: HTMLCanvasElement; shared: boolean } {
     if (!this.scratchInUse) {
       if (!this.scratchCanvas) {
@@ -458,8 +541,13 @@ class PdfJsEngine implements PdfEngine {
 
     const promise = (async () => {
       const pdfjsLib = await loadPdfJs();
+      const standardFontDataUrl = resolveStandardFontDataUrl();
+      const fontOpts = standardFontDataUrl ? { standardFontDataUrl } : {};
       if (bytes) {
-        const task = pdfjsLib.getDocument(buildPdfDocumentInitParams(bytes));
+        const task = pdfjsLib.getDocument({
+          ...buildPdfDocumentInitParams(bytes),
+          ...fontOpts,
+        });
         return await task.promise;
       }
 
@@ -475,7 +563,10 @@ class PdfJsEngine implements PdfEngine {
           : await createChunkedRangeTransport(pdfjsLib, resolvedDiskLen, (b, e) =>
               readOpfsPdfRange(docHash, b, e)
             );
-        const task = pdfjsLib.getDocument(buildPdfRangeInitParams(resolvedDiskLen, transport));
+        const task = pdfjsLib.getDocument({
+          ...buildPdfRangeInitParams(resolvedDiskLen, transport),
+          ...fontOpts,
+        });
         return await task.promise;
       }
 
@@ -484,7 +575,10 @@ class PdfJsEngine implements PdfEngine {
         const transport = await createChunkedRangeTransport(pdfjsLib, opfsLen, (b, e) =>
           readOpfsPdfRange(docHash, b, e)
         );
-        const task = pdfjsLib.getDocument(buildPdfRangeInitParams(opfsLen, transport));
+        const task = pdfjsLib.getDocument({
+          ...buildPdfRangeInitParams(opfsLen, transport),
+          ...fontOpts,
+        });
         return await task.promise;
       }
 
@@ -492,7 +586,10 @@ class PdfJsEngine implements PdfEngine {
       if (!raw) {
         throw new Error(`Document binary not found for ${docHash}`);
       }
-      const task = pdfjsLib.getDocument(buildPdfDocumentInitParams(raw));
+      const task = pdfjsLib.getDocument({
+        ...buildPdfDocumentInitParams(raw),
+        ...fontOpts,
+      });
       return await task.promise;
     })();
 
@@ -1065,7 +1162,7 @@ class PdfJsEngine implements PdfEngine {
   }
 }
 
-const fallbackPdfJsEngine: PdfEngine = new PdfJsEngine();
+const fallbackPdfJsEngine = new PdfJsEngine();
 let resolvedNativeEngine: PdfEngine | null = null;
 let nativeProbePromise: Promise<PdfEngine> | null = null;
 
@@ -1128,24 +1225,32 @@ async function resolveEngineForDoc(docHash: string): Promise<PdfEngine> {
 
 class DelegatingPdfEngine implements PdfEngine {
   get docCache() {
-    return (fallbackPdfJsEngine as unknown as { docCache: Map<string, Promise<PDFDocumentProxy>> }).docCache;
+    return fallbackPdfJsEngine.getInternalDocCache();
   }
   get metaCache() {
-    return (fallbackPdfJsEngine as unknown as { metaCache: Map<string, PdfPageMeta> }).metaCache;
+    return fallbackPdfJsEngine.getInternalMetaCache();
   }
   get thumbCache() {
-    return (fallbackPdfJsEngine as unknown as { thumbCache: Map<string, string> }).thumbCache;
+    return fallbackPdfJsEngine.getInternalThumbCache();
   }
   get textCache() {
-    return (fallbackPdfJsEngine as unknown as { textCache: Map<string, TextLayerSpan[]> }).textCache;
+    return fallbackPdfJsEngine.getInternalTextCache();
   }
   get focusPageByDoc() {
-    return (fallbackPdfJsEngine as unknown as { focusPageByDoc: Map<string, number> }).focusPageByDoc;
+    return fallbackPdfJsEngine.getInternalFocusPageByDoc();
   }
   async loadDocument(docHash: string, bytes?: Uint8Array, diskByteLength?: number, options?: { safeMode?: boolean }) {
     // If raw unpersisted bytes were provided (initial import), let PDF.js parse or persist first
     if (bytes) {
       return fallbackPdfJsEngine.loadDocument(docHash, bytes, diskByteLength);
+    }
+    if (
+      !forcedPdfJsDocs.has(docHash) &&
+      resolvedNativeEngine &&
+      resolvedNativeEngine.hasLoadedDocument(docHash) &&
+      resolvedNativeEngine.getPreloadedPageAspects?.(docHash)
+    ) {
+      return resolvedNativeEngine.loadDocument(docHash, undefined, diskByteLength, options);
     }
     const eng = await resolveEngineForDoc(docHash);
     return eng.loadDocument(docHash, undefined, diskByteLength, options);

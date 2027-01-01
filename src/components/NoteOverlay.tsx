@@ -1,8 +1,38 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { GripVertical, Trash2 } from 'lucide-react';
 import type { NoteBoxItem } from '@/types/folio';
-import { renderMarkdownWithKatex } from '@/lib/mathRender';
 import { useFolioStore } from '@/store/useFolioStore';
+
+type MathRenderModule = typeof import('@/lib/mathRender');
+let cachedMathRender: MathRenderModule | null = null;
+let mathRenderLoadPromise: Promise<MathRenderModule> | null = null;
+
+function loadMathRender(): Promise<MathRenderModule> {
+  if (cachedMathRender) return Promise.resolve(cachedMathRender);
+  if (!mathRenderLoadPromise) {
+    mathRenderLoadPromise = Promise.all([
+      import('@/lib/mathRender'),
+      typeof document !== 'undefined'
+        ? // @ts-expect-error Vite bundles CSS side-effect import
+          import('katex/dist/katex.min.css').catch(() => undefined)
+        : Promise.resolve(undefined),
+    ]).then(([mod]) => {
+      cachedMathRender = mod;
+      return mod;
+    });
+  }
+  return mathRenderLoadPromise;
+}
+
+function escapeFallbackHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/\n/g, '<br/>');
+}
 
 interface NoteOverlayProps {
   docHash: string;
@@ -22,6 +52,7 @@ export const NoteOverlay: React.FC<NoteOverlayProps> = ({
   const [editing, setEditing] = useState(note.content.trim() === '');
   const [dragging, setDragging] = useState(false);
   const [draft, setDraft] = useState(note.content);
+  const [mathRender, setMathRender] = useState<MathRenderModule | null>(() => cachedMathRender);
   const dragOrigin = useRef<{
     startX: number;
     startY: number;
@@ -33,10 +64,24 @@ export const NoteOverlay: React.FC<NoteOverlayProps> = ({
 
   useEffect(() => () => cleanupDragRef.current?.(), []);
 
-  const renderedHtml = useMemo(
-    () => renderMarkdownWithKatex(note.content || '*Empty note*'),
-    [note.content]
-  );
+  useEffect(() => {
+    if (mathRender) return;
+    let cancelled = false;
+    void loadMathRender().then((mod) => {
+      if (!cancelled) setMathRender(mod);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [mathRender]);
+
+  const renderedHtml = useMemo(() => {
+    const text = note.content || '*Empty note*';
+    if (mathRender) {
+      return mathRender.renderMarkdownWithKatex(text);
+    }
+    return escapeFallbackHtml(text);
+  }, [mathRender, note.content]);
 
   const startDrag = (e: React.PointerEvent) => {
     if (e.button !== 0) return;

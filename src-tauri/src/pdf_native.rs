@@ -108,7 +108,6 @@ pub struct NativeExtractedPageText {
 /// `grayscale`, `sepia`, `contrast`, `brightness`) plus an optional RGBA tint
 /// overlay directly in-place on tightly packed RGBA bytes so Chromium skips
 /// allocating offscreen GPU filter render targets.
-#[cfg(any(feature = "pdfium", test))]
 pub fn apply_optical_filter_rgba_in_place(rgba: &mut [u8], opt: &NativeOpticalPaint) {
     let filter_str = opt.filter.as_deref().unwrap_or("").trim();
     let has_filter = !filter_str.is_empty() && filter_str != "none";
@@ -276,7 +275,6 @@ pub fn apply_optical_filter_rgba_in_place(rgba: &mut [u8], opt: &NativeOpticalPa
     crate::simd_pixels::apply_optical_matrix_and_tint_rgba(rgba, &params);
 }
 
-#[cfg(any(feature = "pdfium", test))]
 fn parse_rgba_color(s: &str) -> Option<(u8, u8, u8, f32)> {
     let inner = s
         .trim()
@@ -366,7 +364,7 @@ pub(crate) fn check_safe_mode_allowed(
 }
 
 #[cfg(feature = "pdfium")]
-pub(crate) mod worker {
+pub mod worker {
     use super::{
         apply_optical_filter_rgba_in_place, NativeClipRect, NativeDocInfo,
         NativeExtractedPageText, NativeOpticalPaint, NativeOutlineEntry, NativePageMeta,
@@ -384,7 +382,9 @@ pub(crate) mod worker {
 
     #[cfg(target_os = "windows")]
     const PDFIUM_LIB_NAME: &str = "pdfium.dll";
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    const PDFIUM_LIB_NAME: &str = "libpdfium.dylib";
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     const PDFIUM_LIB_NAME: &str = "libpdfium.so";
 
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -442,7 +442,7 @@ pub(crate) mod worker {
         truncate_utf8_boundary(&out, max_bytes)
     }
 
-    pub(crate) fn extract_text_spans(page: &PdfPage<'_>, rotation_deg: i32) -> Vec<NativeTextSpan> {
+    pub fn extract_text_spans(page: &PdfPage<'_>, rotation_deg: i32) -> Vec<NativeTextSpan> {
         let rot = match rotation_deg.rem_euclid(360) {
             90 => PdfPageRenderRotation::Degrees90,
             180 => PdfPageRenderRotation::Degrees180,
@@ -664,7 +664,7 @@ pub(crate) mod worker {
         spans
     }
 
-    pub(crate) fn extract_outline(doc: &PdfDocument<'_>) -> Vec<NativeOutlineEntry> {
+    pub fn extract_outline(doc: &PdfDocument<'_>) -> Vec<NativeOutlineEntry> {
         let mut out = Vec::new();
         let Some(root) = doc.bookmarks().root() else {
             return out;
@@ -713,7 +713,7 @@ pub(crate) mod worker {
         out
     }
 
-    pub(crate) fn extract_page_text_body(page: &PdfPage<'_>) -> String {
+    pub fn extract_page_text_body(page: &PdfPage<'_>) -> String {
         match page.text() {
             Ok(tp) => collapse_whitespace(&tp.all(), MAX_PAGE_TEXT_BYTES),
             Err(_) => String::new(),
@@ -815,16 +815,7 @@ pub(crate) mod worker {
         let mut full_h = ((safe_w as f64) * (base_h / base_w)).round() as i32;
         full_h = full_h.clamp(16, 16_384);
 
-        let mut config = PdfRenderConfig::new()
-            .set_fixed_size(full_w, full_h)
-            .rotate(rot, true)
-            .clear_before_rendering(false)
-            .set_reverse_byte_order(true)
-            .render_annotations(!safe_mode)
-            .render_form_data(!safe_mode || clip.is_some());
-
-        let (mut out_w, mut out_h) = (full_w, full_h);
-        if let Some(c) = clip {
+        let (out_w, out_h, origin_xy) = if let Some(c) = clip {
             let left = c.left_px.clamp(0, full_w.saturating_sub(1));
             let top = c.top_px.clamp(0, full_h.saturating_sub(1));
             let cw = c.width_px.clamp(1, full_w - left);
@@ -833,28 +824,29 @@ pub(crate) mod worker {
             if pixels > effective_max_pixels {
                 return Err("Tile exceeds pixel safety cap".to_string());
             }
-            out_w = cw;
-            out_h = ch;
-            // Do NOT call .clip() here: in pdfium-render, .clip() forces
-            // FPDF_RenderPageBitmapWithMatrix which ignores start_x/start_y
-            // set by .set_origin().
-            config = config.set_origin(-left, -top);
+            (cw, ch, Some((-left, -top)))
         } else {
             let pixels = (full_w as i64) * (full_h as i64);
             if pixels > effective_max_pixels {
                 let scale = (effective_max_pixels as f64 / pixels as f64).sqrt();
                 full_w = ((full_w as f64) * scale).floor().max(16.0) as i32;
                 full_h = ((full_h as f64) * scale).floor().max(16.0) as i32;
-                out_w = full_w;
-                out_h = full_h;
-                config = PdfRenderConfig::new()
-                    .set_fixed_size(full_w, full_h)
-                    .rotate(rot, true)
-                    .clear_before_rendering(false)
-                    .set_reverse_byte_order(true)
-                    .render_annotations(!safe_mode)
-                    .render_form_data(!safe_mode);
             }
+            (full_w, full_h, None)
+        };
+
+        let mut config = PdfRenderConfig::new()
+            .set_fixed_size(full_w, full_h)
+            .rotate(rot, true)
+            .clear_before_rendering(false)
+            .set_reverse_byte_order(true)
+            .render_annotations(!safe_mode)
+            .render_form_data(!safe_mode || origin_xy.is_some());
+        if let Some((ox, oy)) = origin_xy {
+            // Do NOT call .clip() here: in pdfium-render, .clip() forces
+            // FPDF_RenderPageBitmapWithMatrix which ignores start_x/start_y
+            // set by .set_origin().
+            config = config.set_origin(ox, oy);
         }
 
         // Single allocation: 8-byte [width_u32_le, height_u32_le] header + RGBA pixels
@@ -918,6 +910,17 @@ pub(crate) mod worker {
                 if let Some(exe_dir) = exe.parent() {
                     candidates.push(exe_dir.join("resources").join(PDFIUM_LIB_NAME));
                     candidates.push(exe_dir.join(PDFIUM_LIB_NAME));
+                    #[cfg(target_os = "macos")]
+                    if let Some(contents_dir) = exe_dir.parent() {
+                        candidates.push(contents_dir.join("Frameworks").join(PDFIUM_LIB_NAME));
+                        candidates.push(
+                            contents_dir
+                                .join("Resources")
+                                .join("resources")
+                                .join(PDFIUM_LIB_NAME),
+                        );
+                        candidates.push(contents_dir.join("Resources").join(PDFIUM_LIB_NAME));
+                    }
                 }
             }
             // Development tree fallback (never PATH)
@@ -996,6 +999,20 @@ pub(crate) mod worker {
             keep_hashes: Vec<String>,
             max_keep: usize,
         },
+    }
+
+    impl JobPayload {
+        fn target_doc_hash(&self) -> Option<&str> {
+            match self {
+                JobPayload::DocInfo { doc_hash, .. }
+                | JobPayload::PageMeta { doc_hash, .. }
+                | JobPayload::RenderRgba { doc_hash, .. }
+                | JobPayload::TextSpans { doc_hash, .. }
+                | JobPayload::Outline { doc_hash, .. }
+                | JobPayload::ExtractPageText { doc_hash, .. } => Some(doc_hash.as_str()),
+                JobPayload::Evict { .. } | JobPayload::Prune { .. } => None,
+            }
+        }
     }
 
     struct QueueState {
@@ -1084,8 +1101,8 @@ pub(crate) mod worker {
                                     JobPayload::Prune { keep_hashes, max_keep } => {
                                         sandbox.prune(&keep_hashes, max_keep);
                                     }
-                                    JobPayload::DocInfo { doc_hash, path, safe_mode: _, reply } => {
-                                        let _ = reply.send(sandbox.doc_info(&doc_hash, &path));
+                                    JobPayload::DocInfo { doc_hash, path, safe_mode, reply } => {
+                                        let _ = reply.send(sandbox.doc_info(&doc_hash, &path, safe_mode));
                                     }
                                     JobPayload::PageMeta { doc_hash, path, page_num, reply } => {
                                         let _ = reply.send(sandbox.page_meta(&doc_hash, &path, page_num));
@@ -1500,6 +1517,36 @@ pub(crate) mod worker {
         fn enqueue_control(&self, job: JobPayload) {
             let (lock, cv) = &*self.queue;
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            match &job {
+                JobPayload::Evict { doc_hash } => {
+                    st.high.retain(|j| j.target_doc_hash() != Some(doc_hash.as_str()));
+                    st.text.retain(|j| j.target_doc_hash() != Some(doc_hash.as_str()));
+                    st.low.retain(|j| j.target_doc_hash() != Some(doc_hash.as_str()));
+                }
+                JobPayload::Prune {
+                    keep_hashes,
+                    max_keep,
+                } => {
+                    let keep_set: HashSet<&str> =
+                        keep_hashes.iter().take(*max_keep).map(String::as_str).collect();
+                    st.high.retain(|j| {
+                        j.target_doc_hash()
+                            .map(|h| keep_set.contains(h))
+                            .unwrap_or(true)
+                    });
+                    st.text.retain(|j| {
+                        j.target_doc_hash()
+                            .map(|h| keep_set.contains(h))
+                            .unwrap_or(true)
+                    });
+                    st.low.retain(|j| {
+                        j.target_doc_hash()
+                            .map(|h| keep_set.contains(h))
+                            .unwrap_or(true)
+                    });
+                }
+                _ => {}
+            }
             st.control.push_back(job);
             cv.notify_one();
         }
@@ -1544,12 +1591,14 @@ pub(crate) mod worker {
         }
 
         pub fn render_rgba(&self, req: RenderRgbaRequest) -> Result<Vec<u8>, String> {
-            let slot_key = format!(
-                "{}:{}:{}",
-                req.doc_hash,
-                req.page_num,
-                if req.clip.is_some() { "tile" } else { "full" }
-            );
+            let slot_key = if let Some(c) = &req.clip {
+                format!(
+                    "{}:{}:tile:{}:{}:{}:{}",
+                    req.doc_hash, req.page_num, c.left_px, c.top_px, c.width_px, c.height_px
+                )
+            } else {
+                format!("{}:{}:full", req.doc_hash, req.page_num)
+            };
             let (tx, rx) = mpsc::channel();
             self.enqueue_high(JobPayload::RenderRgba {
                 doc_hash: req.doc_hash,
@@ -1634,6 +1683,7 @@ pub(crate) mod worker {
             max_pages: usize,
         ) -> Result<usize, String> {
             let limit = max_pages.clamp(1, 20_000);
+            let mut search_conn = crate::search_index::SearchIndexConn::open(db_path)?;
             let mut batch: Vec<crate::search_index::PageTextInput> = Vec::with_capacity(25);
             let mut first_flush = true;
             let mut total_indexed = 0usize;
@@ -1657,8 +1707,7 @@ pub(crate) mod worker {
                                 &mut batch,
                                 Vec::with_capacity(25),
                             );
-                            crate::search_index::index_pages(
-                                db_path,
+                            search_conn.index_pages(
                                 &doc_hash,
                                 &searchable_title,
                                 to_write,
@@ -1672,8 +1721,7 @@ pub(crate) mod worker {
             }
 
             if !batch.is_empty() {
-                crate::search_index::index_pages(
-                    db_path,
+                search_conn.index_pages(
                     &doc_hash,
                     &searchable_title,
                     batch,

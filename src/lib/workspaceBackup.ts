@@ -104,7 +104,7 @@ export async function exportWorkspaceBackupBytes(): Promise<{
 
     entries.push({
       name: `sidecars/${doc.docHash}.notes.json`,
-      bytes: encoder.encode(JSON.stringify(dehydrated, null, 2)),
+      bytes: encoder.encode(JSON.stringify(dehydrated)),
     });
   }
 
@@ -171,6 +171,90 @@ export function isSafeRestoredAssetUrl(val: unknown): val is string {
     return /^[a-f0-9]{64}\.(png|jpg|webp|bin)$/i.test(id);
   }
   return SAFE_DATA_IMAGE_RE.test(val);
+}
+
+function stripControlChars(str: string): string {
+  let out = '';
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      out += str[i];
+    }
+  }
+  return out;
+}
+
+function sanitizeRestoredString(val: unknown, maxLen: number): string {
+  if (typeof val !== 'string') return '';
+  return stripControlChars(val).trim().slice(0, maxLen);
+}
+
+export function sanitizeCollectionName(val: unknown): string {
+  const clean = sanitizeRestoredString(val, 80);
+  if (!clean || clean.toLowerCase() === 'all') return '';
+  return clean;
+}
+
+function clampFiniteInt(val: unknown, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(val)));
+}
+
+function clampFiniteFloat(val: unknown, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.min(max, Math.max(min, val));
+}
+
+export function sanitizeRestoredDocMeta(
+  raw: unknown,
+  resolveUrl: (val?: string) => string | undefined = (v) =>
+    isSafeRestoredAssetUrl(v) ? v : undefined
+): FolioDocumentMeta | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (!isSafeDocHash(rec.docHash)) return null;
+
+  const format = rec.format === 'pdf' || rec.format === 'epub' ? rec.format : undefined;
+  const author = sanitizeRestoredString(rec.author, 160);
+  const title = sanitizeRestoredString(rec.title, 240) || 'Untitled';
+  const rawFileName = sanitizeRestoredString(rec.fileName, 240).replace(/[/\\]/g, '');
+  const fileName = rawFileName || (format === 'epub' ? 'document.epub' : 'document.pdf');
+  const collection = sanitizeCollectionName(rec.collection);
+  const pageCount = clampFiniteInt(rec.pageCount, 0, 1_000_000, 0);
+  const aspectRatio = clampFiniteFloat(rec.aspectRatio, 0.1, 10, 0.77);
+  const fileSize = clampFiniteInt(rec.fileSize, 0, Number.MAX_SAFE_INTEGER, 0);
+  const lastOpenedAt = clampFiniteInt(rec.lastOpenedAt, 0, Number.MAX_SAFE_INTEGER, 0);
+  const addedAt = clampFiniteInt(rec.addedAt, 0, Number.MAX_SAFE_INTEGER, 0);
+  const sortOrder =
+    typeof rec.sortOrder === 'number' && Number.isFinite(rec.sortOrder)
+      ? clampFiniteInt(rec.sortOrder, -1_000_000, 1_000_000, 0)
+      : undefined;
+  const currentPage = clampFiniteInt(rec.currentPage, 1, Math.max(1, pageCount), 1);
+  const progress = clampFiniteFloat(rec.progress, 0, 1, 0);
+  const rawThumb = typeof rec.thumbnailDataUrl === 'string' ? rec.thumbnailDataUrl : undefined;
+  const thumbnailDataUrl = resolveUrl(rawThumb);
+
+  const sanitized: FolioDocumentMeta = {
+    docHash: rec.docHash,
+    title,
+    fileName,
+    collection,
+    pageCount,
+    aspectRatio,
+    fileSize,
+    lastOpenedAt,
+    addedAt,
+    currentPage,
+    progress,
+  };
+  if (format !== undefined) sanitized.format = format;
+  if (author) sanitized.author = author;
+  if (sortOrder !== undefined) sanitized.sortOrder = sortOrder;
+  if (thumbnailDataUrl !== undefined) sanitized.thumbnailDataUrl = thumbnailDataUrl;
+  if (typeof rec.isSample === 'boolean') sanitized.isSample = rec.isSample;
+  if (typeof rec.quarantined === 'boolean') sanitized.quarantined = rec.quarantined;
+
+  return sanitized;
 }
 
 export function sanitizeRestoredPreferences(
@@ -262,9 +346,10 @@ export async function restoreWorkspaceBackupBytes(zipBytes: Uint8Array): Promise
     const incomingCols = JSON.parse(decoder.decode(colsRaw)) as unknown;
     if (Array.isArray(incomingCols)) {
       const existing = (await loadCollections()) ?? [];
-      const merged = Array.from(
-        new Set([...existing, ...incomingCols.filter((c): c is string => typeof c === 'string')])
-      );
+      const cleanIncoming = incomingCols
+        .map((c) => sanitizeCollectionName(c))
+        .filter((c): c is string => c.length > 0);
+      const merged = Array.from(new Set([...existing, ...cleanIncoming]));
       await saveCollections(merged);
     }
   }
@@ -273,16 +358,13 @@ export async function restoreWorkspaceBackupBytes(zipBytes: Uint8Array): Promise
   const libRaw = byName.get('library.json');
   if (libRaw) {
     const parsedDocs = JSON.parse(decoder.decode(libRaw)) as unknown;
-    const incomingDocs = Array.isArray(parsedDocs) ? (parsedDocs as FolioDocumentMeta[]) : [];
+    const incomingDocs = Array.isArray(parsedDocs) ? parsedDocs : [];
     const existingByHash = new Map((await loadAllDocumentMetas()).map((d) => [d.docHash, d]));
-    for (const doc of incomingDocs) {
-      if (!doc || !isSafeDocHash(doc.docHash)) continue;
-      const existing = existingByHash.get(doc.docHash);
-      if (!existing || (doc.lastOpenedAt ?? 0) >= (existing.lastOpenedAt ?? 0)) {
-        const cleaned: FolioDocumentMeta = {
-          ...doc,
-          thumbnailDataUrl: resolveRestoredUrl(doc.thumbnailDataUrl),
-        };
+    for (const rawDoc of incomingDocs) {
+      const cleaned = sanitizeRestoredDocMeta(rawDoc, resolveRestoredUrl);
+      if (!cleaned) continue;
+      const existing = existingByHash.get(cleaned.docHash);
+      if (!existing || cleaned.lastOpenedAt >= (existing.lastOpenedAt ?? 0)) {
         await saveDocumentMeta(cleaned);
         importedDocs += 1;
       }

@@ -1,3 +1,8 @@
+use crate::ocr_common::{
+    build_http_agent, build_ort_session, decode_base64_str, read_bounded_response_string,
+    resolve_runtime_library, runtime_dir, runtime_lib_filename, validate_endpoint_url, with_ort_env,
+    IdleSessionCache,
+};
 use crate::ocr_models::{get_model_spec, resolve_model_dir};
 use flate2::read::GzDecoder;
 use ort::session::Session;
@@ -8,12 +13,10 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, ToSocketAddrs};
-use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tar::Archive;
-use tauri::{AppHandle, Emitter, Manager, Url};
+use tauri::{AppHandle, Emitter};
 use zip::ZipArchive;
 
 // Swin-tiny (patch_size=4, window_size=7, 4 stages -> stride=32) requires
@@ -23,8 +26,6 @@ pub const MIXTEX_INPUT_WIDTH: usize = 448;
 const SWIN_ALIGNMENT: usize = 224;
 const ORT_RELEASE_VERSION: &str = "1.23.0";
 const MAX_LOCAL_MAX_TOKENS: usize = 296;
-const MAX_ENDPOINT_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
-const OCR_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,112 +63,8 @@ struct LoadedMixTex {
     tokenizer: MixTexTokenizer,
 }
 
-#[derive(Default)]
-struct OcrEngineInner {
-    loaded: Option<LoadedMixTex>,
-    generation: u64,
-}
-
-#[derive(Default)]
-struct IdleWatcherState {
-    generation: u64,
-    watcher_running: bool,
-}
-
-static SHARED_ORT_ENV: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
-
-pub fn with_ort_env<F, R>(runtime_path: &Path, f: F) -> Result<R, String>
-where
-    F: FnOnce(&ort::environment::Environment) -> Result<R, String>,
-{
-    let mut env_guard = SHARED_ORT_ENV.lock().unwrap_or_else(|e| e.into_inner());
-    if env_guard.is_none() {
-        let env = ort::init_from(runtime_path)
-            .map_err(|e| format!("Failed loading ONNX Runtime ({}): {}", runtime_path.display(), e))?
-            .with_name("folio-ocr")
-            .build()
-            .map_err(|e| format!("Failed initializing ONNX Runtime environment: {}", e))?;
-        *env_guard = Some(env);
-    }
-    f(env_guard.as_ref().expect("env initialized"))
-}
-
-pub fn build_ort_session(
-    env: &ort::environment::Environment,
-    model_path: &Path,
-) -> Result<Session, String> {
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(4, 8))
-        .unwrap_or(4);
-    let mut builder = Session::builder(env)
-        .map_err(|e| format!("Failed creating ONNX session builder: {}", e))?;
-    builder = builder
-        .with_optimization_level(ort::session::builder::GraphOptimizationLevel::All)
-        .map_err(|e| format!("Failed configuring ONNX graph optimization level: {}", e))?
-        .with_intra_threads(threads)
-        .map_err(|e| format!("Failed configuring ONNX intra threads: {}", e))?;
-    builder
-        .commit_from_file(model_path)
-        .map_err(|e| format!("Failed loading ONNX model ({}): {}", model_path.display(), e))
-}
-
 #[derive(Clone, Default)]
-pub struct OcrEngineState {
-    inner: Arc<Mutex<OcrEngineInner>>,
-    idle: Arc<(Mutex<IdleWatcherState>, Condvar)>,
-}
-
-impl OcrEngineState {
-    fn schedule_idle_unload(&self, generation: u64) {
-        let (lock, cvar) = &*self.idle;
-        let should_spawn = {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.generation = generation;
-            if st.watcher_running {
-                cvar.notify_one();
-                false
-            } else {
-                st.watcher_running = true;
-                true
-            }
-        };
-        if !should_spawn {
-            return;
-        }
-        let inner = Arc::clone(&self.inner);
-        let idle = Arc::clone(&self.idle);
-        std::thread::spawn(move || {
-            let (lock, cvar) = &*idle;
-            loop {
-                let target_gen = {
-                    let st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    st.generation
-                };
-                let timed_out = {
-                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let (guard, wait_res) = cvar
-                        .wait_timeout_while(guard, OCR_SESSION_IDLE_TIMEOUT, |st| {
-                            st.generation == target_gen
-                        })
-                        .unwrap_or_else(|e| e.into_inner());
-                    wait_res.timed_out() && guard.generation == target_gen
-                };
-                if timed_out {
-                    if let Ok(mut eng) = inner.try_lock() {
-                        if eng.generation == target_gen {
-                            eng.loaded = None;
-                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            if st.generation == target_gen {
-                                st.watcher_running = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    }
-}
+pub struct OcrEngineState(IdleSessionCache<LoadedMixTex>);
 
 pub struct MixTexTokenizer {
     id_to_token: HashMap<u32, String>,
@@ -319,36 +216,6 @@ pub fn clean_mixtex_latex(raw: &str) -> String {
     stripped.to_string()
 }
 
-pub fn decode_base64_str(input: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity((input.len() * 3) / 4);
-    let mut val = 0u32;
-    let mut bits = -8i32;
-
-    for &b in input.as_bytes() {
-        if b.is_ascii_whitespace() {
-            continue;
-        }
-        if b == b'=' {
-            break;
-        }
-        let digit = match b {
-            b'A'..=b'Z' => (b - b'A') as u32,
-            b'a'..=b'z' => (b - b'a' + 26) as u32,
-            b'0'..=b'9' => (b - b'0' + 52) as u32,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return Err("Invalid base64 byte".to_string()),
-        };
-        val = (val << 6) | digit;
-        bits += 6;
-        if bits >= 0 {
-            out.push(((val >> bits) & 0xff) as u8);
-            bits -= 8;
-        }
-    }
-    Ok(out)
-}
-
 /// Converts [H, W, 4] RGBA bytes into NCHW [1, 3, H, W] f32 normalized with MixTeX ViTImageProcessor stats:
 /// rescale = 1/255, mean = [0.5, 0.5, 0.5], std = [0.5, 0.5, 0.5] -> pixel / 127.5 - 1.0.
 pub fn rgba_to_mixtex_nchw(rgba: &[u8], width: usize, height: usize) -> Result<Vec<f32>, String> {
@@ -380,23 +247,10 @@ pub fn rgba_to_mixtex_nchw(rgba: &[u8], width: usize, height: usize) -> Result<V
     Ok(nchw)
 }
 
-fn runtime_lib_filename() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "onnxruntime.dll"
-    } else if cfg!(target_os = "macos") {
-        "libonnxruntime.dylib"
-    } else {
-        "libonnxruntime.so"
-    }
-}
-
-fn runtime_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("models")
-        .join("runtime"))
+fn model_files_ready(dir: &Path) -> bool {
+    dir.join("encoder_model.onnx").is_file()
+        && dir.join("decoder_model.onnx").is_file()
+        && dir.join("tokenizer.json").is_file()
 }
 
 fn runtime_download_spec() -> Option<(&'static str, bool, &'static str)> {
@@ -429,123 +283,6 @@ fn runtime_download_spec() -> Option<(&'static str, bool, &'static str)> {
     }
 }
 
-pub fn resolve_runtime_library(app: &AppHandle, custom_runtime: Option<&str>) -> Option<PathBuf> {
-    if let Some(raw) = custom_runtime.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(raw);
-        let lossy = p.to_string_lossy();
-        let has_parent_dir = p.components().any(|c| matches!(c, Component::ParentDir));
-        if !lossy.starts_with("\\\\") && !lossy.starts_with("//") && !has_parent_dir && p.is_file() {
-            return Some(p);
-        }
-    }
-
-    let file_name = runtime_lib_filename();
-    if let Ok(rdir) = runtime_dir(app) {
-        let managed = rdir.join(file_name);
-        if managed.is_file() {
-            return Some(managed);
-        }
-    }
-
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            let sibling = parent.join(file_name);
-            if sibling.is_file() {
-                return Some(sibling);
-            }
-        }
-    }
-
-    if let Ok(env_path) = std::env::var("ORT_DYLIB_PATH") {
-        let p = PathBuf::from(env_path);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(file_name);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-
-    None
-}
-
-fn model_files_ready(dir: &Path) -> bool {
-    dir.join("encoder_model.onnx").is_file()
-        && dir.join("decoder_model.onnx").is_file()
-        && dir.join("tokenizer.json").is_file()
-}
-
-fn is_blocked_endpoint_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_unspecified() || v4.is_link_local() || v4.is_multicast(),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return mapped.is_unspecified()
-                    || mapped.is_link_local()
-                    || mapped.is_multicast();
-            }
-            let seg0 = v6.segments()[0];
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            v6.is_unspecified() || v6.is_multicast() || is_link_local
-        }
-    }
-}
-
-pub(crate) fn validate_endpoint_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    let parsed = Url::parse(trimmed).map_err(|_| "Invalid OCR endpoint URL".to_string())?;
-    let scheme = parsed.scheme();
-    if scheme != "http" && scheme != "https" {
-        return Err("Endpoint URL must start with http:// or https://".to_string());
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("Endpoint URL cannot contain embedded credentials".to_string());
-    }
-    let Some(host_raw) = parsed.host_str() else {
-        return Err("Endpoint URL must include a host".to_string());
-    };
-    let host_lower = host_raw.trim_matches(['[', ']']).to_ascii_lowercase();
-    if host_lower.is_empty()
-        || host_lower == "metadata.google.internal"
-        || host_lower == "metadata.goog"
-        || host_lower.ends_with(".metadata.google.internal")
-    {
-        return Err("Endpoint host is blocked for security".to_string());
-    }
-    if let Ok(ip) = host_lower.parse::<IpAddr>() {
-        if is_blocked_endpoint_ip(ip) {
-            return Err("Endpoint IP address is blocked (link-local/unspecified/multicast)".to_string());
-        }
-    } else if let Some(port) = parsed.port_or_known_default() {
-        if let Ok(addrs) = (host_lower.as_str(), port).to_socket_addrs() {
-            for addr in addrs {
-                if is_blocked_endpoint_ip(addr.ip()) {
-                    return Err("Endpoint resolves to a blocked IP address".to_string());
-                }
-            }
-        }
-    }
-    Ok(parsed.as_str().trim_end_matches('/').to_string())
-}
-
-pub(crate) fn read_bounded_response_string(resp: ureq::Response) -> Result<String, String> {
-    let mut limited = resp.into_reader().take(MAX_ENDPOINT_RESPONSE_BYTES + 1);
-    let mut bytes = Vec::new();
-    limited
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Failed reading endpoint response: {}", e))?;
-    if bytes.len() as u64 > MAX_ENDPOINT_RESPONSE_BYTES {
-        return Err("OCR endpoint response exceeded 2 MB safety limit".to_string());
-    }
-    String::from_utf8(bytes).map_err(|_| "OCR endpoint returned non-UTF-8 response".to_string())
-}
-
 fn extract_latex_from_endpoint_body(body: &str) -> String {
     if let Ok(val) = serde_json::from_str::<Value>(body) {
         for key in ["latex", "text", "formula", "result", "prediction"] {
@@ -567,11 +304,7 @@ fn run_endpoint_ocr(endpoint_url: &str, png_base64: &str, max_tokens: usize) -> 
     } else {
         format!("data:image/png;base64,{}", png_base64)
     };
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(30))
-        .redirects(0)
-        .build();
+    let agent = build_http_agent(5, 30, 0);
     let payload = serde_json::json!({
         "image": image_data_url,
         "max_tokens": max_tokens,
@@ -601,7 +334,7 @@ fn run_mixtex_inference(
     width: usize,
     max_tokens: usize,
 ) -> Result<(String, usize), String> {
-    let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = state.0.inner.lock().unwrap_or_else(|e| e.into_inner());
     guard.generation = guard.generation.wrapping_add(1);
     let current_gen = guard.generation;
     let needs_reload = match guard.loaded.as_ref() {
@@ -729,7 +462,7 @@ fn run_mixtex_inference(
 
     let decoded = loaded.tokenizer.decode_ids(&token_ids);
     drop(guard);
-    state.schedule_idle_unload(current_gen);
+    state.0.schedule_idle_unload(current_gen);
     Ok((decoded, token_ids.len().saturating_sub(1)))
 }
 
@@ -772,11 +505,7 @@ pub async fn download_onnx_runtime(app: AppHandle) -> Result<String, String> {
             if !url.starts_with("https://") {
                 return Err("Refusing non-HTTPS ONNX Runtime download URL".to_string());
             }
-            let agent = ureq::AgentBuilder::new()
-                .redirects(5)
-                .timeout_connect(Duration::from_secs(20))
-                .timeout_read(Duration::from_secs(120))
-                .build();
+            let agent = build_http_agent(20, 120, 5);
             let resp = agent
                 .get(url)
                 .set("User-Agent", "Folio-PDF-Reader/1.9")
@@ -932,11 +661,7 @@ pub async fn download_onnx_runtime(app: AppHandle) -> Result<String, String> {
 pub async fn test_ocr_endpoint(endpoint_url: String) -> Result<u16, String> {
     let url = validate_endpoint_url(&endpoint_url)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(4))
-            .timeout_read(Duration::from_secs(5))
-            .redirects(0)
-            .build();
+        let agent = build_http_agent(4, 5, 0);
         match agent.get(&url).call() {
             Ok(resp) => Ok(resp.status()),
             Err(ureq::Error::Status(code, _)) => Ok(code),

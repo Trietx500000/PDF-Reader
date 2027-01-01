@@ -1,6 +1,6 @@
-use crate::ocr_engine::{
-    build_ort_session, decode_base64_str, read_bounded_response_string, resolve_runtime_library,
-    validate_endpoint_url, with_ort_env,
+use crate::ocr_common::{
+    build_http_agent, build_ort_session, decode_base64_str, read_bounded_response_string,
+    resolve_runtime_library, validate_endpoint_url, with_ort_env, IdleSessionCache,
 };
 use crate::ocr_models::{get_model_spec, resolve_model_dir};
 use ort::session::Session;
@@ -9,8 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tauri::AppHandle;
 
 const DET_MAX_EDGE: usize = 960;
@@ -18,7 +17,6 @@ const DET_BIN_THRESH: f32 = 0.30;
 const DET_BOX_THRESH: f32 = 0.45;
 const DEFAULT_REC_HEIGHT: usize = 32;
 const MAX_REC_WIDTH: usize = 2048;
-const TEXT_OCR_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,75 +47,8 @@ struct LoadedTextOcr {
     dict: Vec<String>,
 }
 
-#[derive(Default)]
-struct TextOcrInner {
-    loaded: Option<LoadedTextOcr>,
-    generation: u64,
-}
-
-#[derive(Default)]
-struct TextIdleWatcherState {
-    generation: u64,
-    watcher_running: bool,
-}
-
 #[derive(Clone, Default)]
-pub struct OcrTextEngineState {
-    inner: Arc<Mutex<TextOcrInner>>,
-    idle: Arc<(Mutex<TextIdleWatcherState>, Condvar)>,
-}
-
-impl OcrTextEngineState {
-    fn schedule_idle_unload(&self, generation: u64) {
-        let (lock, cvar) = &*self.idle;
-        let should_spawn = {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.generation = generation;
-            if st.watcher_running {
-                cvar.notify_one();
-                false
-            } else {
-                st.watcher_running = true;
-                true
-            }
-        };
-        if !should_spawn {
-            return;
-        }
-        let inner = Arc::clone(&self.inner);
-        let idle = Arc::clone(&self.idle);
-        std::thread::spawn(move || {
-            let (lock, cvar) = &*idle;
-            loop {
-                let target_gen = {
-                    let st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    st.generation
-                };
-                let timed_out = {
-                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let (guard, wait_res) = cvar
-                        .wait_timeout_while(guard, TEXT_OCR_IDLE_TIMEOUT, |st| {
-                            st.generation == target_gen
-                        })
-                        .unwrap_or_else(|e| e.into_inner());
-                    wait_res.timed_out() && guard.generation == target_gen
-                };
-                if timed_out {
-                    if let Ok(mut eng) = inner.try_lock() {
-                        if eng.generation == target_gen {
-                            eng.loaded = None;
-                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            if st.generation == target_gen {
-                                st.watcher_running = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    }
-}
+pub struct OcrTextEngineState(IdleSessionCache<LoadedTextOcr>);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PixelBox {
@@ -708,11 +639,7 @@ fn detect_rec_input_height(rec: &Session) -> usize {
 fn run_endpoint_page_ocr(endpoint_url: &str, png_base64: &str) -> Result<PageTextOcrResult, String> {
     let url = validate_endpoint_url(endpoint_url)?;
     let started = Instant::now();
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(45))
-        .redirects(0)
-        .build();
+    let agent = build_http_agent(5, 45, 0);
     let payload = serde_json::json!({
         "image": format!("data:image/png;base64,{}", png_base64),
         "mode": "document_text",
@@ -785,7 +712,7 @@ fn run_ppocr_inference(
     normalize_book_illumination(&mut rgb, width, height);
     let det_prep = preprocess_det_input(&rgb, width, height);
 
-    let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = state.0.inner.lock().unwrap_or_else(|e| e.into_inner());
     guard.generation = guard.generation.wrapping_add(1);
     let current_gen = guard.generation;
     let needs_reload = match guard.loaded.as_ref() {
@@ -924,7 +851,7 @@ fn run_ppocr_inference(
     }
 
     drop(guard);
-    state.schedule_idle_unload(current_gen);
+    state.0.schedule_idle_unload(current_gen);
     Ok((spans, lines.join("\n")))
 }
 

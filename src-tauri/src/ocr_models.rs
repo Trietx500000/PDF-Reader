@@ -1,11 +1,10 @@
+use crate::ocr_common::{build_http_agent, compute_file_sha256_hex};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -424,26 +423,6 @@ pub fn validate_model_filename(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn compute_file_sha256_hex(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|e| e.to_string())?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65_536];
-    loop {
-        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{:02x}", b);
-    }
-    Ok(hex)
-}
-
 pub fn validate_custom_model_dir(raw: &str) -> Result<PathBuf, String> {
     let custom = PathBuf::from(raw.trim());
     if custom.to_string_lossy().starts_with("\\\\")
@@ -676,11 +655,7 @@ pub async fn download_ocr_model(
     let result = tauri::async_runtime::spawn_blocking(move || -> Result<OcrModelInspection, String> {
         fs::create_dir_all(&dir).map_err(|e| format!("Failed to create model dir: {}", e))?;
 
-        let agent = ureq::AgentBuilder::new()
-            .redirects(5)
-            .timeout_connect(Duration::from_secs(20))
-            .timeout_read(Duration::from_secs(60))
-            .build();
+        let agent = build_http_agent(20, 60, 5);
 
         let total_expected = spec.total_bytes;
         let file_count = spec.files.len();
@@ -960,6 +935,7 @@ pub async fn download_ocr_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn validates_model_ids_and_filenames_against_traversal() {

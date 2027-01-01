@@ -6,13 +6,16 @@
 //! and every read is bounded by byte caps.
 
 use crate::pdf_store::resolve_pdf_source_path;
-use crate::search_index::{index_pages, PageTextInput};
+use crate::search_index::{PageTextInput, SearchIndexConn};
 use crate::validate_doc_hash;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 use tauri::AppHandle;
 use zip::ZipArchive;
 
@@ -174,34 +177,45 @@ fn find_open_tag(lower: &str, needle: &str, from: usize) -> Option<usize> {
     None
 }
 
-fn find_zip_entry_ci(
+fn find_zip_entry_ci_with_map(
     archive: &mut ZipArchive<File>,
+    lower_map: &mut Option<HashMap<String, String>>,
     target: &str,
     max_bytes: usize,
 ) -> Result<(String, Vec<u8>), String> {
     if let Ok(bytes) = read_zip_entry_bounded(archive, target, max_bytes) {
         return Ok((target.to_string(), bytes));
     }
-    let target_lower = target.to_ascii_lowercase();
-    let mut found_name: Option<String> = None;
-    for i in 0..archive.len() {
-        if let Ok(e) = archive.by_index(i) {
-            if e.name().eq_ignore_ascii_case(&target_lower) {
-                found_name = Some(e.name().to_string());
-                break;
+    let map = lower_map.get_or_insert_with(|| {
+        let mut m = HashMap::with_capacity(archive.len());
+        for i in 0..archive.len() {
+            if let Ok(e) = archive.by_index(i) {
+                let name = e.name().to_string();
+                m.entry(name.to_ascii_lowercase()).or_insert(name);
             }
         }
-    }
-    let Some(name) = found_name else {
+        m
+    });
+    let target_lower = target.to_ascii_lowercase();
+    let Some(name) = map.get(&target_lower).cloned() else {
         return Err(format!("EPUB entry not found: {}", target));
     };
     let bytes = read_zip_entry_bounded(archive, &name, max_bytes)?;
     Ok((name, bytes))
 }
 
-fn decode_xml_entities(input: &str) -> String {
+fn find_zip_entry_ci(
+    archive: &mut ZipArchive<File>,
+    target: &str,
+    max_bytes: usize,
+) -> Result<(String, Vec<u8>), String> {
+    let mut tmp = None;
+    find_zip_entry_ci_with_map(archive, &mut tmp, target, max_bytes)
+}
+
+fn decode_xml_entities(input: &str) -> Cow<'_, str> {
     if !input.contains('&') {
-        return input.to_string();
+        return Cow::Borrowed(input);
     }
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -233,7 +247,7 @@ fn decode_xml_entities(input: &str) -> String {
         rest = after;
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 fn parse_xml_attr(attrs: &str, name: &str) -> Option<String> {
@@ -298,6 +312,30 @@ fn parse_xml_attr(attrs: &str, name: &str) -> Option<String> {
     None
 }
 
+fn find_tag_gt(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut p = start + 1;
+    let mut quote: Option<u8> = None;
+    while p < bytes.len() {
+        let b = bytes[p];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    return Some(p);
+                }
+            }
+        }
+        p += 1;
+    }
+    None
+}
+
 /// Strips XML/HTML tags (and removes `<script>`, `<style>`, `<head>` blocks) to clean plain text.
 pub fn strip_markup_to_plain_text(xhtml: &str, max_bytes: usize) -> String {
     let mut out = String::with_capacity(xhtml.len().min(max_bytes) / 2);
@@ -306,8 +344,40 @@ pub fn strip_markup_to_plain_text(xhtml: &str, max_bytes: usize) -> String {
     let mut i = 0usize;
     let mut last_ws = true;
 
+    let push_text = |text: &str, out: &mut String, last_ws: &mut bool| {
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                if !*last_ws && out.len() < max_bytes {
+                    out.push(' ');
+                    *last_ws = true;
+                }
+            } else {
+                let ch_len = ch.len_utf8();
+                if out.len() + ch_len > max_bytes {
+                    break;
+                }
+                out.push(ch);
+                *last_ws = false;
+            }
+        }
+    };
+
     while i < bytes.len() && out.len() < max_bytes {
         if bytes[i] == b'<' {
+            // Preserve literal XML <![CDATA[...]]> text without entity double-decoding or tag stripping
+            if xhtml[i..].starts_with("<![CDATA[") {
+                let content_start = i + 9;
+                let (cdata, next_i) = match xhtml[content_start..].find("]]>") {
+                    Some(rel_end) => (
+                        &xhtml[content_start..content_start + rel_end],
+                        content_start + rel_end + 3,
+                    ),
+                    None => (&xhtml[content_start..], bytes.len()),
+                };
+                push_text(cdata, &mut out, &mut last_ws);
+                i = next_i;
+                continue;
+            }
             // Skip XML/HTML comments
             if lower[i..].starts_with("<!--") {
                 if let Some(end) = lower[i + 4..].find("-->") {
@@ -316,24 +386,32 @@ pub fn strip_markup_to_plain_text(xhtml: &str, max_bytes: usize) -> String {
                 }
                 break;
             }
-            // Skip <script>, <style>, <head> bodies
-            let skip_tag: Option<&str> = if lower[i..].starts_with("<script") {
+            // Skip <script>, <style>, <head> blocks (handling self-closing tags like <head/> or <script .../>)
+            let is_tag = |prefix: &str| {
+                lower[i..].starts_with(prefix)
+                    && bytes
+                        .get(i + prefix.len())
+                        .is_some_and(|b| matches!(b, b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/'))
+            };
+            let skip_tag: Option<&str> = if is_tag("<script") {
                 Some("</script")
-            } else if lower[i..].starts_with("<style") {
+            } else if is_tag("<style") {
                 Some("</style")
-            } else if lower[i..].starts_with("<head")
-                && matches!(
-                    bytes.get(i + 5),
-                    Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')
-                )
-            {
+            } else if is_tag("<head") {
                 Some("</head")
             } else {
                 None
             };
             if let Some(close_needle) = skip_tag {
-                if let Some(close_pos) = lower[i..].find(close_needle) {
-                    let after = i + close_pos;
+                let Some(open_gt) = find_tag_gt(bytes, i) else {
+                    break;
+                };
+                if xhtml[i + 1..open_gt].trim_end().ends_with('/') {
+                    i = open_gt + 1;
+                    continue;
+                }
+                if let Some(close_rel) = lower[open_gt + 1..].find(close_needle) {
+                    let after = open_gt + 1 + close_rel;
                     if let Some(gt) = lower[after..].find('>') {
                         i = after + gt + 1;
                         continue;
@@ -377,21 +455,7 @@ pub fn strip_markup_to_plain_text(xhtml: &str, max_bytes: usize) -> String {
 
         let next_lt = xhtml[i..].find('<').map(|p| i + p).unwrap_or(bytes.len());
         let decoded = decode_xml_entities(&xhtml[i..next_lt]);
-        for ch in decoded.chars() {
-            if ch.is_whitespace() {
-                if !last_ws && out.len() < max_bytes {
-                    out.push(' ');
-                    last_ws = true;
-                }
-            } else {
-                let ch_len = ch.len_utf8();
-                if out.len() + ch_len > max_bytes {
-                    break;
-                }
-                out.push(ch);
-                last_ws = false;
-            }
-        }
+        push_text(&decoded, &mut out, &mut last_ws);
         i = next_lt;
     }
 
@@ -418,6 +482,10 @@ fn extract_tag_text_first(xml: &str, tag_local_names: &[&str]) -> Option<String>
                 break;
             };
             let gt = after_name + gt_rel;
+            if lower[after_name..gt].trim_end().ends_with('/') {
+                search_from = gt + 1;
+                continue;
+            }
             let close_pat = format!("</{}", needle.to_ascii_lowercase());
             if let Some(close_rel) = lower[gt + 1..].find(&close_pat) {
                 let raw = &xml[gt + 1..gt + 1 + close_rel];
@@ -832,11 +900,218 @@ fn parse_opf_package(archive: &mut ZipArchive<File>) -> Result<EpubPackageInfo, 
     })
 }
 
+struct CachedEpubArchive {
+    doc_hash: String,
+    path: PathBuf,
+    file_len: u64,
+    mtime_ms: i64,
+    archive: ZipArchive<File>,
+    lower_names: Option<HashMap<String, String>>,
+}
+
+#[derive(Default)]
+struct EpubCacheState {
+    generation: u64,
+    entry: Option<CachedEpubArchive>,
+}
+
+static EPUB_ARCHIVE_CACHE: OnceLock<Mutex<EpubCacheState>> = OnceLock::new();
+
+fn epub_cache() -> &'static Mutex<EpubCacheState> {
+    EPUB_ARCHIVE_CACHE.get_or_init(|| Mutex::new(EpubCacheState::default()))
+}
+
+fn open_epub_file_shared(path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Allow concurrent deletion/renaming on Windows even while EPUB reads/indexing run
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x7)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path)
+    }
+}
+
+fn epub_file_stamp(path: &Path) -> Result<(u64, i64), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Failed to inspect EPUB: {}", e))?;
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    Ok((meta.len(), mtime_ms))
+}
+
+pub(crate) fn evict_epub_archive_cache(doc_hash: &str) {
+    let evicted = {
+        let mut guard = epub_cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.generation = guard.generation.wrapping_add(1);
+        if guard
+            .entry
+            .as_ref()
+            .map(|e| e.doc_hash == doc_hash)
+            .unwrap_or(false)
+        {
+            guard.entry.take()
+        } else {
+            None
+        }
+    };
+    drop(evicted);
+}
+
+#[allow(dead_code)]
+pub(crate) fn clear_epub_archive_cache() {
+    let evicted = {
+        let mut guard = epub_cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.entry.take()
+    };
+    drop(evicted);
+}
+
+fn with_cached_epub_archive_with_map<T, F>(
+    doc_hash: &str,
+    path: &Path,
+    op: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&mut ZipArchive<File>, &mut Option<HashMap<String, String>>) -> Result<T, String>,
+{
+    let (file_len, mtime_ms) = epub_file_stamp(path)?;
+    let (observed_gen, taken, stale) = {
+        let mut guard = epub_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let observed_gen = guard.generation;
+        let matches = guard
+            .entry
+            .as_ref()
+            .map(|e| {
+                e.doc_hash == doc_hash
+                    && e.path == path
+                    && e.file_len == file_len
+                    && e.mtime_ms == mtime_ms
+            })
+            .unwrap_or(false);
+        if matches {
+            (observed_gen, guard.entry.take(), None)
+        } else {
+            (observed_gen, None, guard.entry.take())
+        }
+    };
+    drop(stale);
+
+    let (mut archive, mut lower_names) = match taken {
+        Some(cached) => (cached.archive, cached.lower_names),
+        None => {
+            let file =
+                open_epub_file_shared(path).map_err(|e| format!("Failed opening EPUB: {}", e))?;
+            (
+                ZipArchive::new(file).map_err(|e| format!("Invalid EPUB ZIP archive: {}", e))?,
+                None,
+            )
+        }
+    };
+
+    let res = op(&mut archive, &mut lower_names);
+    if res.is_ok() {
+        let discarded = {
+            let mut guard = epub_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if guard.entry.is_none() && guard.generation == observed_gen {
+                guard.entry = Some(CachedEpubArchive {
+                    doc_hash: doc_hash.to_string(),
+                    path: path.to_path_buf(),
+                    file_len,
+                    mtime_ms,
+                    archive,
+                    lower_names,
+                });
+                None
+            } else {
+                Some(archive)
+            }
+        };
+        drop(discarded);
+    }
+    res
+}
+
+fn with_cached_epub_archive<T, F>(doc_hash: &str, path: &Path, op: F) -> Result<T, String>
+where
+    F: FnOnce(&mut ZipArchive<File>) -> Result<T, String>,
+{
+    with_cached_epub_archive_with_map(doc_hash, path, |archive, _| op(archive))
+}
+
 pub fn inspect_epub_file(path: &Path) -> Result<EpubPackageInfo, String> {
-    let file = File::open(path).map_err(|e| format!("Failed opening EPUB: {}", e))?;
+    let file = open_epub_file_shared(path).map_err(|e| format!("Failed opening EPUB: {}", e))?;
     let mut archive =
         ZipArchive::new(file).map_err(|e| format!("Invalid EPUB ZIP archive: {}", e))?;
     parse_opf_package(&mut archive)
+}
+
+pub fn read_epub_entry_from_file(path: &Path, entry_path: &str) -> Result<Vec<u8>, String> {
+    if !is_safe_epub_entry_path(entry_path) {
+        return Err("Unsafe EPUB entry path rejected".to_string());
+    }
+    let file = open_epub_file_shared(path).map_err(|e| format!("Failed opening EPUB: {}", e))?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|e| format!("Invalid EPUB ZIP archive: {}", e))?;
+    let (_, data) = find_zip_entry_ci(&mut archive, entry_path, MAX_READ_ENTRY_BYTES)?;
+    Ok(data)
+}
+
+pub fn index_epub_file_search(
+    path: &Path,
+    db_path: &Path,
+    doc_hash: &str,
+    searchable_title: &str,
+) -> Result<usize, String> {
+    validate_doc_hash(doc_hash)?;
+    let file = open_epub_file_shared(path).map_err(|e| format!("Failed opening EPUB: {}", e))?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|e| format!("Invalid EPUB ZIP archive: {}", e))?;
+    let pkg = parse_opf_package(&mut archive)?;
+
+    let mut search_conn = SearchIndexConn::open(db_path)?;
+    let mut lower_map = None;
+    let mut batch = Vec::with_capacity(25);
+    let mut first_flush = true;
+    let mut indexed = 0usize;
+
+    for (idx, item) in pkg.spine.iter().enumerate() {
+        let Ok((_, raw)) =
+            find_zip_entry_ci_with_map(&mut archive, &mut lower_map, &item.href, MAX_XML_ENTRY_BYTES)
+        else {
+            continue;
+        };
+        let xhtml = String::from_utf8_lossy(&raw);
+        let body = strip_markup_to_plain_text(&xhtml, MAX_CHAPTER_TEXT_BYTES);
+        if body.is_empty() {
+            continue;
+        }
+        batch.push(PageTextInput {
+            page_num: idx + 1,
+            body,
+        });
+        indexed += 1;
+        if batch.len() >= 25 {
+            let flush = std::mem::replace(&mut batch, Vec::with_capacity(25));
+            search_conn.index_pages(doc_hash, searchable_title, flush, first_flush)?;
+            first_flush = false;
+        }
+    }
+    if !batch.is_empty() {
+        search_conn.index_pages(doc_hash, searchable_title, batch, first_flush)?;
+    } else if first_flush {
+        search_conn.delete_doc(doc_hash)?;
+    }
+    Ok(indexed)
 }
 
 #[tauri::command]
@@ -845,12 +1120,14 @@ pub async fn epub_inspect_package(
     doc_hash: String,
 ) -> Result<EpubPackageInfo, String> {
     validate_doc_hash(&doc_hash)?;
-    let Some((path, _)) = resolve_pdf_source_path(&app, &doc_hash)? else {
-        return Err("EPUB file not found on disk".to_string());
-    };
-    tauri::async_runtime::spawn_blocking(move || inspect_epub_file(&path))
-        .await
-        .map_err(|e| format!("EPUB inspect task failed: {}", e))?
+    tauri::async_runtime::spawn_blocking(move || -> Result<EpubPackageInfo, String> {
+        let Some((path, _)) = resolve_pdf_source_path(&app, &doc_hash)? else {
+            return Err("EPUB file not found on disk".to_string());
+        };
+        with_cached_epub_archive(&doc_hash, &path, parse_opf_package)
+    })
+    .await
+    .map_err(|e| format!("EPUB inspect task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -863,19 +1140,30 @@ pub async fn epub_read_entry(
     if !is_safe_epub_entry_path(&entry_path) {
         return Err("Unsafe EPUB entry path rejected".to_string());
     }
-    let Some((path, _)) = resolve_pdf_source_path(&app, &doc_hash)? else {
-        return Err("EPUB file not found on disk".to_string());
-    };
     let bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        let file = File::open(&path).map_err(|e| format!("Failed opening EPUB: {}", e))?;
-        let mut archive =
-            ZipArchive::new(file).map_err(|e| format!("Invalid EPUB ZIP archive: {}", e))?;
-        let (_, data) = find_zip_entry_ci(&mut archive, &entry_path, MAX_READ_ENTRY_BYTES)?;
-        Ok(data)
+        let Some((path, _)) = resolve_pdf_source_path(&app, &doc_hash)? else {
+            return Err("EPUB file not found on disk".to_string());
+        };
+        with_cached_epub_archive_with_map(&doc_hash, &path, |archive, lower_map| {
+            let (_, data) = find_zip_entry_ci_with_map(
+                archive,
+                lower_map,
+                &entry_path,
+                MAX_READ_ENTRY_BYTES,
+            )?;
+            Ok(data)
+        })
     })
     .await
     .map_err(|e| format!("EPUB read task failed: {}", e))??;
     Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub fn epub_evict_cache(doc_hash: String) -> Result<(), String> {
+    validate_doc_hash(&doc_hash)?;
+    evict_epub_archive_cache(&doc_hash);
+    Ok(())
 }
 
 #[tauri::command]
@@ -885,45 +1173,12 @@ pub async fn epub_index_search(
     searchable_title: String,
 ) -> Result<usize, String> {
     validate_doc_hash(&doc_hash)?;
-    let Some((path, _)) = resolve_pdf_source_path(&app, &doc_hash)? else {
-        return Err("EPUB file not found on disk".to_string());
-    };
-    let db_path = crate::search_db_path(&app)?;
     tauri::async_runtime::spawn_blocking(move || -> Result<usize, String> {
-        let file = File::open(&path).map_err(|e| format!("Failed opening EPUB: {}", e))?;
-        let mut archive =
-            ZipArchive::new(file).map_err(|e| format!("Invalid EPUB ZIP archive: {}", e))?;
-        let pkg = parse_opf_package(&mut archive)?;
-
-        let mut batch = Vec::with_capacity(25);
-        let mut first_flush = true;
-        let mut indexed = 0usize;
-
-        for (idx, item) in pkg.spine.iter().enumerate() {
-            let Ok((_, raw)) = find_zip_entry_ci(&mut archive, &item.href, MAX_XML_ENTRY_BYTES)
-            else {
-                continue;
-            };
-            let xhtml = String::from_utf8_lossy(&raw);
-            let body = strip_markup_to_plain_text(&xhtml, MAX_CHAPTER_TEXT_BYTES);
-            if body.is_empty() {
-                continue;
-            }
-            batch.push(PageTextInput {
-                page_num: idx + 1,
-                body,
-            });
-            indexed += 1;
-            if batch.len() >= 25 {
-                let flush = std::mem::replace(&mut batch, Vec::with_capacity(25));
-                index_pages(&db_path, &doc_hash, &searchable_title, flush, first_flush)?;
-                first_flush = false;
-            }
-        }
-        if !batch.is_empty() {
-            index_pages(&db_path, &doc_hash, &searchable_title, batch, first_flush)?;
-        }
-        Ok(indexed)
+        let Some((path, _)) = resolve_pdf_source_path(&app, &doc_hash)? else {
+            return Err("EPUB file not found on disk".to_string());
+        };
+        let db_path = crate::search_db_path(&app)?;
+        index_epub_file_search(&path, &db_path, &doc_hash, &searchable_title)
     })
     .await
     .map_err(|e| format!("EPUB indexing task failed: {}", e))?
@@ -1016,5 +1271,65 @@ mod tests {
         assert!(resolve_relative_zip_path("OEBPS/text", "../../../../etc/passwd").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_epub_archive_reuses_invalidates_and_evicts_before_delete() {
+        let dir = std::env::temp_dir().join(format!(
+            "folio_epub_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p = dir.join("cached.epub");
+        std::fs::write(&p, build_sample_epub(true)).unwrap();
+        let hash = "cache_test_epub_01";
+
+        clear_epub_archive_cache();
+        let pkg = with_cached_epub_archive(hash, &p, parse_opf_package).unwrap();
+        assert_eq!(pkg.title, "Calm Design");
+
+        {
+            let guard = epub_cache().lock().unwrap();
+            let entry = guard.entry.as_ref().expect("cache populated");
+            assert_eq!(entry.doc_hash, hash);
+        }
+
+        // Subsequent entry read reuses the cached archive cleanly
+        let cover = with_cached_epub_archive(hash, &p, |archive| {
+            let (_, bytes) = find_zip_entry_ci(archive, "OEBPS/images/cover.png", 1024)?;
+            Ok(bytes)
+        })
+        .unwrap();
+        assert!(cover.starts_with(b"\x89PNG"));
+
+        // Rewriting the file invalidates by length/mtime
+        std::fs::write(&p, build_sample_epub(false)).unwrap();
+        let pkg2 = with_cached_epub_archive(hash, &p, parse_opf_package).unwrap();
+        assert_eq!(pkg2.title, "Old Classic");
+
+        // Eviction drops the handle so file deletion succeeds immediately (even on Windows)
+        evict_epub_archive_cache(hash);
+        {
+            let guard = epub_cache().lock().unwrap();
+            assert!(guard.entry.is_none());
+        }
+        std::fs::remove_file(&p).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_markup_handles_self_closing_head_script_style_and_cdata() {
+        let html = r#"<html><head/><script src="helper.js"/><style media="print"/><header>Top</header><p><![CDATA[Euler & Gauss <1> &amp;]]></p></html>"#;
+        let plain = strip_markup_to_plain_text(html, 2048);
+        assert_eq!(plain, "Top Euler & Gauss <1> &amp;");
+
+        let opf = r#"<package><metadata><dc:title/><dc:title><![CDATA[Calculus & Analysis <Vol. 1>]]></dc:title></metadata></package>"#;
+        assert_eq!(
+            extract_tag_text_first(opf, &["dc:title", "title"]).as_deref(),
+            Some("Calculus & Analysis <Vol. 1>")
+        );
     }
 }

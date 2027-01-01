@@ -4,6 +4,8 @@ import { buildZipArchive, parseZipArchive } from '@/lib/zipBuilder';
 import {
   isSafeDocHash,
   isSafeRestoredAssetUrl,
+  sanitizeCollectionName,
+  sanitizeRestoredDocMeta,
   sanitizeRestoredPreferences,
 } from '@/lib/workspaceBackup';
 import { DEFAULT_PREFERENCES } from '@/lib/themes';
@@ -115,5 +117,57 @@ describe('ZIP parser & workspace archive security', () => {
     expect(isSafeRestoredAssetUrl('https://attacker.example/track.png')).toBe(false);
     expect(isSafeRestoredAssetUrl('data:text/html;base64,PHNjcmlwdD4=')).toBe(false);
     expect(isSafeRestoredAssetUrl('javascript:alert(1)')).toBe(false);
+  });
+
+  test('strictly allowlists and clamps restored document metadata and collections', () => {
+    const rawEvil = JSON.parse(
+      '{"docHash":"doc_safe_1","format":"html","author":"\\u0007Ada","title":"  \\u0000Book  ","fileName":"../../evil/\\u0001book.pdf","collection":"All","pageCount":-5,"aspectRatio":99,"fileSize":-1,"lastOpenedAt":"9999999999999","addedAt":null,"sortOrder":99999999,"currentPage":42,"progress":5,"thumbnailDataUrl":"https://evil.com/x.png","isSample":true,"quarantined":"yes","extraProp":"leak"}'
+    );
+    const clean = sanitizeRestoredDocMeta(rawEvil)!;
+    expect(clean).not.toBeNull();
+    expect(clean.format).toBeUndefined();
+    expect(clean.author).toBe('Ada');
+    expect(clean.title).toBe('Book');
+    expect(clean.fileName).toBe('....evilbook.pdf');
+    expect(clean.fileName.includes('/') || clean.fileName.includes('\\')).toBe(false);
+    expect(clean.collection).toBe('');
+    expect(clean.pageCount).toBe(0);
+    expect(clean.aspectRatio).toBe(10);
+    expect(clean.fileSize).toBe(0);
+    expect(clean.lastOpenedAt).toBe(0);
+    expect(clean.addedAt).toBe(0);
+    expect(clean.sortOrder).toBe(1_000_000);
+    expect(clean.currentPage).toBe(1);
+    expect(clean.progress).toBe(1);
+    expect(clean.thumbnailDataUrl).toBeUndefined();
+    expect(clean.isSample).toBe(true);
+    expect(clean.quarantined).toBeUndefined();
+    expect((clean as unknown as Record<string, unknown>).extraProp).toBeUndefined();
+
+    // Preserves pageCount === 0 for quarantined docs and valid epub format
+    const quarantined = sanitizeRestoredDocMeta({
+      docHash: 'q_doc_2',
+      format: 'epub',
+      title: 'Quarantined',
+      fileName: 'bad.epub',
+      collection: '  Lectures\x00 ',
+      pageCount: 0,
+      aspectRatio: 0.01,
+      fileSize: 1024,
+      lastOpenedAt: 1700000000,
+      addedAt: 1700000000,
+      currentPage: 1,
+      progress: 0,
+      quarantined: true,
+    })!;
+    expect(quarantined.pageCount).toBe(0);
+    expect(quarantined.aspectRatio).toBe(0.1);
+    expect(quarantined.collection).toBe('Lectures');
+    expect(quarantined.format).toBe('epub');
+    expect(quarantined.quarantined).toBe(true);
+
+    expect(sanitizeRestoredDocMeta({ docHash: '../bad' })).toBeNull();
+    expect(sanitizeCollectionName('all')).toBe('');
+    expect(sanitizeCollectionName('  Research\x07  ')).toBe('Research');
   });
 });

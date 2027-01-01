@@ -98,8 +98,7 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
   const canUndo = useFolioStore((s) => s.canUndo());
   const canRedo = useFolioStore((s) => s.canRedo());
   const insertScratchPage = useFolioStore((s) => s.insertScratchPage);
-  const sidecars = useFolioStore((s) => s.sidecars);
-  const library = useFolioStore((s) => s.library);
+  const sidecar = useFolioStore((s) => s.sidecars[docHash]);
   const preferences = useFolioStore((s) => s.preferences);
   const addHighlight = useFolioStore((s) => s.addHighlight);
   const addNoteBox = useFolioStore((s) => s.addNoteBox);
@@ -153,8 +152,6 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
 
   if (!menu) return null;
 
-  const sidecar = sidecars[docHash];
-  const meta = library.find((d) => d.docHash === docHash);
   const left = Math.min(menu.x, Math.max(8, window.innerWidth - 236));
   const top = Math.min(menu.y, Math.max(8, window.innerHeight - 360));
 
@@ -581,14 +578,17 @@ export const CanvasContextMenu: React.FC<CanvasContextMenuProps> = ({
                   .then(async (res) => {
                     await saveOcrPage(docHash, pageNum, res.spans, res.plainText);
                     if (res.plainText.trim()) {
+                      const docMeta = useFolioStore
+                        .getState()
+                        .library.find((d) => d.docHash === docHash);
                       await saveSearchPages(
                         docHash,
-                        meta?.title || 'Document',
+                        docMeta?.title || 'Document',
                         [
                           {
                             docHash,
-                            title: meta?.title || 'Document',
-                            collection: meta?.collection || 'All',
+                            title: docMeta?.title || 'Document',
+                            collection: docMeta?.collection || 'All',
                             pageNum,
                             body: res.plainText,
                           },

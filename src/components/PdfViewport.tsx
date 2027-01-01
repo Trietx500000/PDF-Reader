@@ -120,8 +120,9 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     const immediate = pdfEngine.getPreloadedPageAspects?.(docHash) ?? null;
     setPreloadedPdfAspects(immediate);
     if (!immediate) {
+      const isSafeMode = Boolean(useFolioStore.getState().safeModeDocs[docHash]);
       void pdfEngine
-        .loadDocument(docHash)
+        .loadDocument(docHash, undefined, undefined, isSafeMode ? { safeMode: true } : undefined)
         .then(() => {
           if (!cancelled) {
             setPreloadedPdfAspects(pdfEngine.getPreloadedPageAspects?.(docHash) ?? null);
@@ -386,7 +387,12 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
       );
       lastScrollTop.current = top;
       setScrollTop(top);
+      suppressScrollSyncRef.current = true;
+      if (suppressRafRef.current) cancelAnimationFrame(suppressRafRef.current);
       el.scrollTo({ top, behavior: 'auto' });
+      suppressRafRef.current = requestAnimationFrame(() => {
+        suppressScrollSyncRef.current = false;
+      });
     }
     const t = setTimeout(() => setPendingSearchJump(null), 4200);
     return () => clearTimeout(t);
@@ -419,7 +425,16 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
       );
       lastScrollTop.current = top;
       setScrollTop(top);
+      if (behavior === 'auto') {
+        suppressScrollSyncRef.current = true;
+        if (suppressRafRef.current) cancelAnimationFrame(suppressRafRef.current);
+      }
       el.scrollTo({ top, behavior });
+      if (behavior === 'auto') {
+        suppressRafRef.current = requestAnimationFrame(() => {
+          suppressScrollSyncRef.current = false;
+        });
+      }
     };
     return () => {
       scrollToPageRef.current = null;
@@ -732,9 +747,16 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
       zoomCommitTimerRef.current = setTimeout(commitZoomGesture, 110);
     };
 
+    const preventSafariGesture = (e: Event) => {
+      e.preventDefault();
+    };
     root.addEventListener('wheel', onWheel, { passive: false });
+    root.addEventListener('gesturestart', preventSafariGesture, { passive: false });
+    root.addEventListener('gesturechange', preventSafariGesture, { passive: false });
     return () => {
       root.removeEventListener('wheel', onWheel);
+      root.removeEventListener('gesturestart', preventSafariGesture);
+      root.removeEventListener('gesturechange', preventSafariGesture);
       if (zoomCommitTimerRef.current) {
         clearTimeout(zoomCommitTimerRef.current);
         zoomCommitTimerRef.current = null;

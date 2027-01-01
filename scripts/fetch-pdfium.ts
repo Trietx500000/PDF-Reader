@@ -47,11 +47,19 @@ const PLATFORM_SPECS: Record<PdfiumPlatform, PlatformSpec> = {
       'libpdfium.so'
     ),
   },
+  // NOTE: darwin-arm64 / darwin-x64 (pdfium-mac-arm64.tgz / pdfium-mac-x64.tgz -> lib/libpdfium.dylib)
+  // are intentionally omitted here until verified chromium/8179 SHA-256 checksums for both the archive
+  // and extracted libpdfium.dylib are fetched and pinned. Never add unverified placeholder checksums.
 };
 
 function detectHostPlatform(): PdfiumPlatform {
   if (process.platform === 'win32' && process.arch === 'x64') return 'win-x64';
   if (process.platform === 'linux' && process.arch === 'x64') return 'linux-x64';
+  if (process.platform === 'darwin') {
+    throw new Error(
+      `macOS (${process.arch}) PDFium auto-fetch is disabled until verified chromium/8179 SHA-256 checksums are pinned in scripts/fetch-pdfium.ts; build without --features pdfium for PDF.js fallback or supply a verified libpdfium.dylib manually.`
+    );
+  }
   throw new Error(
     `Unsupported host platform (${process.platform}/${process.arch}). Pass --platform win-x64|linux-x64|android-arm64.`
   );

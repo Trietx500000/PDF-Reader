@@ -254,4 +254,60 @@ describe('Deep PDF security scanner', () => {
       )
     ).toBe(true);
   });
+
+  test('catches non-Flate, chained, indirect, and uncompressed /ObjStm streams in sync and async scans', async () => {
+    const enc = new TextEncoder();
+
+    const ascii85ObjStm = enc.encode(
+      '%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /Filter /ASCII85Decode /N 1 /First 5 /Length 8 >>\nstream\n<~@:E^~>\nendstream\nendobj\n%%EOF\n'
+    );
+    expect(scanPdfBytesSecurity(ascii85ObjStm).riskLevel).toBe('high');
+    expect(
+      scanPdfBytesSecurity(ascii85ObjStm).findings.some((f) => f.code === 'objstm_overflow')
+    ).toBe(true);
+
+    const chainedObjStm = enc.encode(
+      '%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /Filter [/FlateDecode /ASCII85Decode] /Length 4 >>\nstream\ntest\nendstream\nendobj\n%%EOF\n'
+    );
+    expect(scanPdfBytesSecurity(chainedObjStm).riskLevel).toBe('high');
+
+    const dupFlateObjStm = enc.encode(
+      '%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /Filter [/FlateDecode /FlateDecode] /Length 4 >>\nstream\ntest\nendstream\nendobj\n%%EOF\n'
+    );
+    expect(scanPdfBytesSecurity(dupFlateObjStm).riskLevel).toBe('high');
+
+    const indirectFilter = enc.encode(
+      '%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /Filter 12 0 R /DecodeParms << /Filter /FlateDecode >> /Length 4 >>\nstream\ntest\nendstream\nendobj\n%%EOF\n'
+    );
+    expect(
+      scanPdfBytesSecurity(indirectFilter).findings.some((f) => f.code === 'objstm_overflow')
+    ).toBe(true);
+
+    const uncompEvil = enc.encode(
+      '%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /N 1 /First 5 /Length 26 >>\nstream\n10 0 << /S /JS /JS (1) >>\nendstream\nendobj\n%%EOF\n'
+    );
+    const uncompEvilReport = scanPdfBytesSecurity(uncompEvil);
+    expect(uncompEvilReport.riskLevel).toBe('high');
+    expect(uncompEvilReport.findings.some((f) => f.code === 'javascript')).toBe(true);
+
+    const uncompClean = enc.encode(
+      '%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /N 1 /First 5 /Length 20 >>\nstream\n10 0 << /Type /Font >>\nendstream\nendobj\n%%EOF\n'
+    );
+    expect(scanPdfBytesSecurity(uncompClean).riskLevel).toBe('safe');
+
+    // Async scan inflates /FlateDecode /ObjStm and catches hidden /JS
+    const zObjStm = deflateSync(enc.encode('10 0 << /S /JS /JS (alert(1)) >>'));
+    const head = enc.encode(
+      `%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /Filter /FlateDecode /Length ${zObjStm.length} >>\nstream\n`
+    );
+    const tail = enc.encode('\nendstream\nendobj\n%%EOF\n');
+    const flateObjStm = new Uint8Array(head.length + zObjStm.length + tail.length);
+    flateObjStm.set(head, 0);
+    flateObjStm.set(zObjStm, head.length);
+    flateObjStm.set(tail, head.length + zObjStm.length);
+
+    const asyncReport = await scanPdfBytesSecurityAsync(flateObjStm);
+    expect(asyncReport.riskLevel).toBe('high');
+    expect(asyncReport.findings.some((f) => f.code === 'javascript')).toBe(true);
+  });
 });
