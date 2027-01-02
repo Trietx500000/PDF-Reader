@@ -51,7 +51,7 @@ export const PdfSecurityBanner: React.FC<PdfSecurityBannerProps> = ({ docHash })
         color: 'var(--text-ink)',
       }}
     >
-      <div className="px-4 py-2 flex flex-wrap items-center justify-between gap-2">
+      <div className="px-3 sm:px-4 py-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <ShieldAlert size={15} className="shrink-0" style={{ color: accentColor }} />
           <span className="font-semibold shrink-0" style={{ color: accentColor }}>

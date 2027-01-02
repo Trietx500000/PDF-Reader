@@ -217,11 +217,43 @@ export async function awaitPendingStorageWrites(): Promise<void> {
   }
 }
 
+const DISK_INGEST_CHUNK_BYTES = 1024 * 1024;
+
+async function writeBytesToTauriDiskStore(bytes: Uint8Array): Promise<void> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  const totalBytes = bytes.byteLength;
+  const sessionId = await invoke<string>('begin_pdf_ingest', { totalBytes });
+  try {
+    for (let off = 0; off < totalBytes; off += DISK_INGEST_CHUNK_BYTES) {
+      const slice = bytes.subarray(off, Math.min(totalBytes, off + DISK_INGEST_CHUNK_BYTES));
+      await invoke('append_pdf_ingest_chunk', slice, {
+        headers: { 'x-ingest-session': sessionId },
+      });
+    }
+    await invoke('finish_pdf_ingest', { sessionId });
+  } catch (err) {
+    void invoke('abort_pdf_ingest', { sessionId }).catch(() => {});
+    throw err;
+  }
+}
+
 export async function saveDocumentBinary(docHash: string, bytes: Uint8Array): Promise<void> {
   const prev = pendingBinaryWrites.get(docHash) ?? Promise.resolve();
   const writePromise = prev
     .catch(() => {})
-    .then(() => idbSet(STORE_DOCS, docHash, bytes))
+    .then(async () => {
+      if (isTauriRuntime()) {
+        const existingLen = await getDiskPdfLength(docHash).catch(() => null);
+        if (existingLen && existingLen > 0) return;
+        try {
+          await writeBytesToTauriDiskStore(bytes);
+          return;
+        } catch {
+          // Fall back to IndexedDB if native disk store is temporarily unavailable
+        }
+      }
+      await idbSet(STORE_DOCS, docHash, bytes);
+    })
     .finally(() => {
       if (pendingBinaryWrites.get(docHash) === writePromise) {
         pendingBinaryWrites.delete(docHash);
@@ -281,6 +313,10 @@ export async function loadDocumentBinary(docHash: string): Promise<Uint8Array | 
   }
 
   const res = await idbGet<Uint8Array>(STORE_DOCS, docHash);
+  if (res && res.byteLength > 0 && isTauriRuntime()) {
+    // Auto-promote legacy IndexedDB-only entries to Rust disk store for PDFium/EPUB access
+    void writeBytesToTauriDiskStore(res).catch(() => {});
+  }
   return res ?? null;
 }
 

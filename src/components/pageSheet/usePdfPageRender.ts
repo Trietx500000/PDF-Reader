@@ -1,6 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { PageEntry } from '@/types/folio';
-import { pdfEngine, type TextLayerSpan } from '@/lib/pdfEngine';
+import {
+  isForcedPdfJsForDocument,
+  pdfEngine,
+  switchDocumentToPdfJs,
+  type TextLayerSpan,
+} from '@/lib/pdfEngine';
 import {
   computeVisibleTileRect,
   shouldUseTiledRender,
@@ -8,7 +13,7 @@ import {
 } from '@/lib/pdfVirtualLayout';
 import type { computePageFilterStyle } from '@/lib/themes';
 import { ocrSpansToTextLayerSpans } from '@/lib/ocrModels';
-import { loadOcrPage } from '@/lib/storage';
+import { isTauriRuntime, loadOcrPage } from '@/lib/storage';
 
 export interface UsePdfPageRenderArgs {
   docHash: string;
@@ -59,6 +64,7 @@ export function usePdfPageRender({
 }: UsePdfPageRenderArgs) {
   const renderedIdentityRef = useRef<string>('');
   const lastTileKeyRef = useRef<string>('');
+  const nativeFallbackTriedRef = useRef<string | null>(null);
 
   const [aspectRatio, setAspectRatio] = useState<number>(
     entry.insertedPage?.aspectRatio ?? preloadedAspect ?? defaultAspectRatio ?? 0.77
@@ -115,6 +121,17 @@ export function usePdfPageRender({
     const pdfPageNum = entryPdfPageIndex + 1;
     const handlePdfError = (err: unknown) => {
       if (cancelled) return;
+      if (
+        isTauriRuntime() &&
+        !isForcedPdfJsForDocument(docHash) &&
+        nativeFallbackTriedRef.current !== docHash
+      ) {
+        nativeFallbackTriedRef.current = docHash;
+        switchDocumentToPdfJs(docHash);
+        setLoadError(null);
+        setGpuRestoreNonce((n) => n + 1);
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       setLoadError(msg || 'Unable to load PDF page.');
     };
@@ -279,6 +296,7 @@ export function usePdfPageRender({
     shouldRenderFull,
     needsTextLayer,
     searchHighlightQuery,
+    gpuRestoreNonce,
   ]);
 
   // Release GPU textures when app is hidden/minimized and repaint on restore

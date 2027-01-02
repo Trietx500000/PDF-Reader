@@ -38,7 +38,7 @@ export const DeskHeader: React.FC<DeskHeaderProps> = ({
     >
       <div
         {...dragProps}
-        className="w-full max-w-6xl mx-auto px-5 sm:px-10 min-h-13 flex items-center justify-between gap-3"
+        className="w-full max-w-6xl mx-auto px-4 sm:px-10 min-h-13 flex items-center justify-between gap-2 sm:gap-3"
       >
         <div className="flex items-center gap-2.5" {...dragProps}>
           <div

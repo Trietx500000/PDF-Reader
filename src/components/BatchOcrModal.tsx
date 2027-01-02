@@ -208,7 +208,7 @@ export const BatchOcrModal: React.FC<BatchOcrModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label="Scan Book Text OCR"
-        className="w-full max-w-xl max-h-[88vh] flex flex-col folio-radius-ui border folio-tray-shadow overflow-hidden"
+        className="w-full max-w-xl max-h-[88dvh] flex flex-col folio-radius-ui border folio-tray-shadow overflow-hidden"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',
@@ -217,7 +217,7 @@ export const BatchOcrModal: React.FC<BatchOcrModalProps> = ({
         onClick={(e) => e.stopPropagation()}
       >
         <div
-          className="px-5 py-4 border-b flex items-center justify-between"
+          className="px-4 sm:px-5 py-4 border-b flex items-center justify-between shrink-0"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center gap-2 min-w-0">
@@ -243,7 +243,7 @@ export const BatchOcrModal: React.FC<BatchOcrModalProps> = ({
           </button>
         </div>
 
-        <div className="p-5 space-y-4">
+        <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-5 space-y-4">
           {/* Active Model Banner */}
           <div
             className="rounded-xl border px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs"
@@ -416,7 +416,7 @@ export const BatchOcrModal: React.FC<BatchOcrModalProps> = ({
         </div>
 
         <div
-          className="px-5 py-3.5 border-t flex items-center justify-end gap-2"
+          className="px-4 sm:px-5 py-3.5 border-t flex items-center justify-end gap-2 shrink-0"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <button

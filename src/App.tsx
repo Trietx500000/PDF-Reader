@@ -506,10 +506,12 @@ export function App() {
         <div
           role="status"
           aria-live="polite"
-          className={`fixed top-14 left-1/2 -translate-x-1/2 z-[70] px-3.5 py-2 text-[13px] font-medium border folio-tray-shadow folio-radius-ui flex items-center gap-3 ${
+          className={`fixed left-1/2 -translate-x-1/2 z-[70] px-3.5 py-2 text-[13px] font-medium border folio-tray-shadow folio-radius-ui flex items-center gap-3 w-max ${
             toast.action ? 'pointer-events-auto' : 'pointer-events-none'
           }`}
           style={{
+            top: 'calc(54px + var(--safe-top))',
+            maxWidth: 'calc(100vw - 24px)',
             backgroundColor: 'var(--bg-surface)',
             borderColor: 'var(--border-subtle)',
             color: 'var(--text-ink)',

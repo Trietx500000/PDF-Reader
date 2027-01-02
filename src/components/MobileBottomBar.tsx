@@ -56,7 +56,11 @@ export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({ isEpub = false
   const undo = useFolioStore((s) => s.undo);
   const redo = useFolioStore((s) => s.redo);
   const canUndo = useFolioStore((s) => s.canUndo());
+  const bookZenMode = useFolioStore((s) => s.bookZenMode);
+  const hudVisible = useFolioStore((s) => s.hudVisible);
   const canRedo = useFolioStore((s) => s.canRedo());
+
+  if (bookZenMode && !hudVisible) return null;
 
   const showMobileTextBar =
     mode === 'edit' && (editTool === 'text' || Boolean(selectedTextBox));
@@ -85,7 +89,7 @@ export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({ isEpub = false
       aria-label={label}
       aria-pressed={opts?.disabled ? undefined : active}
       onClick={onClick}
-      className="folio-tactile-btn folio-hover relative min-w-[38px] h-9 px-2 flex items-center justify-center folio-radius-control shrink-0 disabled:opacity-25 cursor-pointer"
+      className="folio-tactile-btn folio-hover relative min-w-[31px] sm:min-w-[36px] h-9 px-1 sm:px-2 flex items-center justify-center folio-radius-control shrink-0 disabled:opacity-25 cursor-pointer"
       style={{
         backgroundColor: active
           ? 'color-mix(in srgb, var(--accent) 14%, var(--bg-paper))'
@@ -142,7 +146,7 @@ export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({ isEpub = false
       )}
 
       {/* Single Compact Unified Mobile Dock */}
-      <div className="h-12 px-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+      <div className="h-12 px-1.5 flex items-center gap-1 overflow-x-auto no-scrollbar">
         {isEpub ? (
           <div className="flex items-center justify-between w-full gap-1">
             <div className="flex items-center gap-1">
@@ -218,7 +222,7 @@ export const MobileBottomBar: React.FC<MobileBottomBarProps> = ({ isEpub = false
                     role="tab"
                     aria-selected={active}
                     onClick={() => setMode(m.id)}
-                    className="h-8 px-2.5 text-xs font-medium folio-radius-pill cursor-pointer whitespace-nowrap"
+                    className="h-8 px-2 text-xs font-medium folio-radius-pill cursor-pointer whitespace-nowrap"
                     style={{
                       backgroundColor: active ? 'var(--bg-paper)' : 'transparent',
                       color: active ? 'var(--text-ink)' : 'var(--text-muted)',

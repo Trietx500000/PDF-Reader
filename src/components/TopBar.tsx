@@ -4,9 +4,11 @@ import {
   Bookmark,
   Camera,
   Download,
+  Minus,
   MoreHorizontal,
   NotebookPen,
   PanelLeft,
+  Plus,
   ScanText,
   Search,
   Settings,
@@ -106,6 +108,11 @@ export const TopBar: React.FC<TopBarProps> = ({
   const showToast = useFolioStore((s) => s.showToast);
   const preferences = useFolioStore((s) => s.preferences);
   const toggleBookmark = useFolioStore((s) => s.toggleBookmark);
+  const adjustZoom = useFolioStore((s) => s.adjustZoom);
+  const setZoom = useFolioStore((s) => s.setZoom);
+  const currentZoom = useFolioStore((s) =>
+    s.activeDocHash ? s.sidecars[s.activeDocHash]?.zoom ?? 1 : 1
+  );
 
   const { isDesktopTauri } = usePlatform();
   const dragProps = isDesktopTauri ? { 'data-tauri-drag-region': true } : {};
@@ -235,7 +242,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
 
           {openTabs.length > 1 && (
-            <div className="hidden md:flex items-center gap-0.5 ml-1 max-w-[360px] overflow-x-auto no-scrollbar">
+            <div className="hidden lg:flex items-center gap-0.5 ml-1 max-w-[260px] xl:max-w-[360px] overflow-x-auto no-scrollbar">
               {openTabs.map((hash) => (
                 <TopBarTabItem
                   key={hash}
@@ -301,7 +308,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 setPageInput(String(currentPage));
                 setEditingPage(true);
               }}
-              className="folio-hover px-2 py-0.5 text-xs tabular-nums folio-radius-pill cursor-pointer transition-colors"
+              className="folio-hover px-2 py-0.5 text-xs tabular-nums whitespace-nowrap shrink-0 folio-radius-pill cursor-pointer transition-colors"
               style={{ color: 'var(--text-muted)' }}
               title={isEpub ? 'Click to jump to chapter' : 'Click to jump to page (Ctrl+G)'}
             >
@@ -530,6 +537,55 @@ export const TopBar: React.FC<TopBarProps> = ({
                         <span>{scratchpadOpen ? 'Hide Scratchpad' : 'Open Scratchpad'}</span>
                       </span>
                     </button>
+
+                    {activeDocHash && (
+                      <div
+                        className="md:hidden px-3 py-1.5 flex items-center justify-between gap-2 text-xs"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        <span>Zoom</span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => adjustZoom(activeDocHash, -0.15)}
+                            className="folio-hover w-7 h-7 flex items-center justify-center border folio-radius-control cursor-pointer"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              backgroundColor: 'var(--bg-paper)',
+                              color: 'var(--text-ink)',
+                            }}
+                            aria-label="Zoom out"
+                          >
+                            <Minus size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setZoom(activeDocHash, 1)}
+                            className="folio-hover h-7 px-2 tabular-nums text-[11px] font-medium border folio-radius-control cursor-pointer"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              backgroundColor: 'var(--bg-paper)',
+                              color: 'var(--text-ink)',
+                            }}
+                          >
+                            {Math.round(currentZoom * 100)}%
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => adjustZoom(activeDocHash, 0.15)}
+                            className="folio-hover w-7 h-7 flex items-center justify-center border folio-radius-control cursor-pointer"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              backgroundColor: 'var(--bg-paper)',
+                              color: 'var(--text-ink)',
+                            }}
+                            aria-label="Zoom in"
+                          >
+                            <Plus size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     <div
                       role="separator"

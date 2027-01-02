@@ -32,7 +32,7 @@ const AppearanceStudioInner: React.FC = () => {
       }}
     >
       <div
-        className="px-5 py-3 flex items-center justify-between border-b shrink-0"
+        className="px-5 py-3 pt-[calc(0.75rem+var(--safe-top))] flex items-center justify-between border-b shrink-0"
         style={{
           backgroundColor: 'var(--bg-chrome)',
           borderColor: 'var(--divider-hairline)',
@@ -55,7 +55,7 @@ const AppearanceStudioInner: React.FC = () => {
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+      <div className="flex-1 overflow-y-auto px-5 py-4 pb-[calc(1rem+var(--safe-bottom))] space-y-5">
         {/* 10 Curated Themes */}
         <section>
           <h3 className="text-xs font-semibold uppercase tracking-wider mb-2" style={{ color: 'var(--text-muted)' }}>
@@ -119,7 +119,7 @@ const AppearanceStudioInner: React.FC = () => {
           <h3 className="text-xs font-semibold uppercase tracking-wider mb-2" style={{ color: 'var(--text-muted)' }}>
             Scratchpad Paper
           </h3>
-          <div className="grid grid-cols-5 gap-1.5">
+          <div className="grid grid-cols-3 sm:grid-cols-5 gap-2 sm:gap-1.5">
             {PAPER_TEMPLATES.map((tpl) => {
               const active = preferences.paperTemplate === tpl.id;
               return (

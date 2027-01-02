@@ -12,12 +12,14 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 use tauri::{AppHandle, Manager};
 #[cfg(desktop)]
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
 
 /// ~2,000 MiB safe ceiling (< 2^31 bytes so PDF.js 32-bit offsets never wrap).
 pub const MAX_DISK_PDF_BYTES: u64 = 2000 * 1024 * 1024;
@@ -181,42 +183,15 @@ pub fn stream_hash_only_local_pdf(
     ))
 }
 
-pub fn stream_copy_and_hash_to_store(
-    src_path: &Path,
+/// Stream-copies an arbitrary readable source (local `File`, Android `content://`
+/// ContentResolver descriptor, etc.) into a `.tmp` file in `pdfs_dir`, computing its
+/// SHA-256 hash and validating `%PDF-` / EPUB `PK\x03\x04` headers in bounded buffer memory.
+pub fn stream_reader_and_hash_to_store<R: Read>(
+    src: &mut R,
     pdfs_dir: &Path,
     max_bytes: u64,
 ) -> Result<IngestedPdfInfo, String> {
-    if is_unsafe_unc_or_network_path(src_path) {
-        return Err("Network/UNC PDF paths are not permitted".to_string());
-    }
-    let sym_meta = fs::symlink_metadata(src_path)
-        .map_err(|e| format!("Failed to inspect PDF file: {}", e))?;
-    if sym_meta.file_type().is_symlink() {
-        return Err("Symlink PDF paths are not permitted".to_string());
-    }
-    let canonical = fs::canonicalize(src_path)
-        .map_err(|e| format!("Failed to resolve PDF path: {}", e))?;
-    if is_unsafe_unc_or_network_path(&canonical) {
-        return Err("Network/UNC PDF paths are not permitted".to_string());
-    }
     fs::create_dir_all(pdfs_dir).map_err(|e| format!("Failed to prepare pdf store: {}", e))?;
-
-    let mut src = File::open(&canonical).map_err(|e| format!("Failed to open PDF file: {}", e))?;
-    let meta = src
-        .metadata()
-        .map_err(|e| format!("Failed to inspect PDF file: {}", e))?;
-    if !meta.is_file() {
-        return Err("Target path is not a regular file".to_string());
-    }
-    if meta.len() == 0 {
-        return Err("PDF file is empty".to_string());
-    }
-    if meta.len() > max_bytes {
-        return Err(format!(
-            "PDF exceeds maximum supported size ({} MB)",
-            max_bytes / (1024 * 1024)
-        ));
-    }
 
     let tmp_name = format!(".ingest-{}.tmp", random_hex_token(12)?);
     let tmp_path = pdfs_dir.join(tmp_name);
@@ -292,6 +267,45 @@ pub fn stream_copy_and_hash_to_store(
         let _ = fs::remove_file(&tmp_path);
     }
     copy_result
+}
+
+pub fn stream_copy_and_hash_to_store(
+    src_path: &Path,
+    pdfs_dir: &Path,
+    max_bytes: u64,
+) -> Result<IngestedPdfInfo, String> {
+    if is_unsafe_unc_or_network_path(src_path) {
+        return Err("Network/UNC PDF paths are not permitted".to_string());
+    }
+    let sym_meta = fs::symlink_metadata(src_path)
+        .map_err(|e| format!("Failed to inspect PDF file: {}", e))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err("Symlink PDF paths are not permitted".to_string());
+    }
+    let canonical = fs::canonicalize(src_path)
+        .map_err(|e| format!("Failed to resolve PDF path: {}", e))?;
+    if is_unsafe_unc_or_network_path(&canonical) {
+        return Err("Network/UNC PDF paths are not permitted".to_string());
+    }
+
+    let mut src = File::open(&canonical).map_err(|e| format!("Failed to open PDF file: {}", e))?;
+    let meta = src
+        .metadata()
+        .map_err(|e| format!("Failed to inspect PDF file: {}", e))?;
+    if !meta.is_file() {
+        return Err("Target path is not a regular file".to_string());
+    }
+    if meta.len() == 0 {
+        return Err("PDF file is empty".to_string());
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "PDF exceeds maximum supported size ({} MB)",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+
+    stream_reader_and_hash_to_store(&mut src, pdfs_dir, max_bytes)
 }
 
 pub(crate) fn begin_ingest_in_dir(
@@ -576,6 +590,66 @@ async fn ingest_local_pdf_path(
         file_name,
         byte_length: info.byte_length,
     })
+}
+
+/// Validates and streams any picker-returned URI or local path (including Android SAF
+/// `content://` URIs) directly into `app_data_dir/pdfs/{docHash}.pdf` in Rust without
+/// loading the entire file into WebView memory.
+#[tauri::command]
+pub async fn ingest_picked_uri(
+    app: AppHandle,
+    uri_or_path: String,
+) -> Result<IngestedPdfInfo, String> {
+    let trimmed = uri_or_path.trim();
+    if trimmed.is_empty() {
+        return Err("Document URI or path cannot be empty".to_string());
+    }
+
+    let fp = FilePath::from_str(trimmed)
+        .map_err(|e| format!("Invalid document path or URI: {}", e))?;
+    match fp {
+        FilePath::Path(ref p) => {
+            if is_unsafe_unc_or_network_path(p) {
+                return Err("Network/UNC PDF paths are not permitted".to_string());
+            }
+            if let Ok(sym_meta) = fs::symlink_metadata(p) {
+                if sym_meta.file_type().is_symlink() {
+                    return Err("Symlink PDF paths are not permitted".to_string());
+                }
+            }
+        }
+        FilePath::Url(ref url) => {
+            let scheme = url.scheme();
+            if scheme != "content" && scheme != "file" {
+                return Err(format!("Unsupported document URI scheme: {}", scheme));
+            }
+            if scheme == "file" {
+                if let Ok(local_path) = url.to_file_path() {
+                    if is_unsafe_unc_or_network_path(&local_path) {
+                        return Err("Network/UNC PDF paths are not permitted".to_string());
+                    }
+                    if let Ok(sym_meta) = fs::symlink_metadata(&local_path) {
+                        if sym_meta.file_type().is_symlink() {
+                            return Err("Symlink PDF paths are not permitted".to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let dir = pdf_store_dir(&app)?;
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let opts = OpenOptions::new().read(true).to_owned();
+        let mut file = app_handle
+            .fs()
+            .open(fp, opts)
+            .map_err(|e| format!("Failed to open picked document stream: {}", e))?;
+        stream_reader_and_hash_to_store(&mut file, &dir, MAX_DISK_PDF_BYTES)
+    })
+    .await
+    .map_err(|e| format!("Failed to join URI ingest task: {}", e))?
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -958,6 +1032,43 @@ mod tests {
         assert!(crate::workspace_db::resolve_linked_pdf_in(&db, hash2)
             .unwrap()
             .is_some());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn stream_reader_handles_cursors_headers_and_limits() {
+        let root = temp_store_dir("stream_reader");
+        let pdf_dir = root.join("pdfs");
+
+        // Valid PDF cursor
+        let pdf_bytes = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n";
+        let mut pdf_cursor = std::io::Cursor::new(pdf_bytes.to_vec());
+        let pdf_info = stream_reader_and_hash_to_store(&mut pdf_cursor, &pdf_dir, 1024).unwrap();
+        assert_eq!(pdf_info.byte_length, pdf_bytes.len() as u64);
+        assert!(pdf_disk_path_in(&pdf_dir, &pdf_info.doc_hash).unwrap().exists());
+
+        // Valid EPUB (ZIP PK\x03\x04) cursor
+        let epub_bytes = b"PK\x03\x04mock-epub-content";
+        let mut epub_cursor = std::io::Cursor::new(epub_bytes.to_vec());
+        let epub_info = stream_reader_and_hash_to_store(&mut epub_cursor, &pdf_dir, 1024).unwrap();
+        assert_eq!(epub_info.byte_length, epub_bytes.len() as u64);
+
+        // Empty stream fails cleanly
+        let mut empty_cursor = std::io::Cursor::new(Vec::<u8>::new());
+        let empty_err = stream_reader_and_hash_to_store(&mut empty_cursor, &pdf_dir, 1024).unwrap_err();
+        assert!(empty_err.contains("empty"));
+
+        // Invalid signature fails cleanly
+        let mut bad_cursor = std::io::Cursor::new(b"<html>not a document</html>".to_vec());
+        let bad_err = stream_reader_and_hash_to_store(&mut bad_cursor, &pdf_dir, 1024).unwrap_err();
+        assert!(bad_err.contains("Invalid document"));
+
+        // Size overflow aborts cleanly without leaving final files
+        let mut oversized_cursor = std::io::Cursor::new(b"%PDF-1.7\n0123456789ABCDEF".to_vec());
+        let size_err =
+            stream_reader_and_hash_to_store(&mut oversized_cursor, &pdf_dir, 12).unwrap_err();
+        assert!(size_err.contains("exceeds maximum"));
 
         fs::remove_dir_all(&root).unwrap();
     }

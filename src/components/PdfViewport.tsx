@@ -1,7 +1,12 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Minus, Plus } from 'lucide-react';
 import type { PageEntry } from '@/types/folio';
-import { pdfEngine } from '@/lib/pdfEngine';
+import {
+  isForcedPdfJsForDocument,
+  pdfEngine,
+  switchDocumentToPdfJs,
+} from '@/lib/pdfEngine';
+import { isTauriRuntime } from '@/lib/storage';
 import { computePageFilterStyle } from '@/lib/themes';
 import {
   buildVirtualStackLayout,
@@ -113,6 +118,12 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     count: 0,
     moved: false,
   });
+  const pinchGestureRef = useRef<{
+    startDist: number;
+    baseZoom: number;
+    pinching: boolean;
+    targetZoom: number;
+  } | null>(null);
 
   useEffect(() => {
     setAspectOverrides(new Map());
@@ -128,7 +139,23 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
             setPreloadedPdfAspects(pdfEngine.getPreloadedPageAspects?.(docHash) ?? null);
           }
         })
-        .catch(() => {});
+        .catch(async () => {
+          if (cancelled || !isTauriRuntime() || isForcedPdfJsForDocument(docHash)) return;
+          switchDocumentToPdfJs(docHash);
+          try {
+            await pdfEngine.loadDocument(
+              docHash,
+              undefined,
+              undefined,
+              isSafeMode ? { safeMode: true } : undefined
+            );
+            if (!cancelled) {
+              setPreloadedPdfAspects(pdfEngine.getPreloadedPageAspects?.(docHash) ?? null);
+            }
+          } catch {
+            // Handled per-page by usePdfPageRender
+          }
+        });
     }
     return () => {
       cancelled = true;
@@ -158,7 +185,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
 
   const isSinglePage = mode === 'read' && preferences.readLayout === 'single';
   const isContinuous = !isSinglePage && !isSpread;
-  const paddingTopPx = containerWidth >= 640 ? 32 : 24;
+  const paddingTopPx = mode === 'read' ? 56 : containerWidth >= 640 ? 32 : 24;
 
   const horizontalMargin =
     mode === 'read'
@@ -771,7 +798,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     };
   }, [scrollContainerRef, docHash, isContinuous, paddingTopPx, setZoom]);
 
-  // Two-finger tap to Undo and three-finger tap to Redo on touchscreens
+  // Two-finger tap to Undo / three-finger tap to Redo + smooth two-finger pinch-to-zoom on touchscreens
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (e.touches.length === 2 || e.touches.length === 3) {
       twoFingerTouchStart.current = {
@@ -780,13 +807,78 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
         moved: false,
       };
     }
+    if (e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 10) {
+        pinchGestureRef.current = {
+          startDist: dist,
+          baseZoom: zoom,
+          pinching: false,
+          targetZoom: zoom,
+        };
+      }
+    } else if (e.touches.length !== 2 && pinchGestureRef.current) {
+      pinchGestureRef.current = null;
+      if (pagesStackRef.current) {
+        pagesStackRef.current.style.transform = '';
+        pagesStackRef.current.style.transformOrigin = '';
+        pagesStackRef.current.style.willChange = '';
+      }
+    }
   };
   const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
     if (e.touches.length >= 2) {
       twoFingerTouchStart.current.moved = true;
     }
+    if (e.touches.length === 2 && pinchGestureRef.current) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.hypot(dx, dy);
+      const pg = pinchGestureRef.current;
+      if (Math.abs(dist - pg.startDist) > 12) {
+        if (!pg.pinching && isContinuous && scrollContainerRef.current) {
+          const root = scrollContainerRef.current;
+          const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+          const rootRect = root.getBoundingClientRect();
+          anchorRef.current = captureScrollAnchor(
+            stackLayoutRef.current,
+            root.scrollTop,
+            root.clientHeight,
+            paddingTopPx,
+            Math.max(0, Math.min(root.clientHeight, midY - rootRect.top))
+          );
+        }
+        pg.pinching = true;
+        const scale = dist / pg.startDist;
+        const nextZoom = Math.max(0.5, Math.min(4, Number((pg.baseZoom * scale).toFixed(2))));
+        pg.targetZoom = nextZoom;
+        if (pagesStackRef.current) {
+          const stack = pagesStackRef.current;
+          const previewScale = nextZoom / Math.max(0.01, pg.baseZoom);
+          stack.style.willChange = 'transform';
+          stack.style.transformOrigin = 'center top';
+          stack.style.transform = `scale(${previewScale})`;
+        }
+      }
+    }
   };
   const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length < 2 && pinchGestureRef.current) {
+      const pg = pinchGestureRef.current;
+      pinchGestureRef.current = null;
+      if (pagesStackRef.current) {
+        pagesStackRef.current.style.transform = '';
+        pagesStackRef.current.style.transformOrigin = '';
+        pagesStackRef.current.style.willChange = '';
+      }
+      if (pg.pinching && Math.abs(pg.targetZoom - pg.baseZoom) >= 0.02) {
+        setZoom(docHash, pg.targetZoom);
+        twoFingerTouchStart.current.count = 0;
+        return;
+      }
+    }
     if (
       preferences.twoFingerTapUndo &&
       !twoFingerTouchStart.current.moved &&
@@ -815,10 +907,13 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
             setSelectionInfo(null);
           }
         }}
-        className="flex-1 overflow-y-scroll overflow-x-auto py-6 sm:py-8 pb-28"
+        className={`flex-1 overflow-y-scroll overflow-x-auto pb-28 ${
+          mode === 'read' ? 'pt-14 sm:pt-16' : 'py-6 sm:py-8'
+        }`}
         style={{
           paddingLeft: horizontalMargin,
           paddingRight: horizontalMargin,
+          paddingBottom: 'calc(7rem + var(--safe-bottom))',
           backgroundColor: 'var(--bg-desk)',
           scrollbarGutter: 'stable',
         }}
@@ -949,17 +1044,22 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
         </div>
       )}
 
-      {/* Quiet Bottom-Right Zoom Pill (aligned with toolbar baseline inside canvas stage) */}
+      {/* Quiet Bottom-Right Zoom Pill (visible on desktop, and on mobile when zoomed; lifts above bottom toolbar when stage is narrow) */}
       <div
-        className={`hidden md:flex absolute right-4 z-20 items-center gap-0.5 px-1.5 py-1 border folio-radius-control folio-tray-shadow text-xs tabular-nums transition-opacity duration-200 ${
+        className={`${
+          Math.abs(zoom - 1) >= 0.02 ? 'flex' : 'hidden md:flex'
+        } absolute right-3 md:right-4 ${
+          mode !== 'read' && containerWidth < 680
+            ? 'bottom-[calc(68px+var(--safe-bottom))]'
+            : 'bottom-[calc(68px+var(--safe-bottom))] md:bottom-[calc(16px+var(--safe-bottom))]'
+        } z-20 items-center gap-0.5 px-1.5 py-1 border folio-radius-control folio-tray-shadow text-xs tabular-nums transition-opacity duration-200 ${
           bookZenMode
             ? 'opacity-0 pointer-events-none'
             : mode === 'read' && !hudVisible && Math.abs(zoom - 1) < 0.02
               ? 'opacity-30 hover:opacity-100 focus-within:opacity-100'
-              : 'opacity-80 hover:opacity-100 focus-within:opacity-100'
+              : 'opacity-90 md:opacity-80 hover:opacity-100 focus-within:opacity-100'
         }`}
         style={{
-          bottom: 'calc(16px + var(--safe-bottom))',
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--divider-hairline)',
           color: 'var(--text-muted)',

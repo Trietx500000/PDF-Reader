@@ -234,7 +234,7 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
         aria-modal="true"
         aria-label="Export PDF Options"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-3xl max-h-[90vh] flex flex-col border folio-tray-shadow folio-radius-ui overflow-hidden"
+        className="w-full max-w-3xl max-h-[90dvh] flex flex-col border folio-tray-shadow folio-radius-ui overflow-hidden"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',

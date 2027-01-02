@@ -62,8 +62,8 @@ export const CollectionTabsBar: React.FC<CollectionTabsBarProps> = ({
   onChangeViewMode,
 }) => {
   return (
-    <div className="flex items-center justify-between gap-4 mb-8">
-      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 sm:gap-4 mb-6 sm:mb-8">
+      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 min-w-0">
         {allTabs.map((col) => {
           const active = activeCollection === col;
           const isAll = col === 'All';
@@ -203,62 +203,64 @@ export const CollectionTabsBar: React.FC<CollectionTabsBarProps> = ({
         )}
       </div>
 
-      <div className="flex items-center gap-2 shrink-0">
+      <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
         <span
-          className="hidden sm:inline text-xs tabular-nums"
+          className="text-xs tabular-nums"
           style={{ color: 'var(--text-muted)' }}
         >
           {filteredCount} {filteredCount === 1 ? 'document' : 'documents'}
         </span>
 
-        <select
-          aria-label="Sort documents"
-          value={sortBy}
-          onChange={(e) => onChangeSortBy(e.target.value as DeskSortBy)}
-          className="hidden sm:block h-7 px-2 text-xs folio-radius-control border-0 outline-none cursor-pointer"
-          style={{
-            backgroundColor: 'color-mix(in srgb, var(--bg-surface) 80%, transparent)',
-            color: 'var(--text-ink)',
-          }}
-        >
-          <option value="manual">Manual order</option>
-          <option value="recent">Recent</option>
-          <option value="title">Title</option>
-          <option value="progress">Progress</option>
-        </select>
+        <div className="flex items-center gap-2">
+          <select
+            aria-label="Sort documents"
+            value={sortBy}
+            onChange={(e) => onChangeSortBy(e.target.value as DeskSortBy)}
+            className="h-7 px-2 text-xs folio-radius-control border-0 outline-none cursor-pointer"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--bg-surface) 80%, transparent)',
+              color: 'var(--text-ink)',
+            }}
+          >
+            <option value="manual">Manual order</option>
+            <option value="recent">Recent</option>
+            <option value="title">Title</option>
+            <option value="progress">Progress</option>
+          </select>
 
-        <div
-          className="hidden sm:flex items-center p-0.5 folio-radius-control"
-          style={{
-            backgroundColor: 'color-mix(in srgb, var(--bg-surface) 80%, transparent)',
-          }}
-        >
-          <button
-            type="button"
-            aria-label="Grid view"
-            aria-pressed={viewMode === 'grid'}
-            onClick={() => onChangeViewMode('grid')}
-            className="h-6 w-6 flex items-center justify-center folio-radius-control cursor-pointer"
+          <div
+            className="flex items-center p-0.5 folio-radius-control"
             style={{
-              backgroundColor: viewMode === 'grid' ? 'var(--bg-paper)' : 'transparent',
-              color: viewMode === 'grid' ? 'var(--text-ink)' : 'var(--text-muted)',
+              backgroundColor: 'color-mix(in srgb, var(--bg-surface) 80%, transparent)',
             }}
           >
-            <LayoutGrid size={13} />
-          </button>
-          <button
-            type="button"
-            aria-label="List view"
-            aria-pressed={viewMode === 'list'}
-            onClick={() => onChangeViewMode('list')}
-            className="h-6 w-6 flex items-center justify-center folio-radius-control cursor-pointer"
-            style={{
-              backgroundColor: viewMode === 'list' ? 'var(--bg-paper)' : 'transparent',
-              color: viewMode === 'list' ? 'var(--text-ink)' : 'var(--text-muted)',
-            }}
-          >
-            <List size={13} />
-          </button>
+            <button
+              type="button"
+              aria-label="Grid view"
+              aria-pressed={viewMode === 'grid'}
+              onClick={() => onChangeViewMode('grid')}
+              className="h-6 w-6 flex items-center justify-center folio-radius-control cursor-pointer"
+              style={{
+                backgroundColor: viewMode === 'grid' ? 'var(--bg-paper)' : 'transparent',
+                color: viewMode === 'grid' ? 'var(--text-ink)' : 'var(--text-muted)',
+              }}
+            >
+              <LayoutGrid size={13} />
+            </button>
+            <button
+              type="button"
+              aria-label="List view"
+              aria-pressed={viewMode === 'list'}
+              onClick={() => onChangeViewMode('list')}
+              className="h-6 w-6 flex items-center justify-center folio-radius-control cursor-pointer"
+              style={{
+                backgroundColor: viewMode === 'list' ? 'var(--bg-paper)' : 'transparent',
+                color: viewMode === 'list' ? 'var(--text-ink)' : 'var(--text-muted)',
+              }}
+            >
+              <List size={13} />
+            </button>
+          </div>
         </div>
       </div>
     </div>

@@ -114,7 +114,7 @@ const ComfortPopoverInner: React.FC = () => {
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="relative w-full md:w-[330px] max-h-[85vh] overflow-y-auto p-4 border rounded-t-[10px] md:folio-radius-ui"
+        className="relative w-full md:w-[330px] max-h-[85dvh] overflow-y-auto p-4 pb-[calc(1rem+var(--safe-bottom))] md:pb-4 border rounded-t-[10px] md:folio-radius-ui"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',

@@ -51,11 +51,11 @@ export const PdfQuarantineGate: React.FC<PdfQuarantineGateProps> = ({ docHash, f
 
   return (
     <div
-      className="flex-1 min-h-0 overflow-y-auto flex items-center justify-center p-6"
+      className="flex-1 min-h-0 overflow-y-auto flex items-center justify-center p-3 sm:p-6 pb-[calc(5rem+var(--safe-bottom))] md:pb-6"
       style={{ backgroundColor: 'var(--bg-desk)', color: 'var(--text-ink)' }}
     >
       <div
-        className="w-full max-w-2xl rounded-2xl border shadow-lg p-6 space-y-5"
+        className="w-full max-w-2xl rounded-2xl border shadow-lg p-4 sm:p-6 space-y-5 my-auto"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'color-mix(in srgb, #dc2626 40%, var(--border-subtle))',

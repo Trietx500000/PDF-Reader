@@ -83,7 +83,7 @@ async function streamFsHandleToDiskStore(
   }
 }
 
-function extractFileNameFromUri(uriOrPath: string): string {
+export function extractFileNameFromUri(uriOrPath: string): string {
   const decoded = (() => {
     try {
       return decodeURIComponent(uriOrPath);
@@ -95,6 +95,34 @@ function extractFileNameFromUri(uriOrPath: string): string {
   const lower = tail.toLowerCase();
   if (lower.endsWith('.pdf') || lower.endsWith('.epub')) return tail;
   return `${tail}.pdf`;
+}
+
+export function buildPickerOptionsForOs(os: string): {
+  multiple: boolean;
+  filters?: { name: string; extensions: string[] }[];
+} {
+  // Android SAF interprets `filters[].extensions` as MIME types (passing bare
+  // 'pdf'/'epub' grays out files, while explicit MIME types resolve cleanly
+  // across Android 7–15 / Xiaomi HyperOS document providers).
+  if (os === 'android') {
+    return {
+      multiple: true,
+      filters: [
+        {
+          name: 'PDF & EPUB Documents',
+          extensions: [
+            'application/pdf',
+            'application/epub+zip',
+            'application/octet-stream',
+          ],
+        },
+      ],
+    };
+  }
+  return {
+    multiple: true,
+    filters: [{ name: 'PDF & EPUB Documents', extensions: ['pdf', 'epub'] }],
+  };
 }
 
 /**
@@ -143,40 +171,40 @@ export async function pickPdfFiles(
   try {
     const { open } = await import('@tauri-apps/plugin-dialog');
     const { readFile, stat } = await import('@tauri-apps/plugin-fs');
+    const os = await resolveRuntimeOs();
+    const pickerOptions = buildPickerOptionsForOs(os);
 
-    const selection = await open({
-      multiple: true,
-      filters: [{ name: 'PDF & EPUB Documents', extensions: ['pdf', 'epub'] }],
-    });
+    let selection: string | string[] | null;
+    try {
+      selection = await open(pickerOptions);
+    } catch {
+      if (os === 'android' && pickerOptions.filters) {
+        try {
+          selection = await open({ multiple: true });
+        } catch {
+          fallbackInput?.click();
+          return null;
+        }
+      } else {
+        fallbackInput?.click();
+        return null;
+      }
+    }
 
     if (!selection) {
       return [];
     }
 
+    const { invoke } = await import('@tauri-apps/api/core');
     const paths = Array.isArray(selection) ? selection : [selection];
     const results: ImportedPdfPayload[] = [];
     for (const p of paths) {
       const fileName = extractFileNameFromUri(p);
       try {
-        const info = await stat(p);
-        if (info.size === 0) {
-          results.push({
-            kind: 'error',
-            fileName,
-            message: 'Cannot import an empty PDF file (0 bytes).',
+        try {
+          const ingested = await invoke<IngestedPdfInfo>('ingest_picked_uri', {
+            uriOrPath: p,
           });
-          continue;
-        }
-        if (info.size > MAX_DISK_PDF_BYTES) {
-          results.push({
-            kind: 'error',
-            fileName,
-            message: `PDF exceeds the maximum supported size (${Math.round(MAX_DISK_PDF_BYTES / (1024 * 1024))} MB).`,
-          });
-          continue;
-        }
-        if (info.size > STREAM_INGEST_THRESHOLD_BYTES) {
-          const ingested = await streamFsHandleToDiskStore(p, info.size);
           results.push({
             kind: 'disk',
             fileName,
@@ -184,28 +212,84 @@ export async function pickPdfFiles(
             byteLength: ingested.byteLength,
           });
           continue;
+        } catch {
+          // Fall back to @tauri-apps/plugin-fs stat/open/readFile if direct Rust URI open is unavailable
         }
-      } catch {
-        // Fallback to direct readFile if stat is unavailable on a URI provider
-      }
 
-      const bytes = await readFile(p);
-      if (bytes.byteLength > STREAM_INGEST_THRESHOLD_BYTES) {
-        const ingested = await streamBlobToDiskStore(
-          new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer]),
-          bytes.byteLength
-        );
+        let knownSize: number | null = null;
+        try {
+          const info = await stat(p);
+          knownSize = info.size;
+        } catch {
+          // Some Android content:// URI providers omit stat metadata; fall through to readFile
+        }
+        if (knownSize === 0) {
+          results.push({
+            kind: 'error',
+            fileName,
+            message: 'Cannot import an empty PDF file (0 bytes).',
+          });
+          continue;
+        }
+        if (knownSize !== null && knownSize > MAX_DISK_PDF_BYTES) {
+          results.push({
+            kind: 'error',
+            fileName,
+            message: `PDF exceeds the maximum supported size (${Math.round(MAX_DISK_PDF_BYTES / (1024 * 1024))} MB).`,
+          });
+          continue;
+        }
+        if (knownSize !== null && knownSize > STREAM_INGEST_THRESHOLD_BYTES) {
+          try {
+            const ingested = await streamFsHandleToDiskStore(p, knownSize);
+            results.push({
+              kind: 'disk',
+              fileName,
+              docHash: ingested.docHash,
+              byteLength: ingested.byteLength,
+            });
+            continue;
+          } catch {
+            // Fall through to direct readFile when content:// stream handles fail
+          }
+        }
+
+        const bytes = await readFile(p);
+        if (bytes.byteLength === 0) {
+          results.push({
+            kind: 'error',
+            fileName,
+            message: 'Cannot import an empty document (0 bytes).',
+          });
+          continue;
+        }
+        if (bytes.byteLength > STREAM_INGEST_THRESHOLD_BYTES) {
+          const copy = bytes.buffer.slice(
+            bytes.byteOffset,
+            bytes.byteOffset + bytes.byteLength
+          ) as ArrayBuffer;
+          const ingested = await streamBlobToDiskStore(
+            new Blob([copy]),
+            bytes.byteLength
+          );
+          results.push({
+            kind: 'disk',
+            fileName,
+            docHash: ingested.docHash,
+            byteLength: ingested.byteLength,
+          });
+        } else {
+          results.push({
+            kind: 'memory',
+            fileName,
+            bytes,
+          });
+        }
+      } catch (err) {
         results.push({
-          kind: 'disk',
+          kind: 'error',
           fileName,
-          docHash: ingested.docHash,
-          byteLength: ingested.byteLength,
-        });
-      } else {
-        results.push({
-          kind: 'memory',
-          fileName,
-          bytes,
+          message: err instanceof Error ? err.message : String(err),
         });
       }
     }

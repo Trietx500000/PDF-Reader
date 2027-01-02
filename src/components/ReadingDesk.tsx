@@ -310,7 +310,10 @@ export const ReadingDesk: React.FC = () => {
       />
 
       <main className="flex-1 overflow-y-auto">
-        <div className="w-full max-w-6xl mx-auto px-5 sm:px-10 pt-5 pb-16">
+        <div
+          className="w-full max-w-6xl mx-auto px-4 sm:px-10 pt-4 sm:pt-5"
+          style={{ paddingBottom: 'calc(4rem + var(--safe-bottom))' }}
+        >
           <CollectionTabsBar
             allTabs={allTabs}
             activeCollection={activeCollection}

@@ -319,11 +319,11 @@ const ScreenshotModalInner: React.FC<ScreenshotModalInnerProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 folio-scrim"
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 folio-scrim"
       onClick={() => setScreenshotDraft(null)}
     >
       <div
-        className="w-full max-w-2xl rounded-2xl border shadow-2xl overflow-hidden"
+        className="w-full max-w-2xl max-h-[90dvh] flex flex-col rounded-2xl border shadow-2xl overflow-hidden"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',
@@ -332,7 +332,7 @@ const ScreenshotModalInner: React.FC<ScreenshotModalInnerProps> = ({
         onClick={(e) => e.stopPropagation()}
       >
         <div
-          className="px-5 py-3.5 border-b flex items-center justify-between gap-3"
+          className="px-4 sm:px-5 py-3.5 border-b flex items-center justify-between gap-3 shrink-0"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center gap-2 min-w-0">
@@ -377,9 +377,11 @@ const ScreenshotModalInner: React.FC<ScreenshotModalInnerProps> = ({
           </div>
         </div>
 
+        {/* Scrollable Preview & Options Body */}
+        <div className="flex-1 min-h-0 overflow-y-auto">
         {/* Preview Canvas */}
         <div
-          className="p-4 flex items-center justify-center min-h-[180px] max-h-[48vh] overflow-auto"
+          className="p-4 flex items-center justify-center min-h-[160px] max-h-[42dvh] overflow-auto"
           style={{ backgroundColor: 'var(--bg-desk)' }}
         >
           {rendering && !capture ? (
@@ -448,7 +450,7 @@ const ScreenshotModalInner: React.FC<ScreenshotModalInnerProps> = ({
         </div>
 
         {/* Action Buttons */}
-        <div className="px-5 py-3.5 flex flex-wrap items-center gap-2">
+        <div className="px-4 sm:px-5 py-3.5 flex flex-wrap items-center gap-2">
           <button
             type="button"
             disabled={!capture || rendering}
@@ -553,6 +555,7 @@ const ScreenshotModalInner: React.FC<ScreenshotModalInnerProps> = ({
             {ocrBusy === 'text' ? <Loader2 size={14} className="animate-spin" /> : <ScanText size={14} />}
             <span>Scan Text</span>
           </button>
+        </div>
         </div>
       </div>
     </div>

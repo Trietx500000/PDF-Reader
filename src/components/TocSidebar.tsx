@@ -241,6 +241,7 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
           borderColor: 'var(--divider-hairline)',
           color: 'var(--text-ink)',
           paddingTop: 'var(--safe-top)',
+          paddingBottom: 'var(--safe-bottom)',
         }}
       >
         <div className="px-3 pt-3 pb-2 flex items-center justify-between gap-2">

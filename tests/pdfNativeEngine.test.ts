@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, mock } from 'bun:test';
 const calls: { cmd: string; args: Record<string, unknown> | undefined }[] = [];
 
 mock.module('@tauri-apps/api/core', () => ({
-  invoke: async (cmd: string, args?: Record<string, unknown>) => {
+  invoke: async (cmd: string, args?: Record<string, unknown>, options?: unknown) => {
     calls.push({ cmd, args });
     if (cmd === 'pdf_native_doc_info') {
       return {
@@ -60,13 +60,13 @@ mock.module('@tauri-apps/api/core', () => ({
       globalThis as unknown as {
         window?: {
           __TAURI_INTERNALS__?: {
-            invoke?: (c: string, a?: Record<string, unknown>) => Promise<unknown>;
+            invoke?: (c: string, a?: unknown, o?: unknown) => Promise<unknown>;
           };
         };
       }
     ).window?.__TAURI_INTERNALS__;
     if (internals?.invoke) {
-      return internals.invoke(cmd, args);
+      return internals.invoke(cmd, args, options);
     }
     return null;
   },

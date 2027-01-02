@@ -59,13 +59,13 @@ export const ModalShell: React.FC<ModalShellProps> = ({
           onCloseRef.current();
         }
       }}
-      className={`fixed inset-0 m-0 max-h-none max-w-none w-full h-full bg-transparent p-4 flex justify-center backdrop:bg-[var(--surface-scrim)] ${
-        align === 'top' ? 'items-start pt-14 sm:pt-20' : 'items-center'
+      className={`fixed inset-0 m-0 max-h-none max-w-none w-full h-full bg-transparent p-3 sm:p-4 pt-[max(0.75rem,var(--safe-top))] pb-[max(0.75rem,var(--safe-bottom))] flex justify-center backdrop:bg-[var(--surface-scrim)] ${
+        align === 'top' ? 'items-start pt-[max(3.5rem,var(--safe-top))] sm:pt-20' : 'items-center'
       }`}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`w-full ${maxWidthClass} max-h-[88vh] flex flex-col border folio-tray-shadow folio-radius-ui overflow-hidden ${className}`}
+        className={`w-full ${maxWidthClass} max-h-[88dvh] flex flex-col border folio-tray-shadow folio-radius-ui overflow-hidden ${className}`}
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',

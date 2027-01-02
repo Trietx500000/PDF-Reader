@@ -207,7 +207,7 @@ const PageOrganizerModalInner: React.FC<PageOrganizerModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 folio-scrim"
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 folio-scrim"
       onClick={() => setOpen(false)}
     >
       <div
@@ -215,7 +215,7 @@ const PageOrganizerModalInner: React.FC<PageOrganizerModalProps> = ({
         aria-modal="true"
         aria-label="Page Organizer"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-4xl max-h-[88vh] flex flex-col border folio-tray-shadow folio-radius-ui overflow-hidden"
+        className="w-full max-w-4xl max-h-[88dvh] flex flex-col border folio-tray-shadow folio-radius-ui overflow-hidden"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',

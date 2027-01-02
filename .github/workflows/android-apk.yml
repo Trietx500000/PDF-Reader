@@ -93,6 +93,18 @@ jobs:
       - name: Fetch verified PDFium library (android-arm64)
         run: bun scripts/fetch-pdfium.ts --platform android-arm64
 
+      - name: Ensure libc++_shared.so is bundled when required by libpdfium.so
+        shell: bash
+        run: |
+          PDFIUM_SO="src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/libpdfium.so"
+          DEST_DIR="src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a"
+          if [ -f "${PDFIUM_SO}" ] && readelf -d "${PDFIUM_SO}" | grep -q "libc++_shared.so"; then
+            CPP_SHARED="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+            if [ -f "${CPP_SHARED}" ]; then
+              cp -f "${CPP_SHARED}" "${DEST_DIR}/libc++_shared.so"
+            fi
+          fi
+
       - name: Build optimized release APK (R8-minified, LTO native lib) and sign
         shell: bash
         env:

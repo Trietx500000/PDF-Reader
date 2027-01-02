@@ -151,7 +151,7 @@ export const DocumentShelf: React.FC<DocumentShelfProps> = ({
 
   return (
     <section>
-      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-x-7 gap-y-10 items-end">
+      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-x-4 sm:gap-x-7 gap-y-7 sm:gap-y-10 items-end">
         {filteredDocs.map((doc) => {
           const pct = Math.round(doc.progress * 100);
           const isDragging = draggingDocHash === doc.docHash;

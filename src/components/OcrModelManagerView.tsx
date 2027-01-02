@@ -421,7 +421,7 @@ export const OcrModelManagerView: React.FC = () => {
 
   return (
     <div
-      className="h-screen w-screen overflow-y-auto flex flex-col"
+      className="h-full w-full overflow-y-auto flex flex-col"
       style={{ backgroundColor: 'var(--bg-desk)', color: 'var(--text-ink)' }}
     >
       {/* Top Bar aligned with content rail */}
@@ -431,6 +431,7 @@ export const OcrModelManagerView: React.FC = () => {
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--divider-hairline)',
+          paddingTop: 'var(--safe-top)',
         }}
       >
         <div
@@ -461,7 +462,10 @@ export const OcrModelManagerView: React.FC = () => {
         </div>
       </header>
 
-      <main className="w-full max-w-4xl mx-auto px-4 sm:px-6 py-6 sm:py-7 space-y-5">
+      <main
+        className="w-full max-w-4xl mx-auto px-4 sm:px-6 py-6 sm:py-7 space-y-5"
+        style={{ paddingBottom: 'calc(2.5rem + var(--safe-bottom))' }}
+      >
         {!isNative && (
           <div
             className="folio-radius-ui px-4 py-3 flex items-start gap-3"

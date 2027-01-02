@@ -125,6 +125,7 @@ export const EpubViewport: React.FC<EpubViewportProps> = ({
   const restoredForChapterRef = useRef<string>('');
   const lastScrollTopRef = useRef(0);
   const scrollSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const touchSwipeStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const totalChapters = Math.max(1, pkg?.spine.length ?? 1);
   const activeSpineIndex = Math.max(
@@ -225,7 +226,11 @@ export const EpubViewport: React.FC<EpubViewportProps> = ({
       : Math.min(viewportSize.w - sidePaddingPx * 2, Math.max(320, preferences.epubMeasureCh * 10.6));
     return Math.max(260, Math.round(maxStageW));
   }, [viewportSize.w, sidePaddingPx, isSpread, preferences.epubMeasureCh]);
-  const paginatedInnerH = Math.max(260, viewportSize.h - (bookZenMode ? 72 : 120));
+  const isNarrowViewport = viewportSize.w < 768;
+  const paginatedInnerH = Math.max(
+    240,
+    viewportSize.h - (bookZenMode ? 72 : isNarrowViewport ? 148 : 120)
+  );
   const pageStridePx = paginatedInnerW + columnGapPx;
 
   // Navigation helpers
@@ -596,6 +601,29 @@ export const EpubViewport: React.FC<EpubViewportProps> = ({
         ref={scrollContainerRef}
         onScroll={handleScroll}
         onPointerUp={handleMouseUp}
+        onTouchStart={(e) => {
+          if (isPaginated && e.touches.length === 1) {
+            touchSwipeStartRef.current = {
+              x: e.touches[0].clientX,
+              y: e.touches[0].clientY,
+            };
+          } else {
+            touchSwipeStartRef.current = null;
+          }
+        }}
+        onTouchEnd={(e) => {
+          if (!isPaginated || !touchSwipeStartRef.current || e.changedTouches.length !== 1) return;
+          const start = touchSwipeStartRef.current;
+          touchSwipeStartRef.current = null;
+          const sel = window.getSelection();
+          if (sel && !sel.isCollapsed) return;
+          const dx = e.changedTouches[0].clientX - start.x;
+          const dy = e.changedTouches[0].clientY - start.y;
+          if (Math.abs(dx) > 54 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+            const dir = dx < 0 ? (isRtl ? -1 : 1) : (isRtl ? 1 : -1);
+            turnPage(dir);
+          }
+        }}
         onClick={(e) => {
           const sel = window.getSelection();
           if (sel && !sel.isCollapsed) return;
@@ -608,7 +636,7 @@ export const EpubViewport: React.FC<EpubViewportProps> = ({
         }`}
         style={{
           paddingTop: isPaginated ? (bookZenMode ? 36 : 56) : bookZenMode ? 48 : 68,
-          paddingBottom: isPaginated ? 52 : 96,
+          paddingBottom: isPaginated ? (isNarrowViewport && !bookZenMode ? 84 : 52) : 108,
         }}
       >
         {loadError ? (
@@ -767,10 +795,10 @@ export const EpubViewport: React.FC<EpubViewportProps> = ({
         </div>
       )}
 
-      {/* Whisper-Quiet Bottom Reading Progress Indicator */}
+      {/* Whisper-Quiet Bottom Reading Progress Indicator (clears MobileBottomBar on phones) */}
       {pkg && chapter && !bookZenMode && (
         <div
-          className={`pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 z-20 px-3 py-1 rounded-full text-[11px] tabular-nums flex items-center gap-2 transition-opacity duration-200 ${
+          className={`pointer-events-none absolute bottom-[calc(66px+var(--safe-bottom))] md:bottom-[calc(12px+var(--safe-bottom))] left-1/2 -translate-x-1/2 z-20 px-3 py-1 rounded-full text-[11px] tabular-nums whitespace-nowrap flex items-center gap-1.5 max-w-[calc(100%-24px)] transition-opacity duration-200 ${
             hudVisible ? 'opacity-75' : 'opacity-30'
           }`}
           style={{
@@ -778,13 +806,13 @@ export const EpubViewport: React.FC<EpubViewportProps> = ({
             color: 'var(--text-muted)',
           }}
         >
-          <span className="max-w-[200px] truncate">{chapter.title}</span>
+          <span className="max-w-[180px] sm:max-w-[240px] truncate">{chapter.title}</span>
           {isPaginated && (
-            <span>
+            <span className="shrink-0">
               · p.{subPage + 1}/{totalSubPages}
             </span>
           )}
-          <span>· {Math.min(100, Math.max(0, chapterPercent))}%</span>
+          <span className="shrink-0">· {Math.min(100, Math.max(0, chapterPercent))}%</span>
         </div>
       )}
 

@@ -25,8 +25,8 @@ use ocr_models::{
 };
 use pdf_store::{
     abort_pdf_ingest, append_pdf_ingest_chunk, begin_pdf_ingest, delete_pdf_file,
-    finish_pdf_ingest, get_pdf_disk_info, ingest_launch_pdf_by_id, pick_and_ingest_desktop_pdfs,
-    read_pdf_range, PdfIngestState, MAX_DISK_PDF_BYTES,
+    finish_pdf_ingest, get_pdf_disk_info, ingest_launch_pdf_by_id, ingest_picked_uri,
+    pick_and_ingest_desktop_pdfs, read_pdf_range, PdfIngestState, MAX_DISK_PDF_BYTES,
 };
 use workspace_db::{
     delete_doc_ocr, delete_library_doc_sql, get_storage_stats, init_workspace_db,
@@ -832,6 +832,7 @@ pub fn run() {
             finish_pdf_ingest,
             abort_pdf_ingest,
             ingest_launch_pdf_by_id,
+            ingest_picked_uri,
             pick_and_ingest_desktop_pdfs,
             get_pdf_disk_info,
             read_pdf_range,

@@ -5,10 +5,12 @@ import {
   computeLegacyDocumentFingerprint,
 } from '@/lib/fingerprint';
 import {
+  isForcedPdfJsForDocument,
   isNativeEngineAvailable,
   PDF_MAX_INDEX_PAGES,
   PDF_MAX_WEB_INDEX_PAGES,
   pdfEngine,
+  switchDocumentToPdfJs,
 } from '@/lib/pdfEngine';
 const loadEpubEngine = () => import('@/lib/epubEngine');
 import type { ImportedPdfPayload } from '@/lib/fileBridge';
@@ -616,6 +618,9 @@ export async function importPdfBytes(
     loadDocumentBinary(docHash),
   ]);
   if (existingMeta && existingBinary && existingBinary.byteLength > 0) {
+    if (isTauriRuntime()) {
+      await saveDocumentBinary(docHash, existingBinary);
+    }
     const touched: FolioDocumentMeta = {
       ...existingMeta,
       lastOpenedAt: Date.now(),
@@ -794,10 +799,20 @@ export async function importPdfBytes(
       if (!doc || doc.numPages < 1) {
         throw new Error('PDF contains zero readable pages.');
       }
-    } catch (err) {
+    } catch (nativeErr) {
+      // Fall back transparently to PDF.js if native PDFium fails on this device or PDF
       pdfEngine.evictDocument(docHash);
-      await deleteDocumentCompletely(docHash).catch(() => {});
-      throw err;
+      switchDocumentToPdfJs(docHash);
+      try {
+        doc = await pdfEngine.loadDocument(docHash, bytes);
+        if (!doc || doc.numPages < 1) {
+          throw new Error('PDF contains zero readable pages.');
+        }
+      } catch {
+        pdfEngine.evictDocument(docHash);
+        await deleteDocumentCompletely(docHash).catch(() => {});
+        throw nativeErr;
+      }
     }
   } else {
     // Validate PDF structure BEFORE writing to persistent storage so corrupt files don't pollute IndexedDB
@@ -966,7 +981,15 @@ export async function importDiskPdfRecord(opts: {
     return meta;
   }
 
-  const doc = await pdfEngine.loadDocument(opts.docHash, undefined, opts.byteLength);
+  const doc = await pdfEngine
+    .loadDocument(opts.docHash, undefined, opts.byteLength)
+    .catch(async (err) => {
+      if (isTauriRuntime() && !isForcedPdfJsForDocument(opts.docHash)) {
+        switchDocumentToPdfJs(opts.docHash);
+        return await pdfEngine.loadDocument(opts.docHash, undefined, opts.byteLength);
+      }
+      throw err;
+    });
   if (!doc || doc.numPages < 1) {
     pdfEngine.evictDocument(opts.docHash);
     throw new Error('PDF contains zero readable pages.');

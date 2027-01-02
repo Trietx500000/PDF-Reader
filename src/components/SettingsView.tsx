@@ -202,7 +202,10 @@ export const SettingsView: React.FC = () => {
       </header>
 
       <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-6">
-        <div className="max-w-3xl mx-auto space-y-8 pb-16">
+        <div
+          className="max-w-3xl mx-auto space-y-8"
+          style={{ paddingBottom: 'calc(4rem + var(--safe-bottom))' }}
+        >
           {/* Instant Filter Bar */}
           <div
             className="h-10 px-3 flex items-center gap-2 border folio-radius-ui"

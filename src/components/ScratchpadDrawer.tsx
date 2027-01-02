@@ -83,14 +83,13 @@ export const ScratchpadDrawer: React.FC<ScratchpadDrawerProps> = ({
   return (
     <section
       aria-label={isEpub ? 'Notes and Highlights' : 'Engineering Scratchpad'}
-      className="fixed bottom-0 left-0 right-0 h-[44vh] md:static md:h-full border-t md:border-t-0 md:border-l flex flex-col z-30 shrink-0 transition-all"
+      className="fixed bottom-0 left-0 right-0 h-[52dvh] pb-[calc(66px+var(--safe-bottom))] md:pb-0 md:static md:h-full border-t md:border-t-0 md:border-l flex flex-col z-[25] md:z-30 shrink-0 transition-all"
       style={{
         width:
           typeof window !== 'undefined' && window.innerWidth >= 768
             ? `${100 - preferences.scratchpadSplitRatio}%`
             : '100%',
         maxWidth: typeof window !== 'undefined' && window.innerWidth >= 768 ? '560px' : undefined,
-        paddingBottom: 'var(--safe-bottom)',
         backgroundColor: 'var(--bg-surface)',
         borderColor: 'var(--divider-hairline)',
         color: 'var(--text-ink)',

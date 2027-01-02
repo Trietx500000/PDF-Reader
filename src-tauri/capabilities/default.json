@@ -7,6 +7,22 @@
     "core:default",
     "os:default",
     "dialog:default",
-    "fs:default"
+    "fs:default",
+    "fs:allow-read-file",
+    "fs:allow-stat",
+    "fs:allow-open",
+    "fs:allow-read",
+    "fs:allow-seek",
+    "fs:allow-exists",
+    "fs:allow-write-file",
+    {
+      "identifier": "fs:scope",
+      "allow": [
+        "$APPDATA/**",
+        "$APPCACHE/**",
+        "$DOCUMENT/**",
+        "$DOWNLOAD/**"
+      ]
+    }
   ]
 }

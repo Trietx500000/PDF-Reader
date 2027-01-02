@@ -32,8 +32,8 @@ export const DeskContextMenus: React.FC<DeskContextMenusProps> = ({
           onClick={(e) => e.stopPropagation()}
           className="fixed z-50 w-40 py-1 border folio-radius-ui"
           style={{
-            left: Math.min(colMenu.x, window.innerWidth - 170),
-            top: Math.min(colMenu.y, window.innerHeight - 100),
+            left: Math.max(8, Math.min(colMenu.x, window.innerWidth - 170)),
+            top: Math.max(8, Math.min(colMenu.y, window.innerHeight - 100)),
             backgroundColor: 'var(--bg-surface)',
             borderColor: 'var(--border-subtle)',
             boxShadow: 'var(--shadow-float)',
@@ -62,10 +62,10 @@ export const DeskContextMenus: React.FC<DeskContextMenusProps> = ({
       {docMenu && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="fixed z-50 w-48 py-1.5 border folio-radius-ui"
+          className="fixed z-50 w-48 max-h-[60dvh] overflow-y-auto py-1.5 border folio-radius-ui"
           style={{
-            left: Math.min(docMenu.x, window.innerWidth - 205),
-            top: Math.min(docMenu.y, window.innerHeight - 220),
+            left: Math.max(8, Math.min(docMenu.x, window.innerWidth - 205)),
+            top: Math.max(8, Math.min(docMenu.y, window.innerHeight - 220)),
             backgroundColor: 'var(--bg-surface)',
             borderColor: 'var(--border-subtle)',
             boxShadow: 'var(--shadow-float)',
