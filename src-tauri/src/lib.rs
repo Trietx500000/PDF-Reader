@@ -46,7 +46,9 @@ use search_index::{
     clear_all_cached, delete_doc_cached, index_pages_cached, init_db, search_fts_filtered_cached,
     PageTextInput, SearchHit,
 };
-use serde::{Deserialize, Serialize};
+#[cfg(any(desktop, test))]
+use serde::Deserialize;
+use serde::Serialize;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
