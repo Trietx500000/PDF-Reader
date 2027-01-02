@@ -393,10 +393,10 @@ pub mod worker {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     const PINNED_PDFIUM_SHA256: Option<&str> =
         Some("2132a56ef078b6f27ba38849ac7ea13cac80f808e9f054dc5a8450075397a393");
-    #[cfg(not(any(
+    #[cfg(all(not(target_os = "android"), not(any(
         all(target_os = "windows", target_arch = "x86_64"),
         all(target_os = "linux", target_arch = "x86_64"),
-    )))]
+    ))))]
     const PINNED_PDFIUM_SHA256: Option<&str> = None;
 
     const MAX_RENDER_SIDE_PX: i32 = 4096;
@@ -565,14 +565,13 @@ pub mod worker {
                 }
                 continue;
             }
-            if let Ok(true) = ch.is_generated() {
-                if u == ' ' {
+            if let Ok(true) = ch.is_generated()
+                && u == ' ' {
                     if let Some(r) = cur.as_mut() {
                         r.pending_space = true;
                     }
                     continue;
                 }
-            }
 
             let Ok(rect) = ch.loose_bounds().or_else(|_| ch.tight_bounds()) else {
                 continue;
@@ -720,6 +719,7 @@ pub mod worker {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn verify_pdfium_path_sha256(path: &Path) -> Result<(), String> {
         if let Some(expected) = PINNED_PDFIUM_SHA256 {
             let actual = file_sha256_hex(path)?;
@@ -870,6 +870,7 @@ pub mod worker {
         Ok(frame)
     }
 
+    #[cfg(not(target_os = "android"))]
     fn file_sha256_hex(path: &Path) -> Result<String, String> {
         let mut f = File::open(path).map_err(|e| e.to_string())?;
         let mut hasher = Sha256::new();
@@ -906,8 +907,8 @@ pub mod worker {
                 candidates.push(dir.join("resources").join(PDFIUM_LIB_NAME));
                 candidates.push(dir.join(PDFIUM_LIB_NAME));
             }
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(exe_dir) = exe.parent() {
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(exe_dir) = exe.parent() {
                     candidates.push(exe_dir.join("resources").join(PDFIUM_LIB_NAME));
                     candidates.push(exe_dir.join(PDFIUM_LIB_NAME));
                     #[cfg(target_os = "macos")]
@@ -922,7 +923,6 @@ pub mod worker {
                         candidates.push(contents_dir.join("Resources").join(PDFIUM_LIB_NAME));
                     }
                 }
-            }
             // Development tree fallback (never PATH)
             candidates.push(
                 PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -934,17 +934,7 @@ pub mod worker {
                 return Err(format!("Bundled {} not found", PDFIUM_LIB_NAME));
             };
 
-            if let Some(expected) = PINNED_PDFIUM_SHA256 {
-                let actual = file_sha256_hex(&found)?;
-                if !actual.eq_ignore_ascii_case(expected) {
-                    return Err(format!(
-                        "SHA-256 verification failed for {} (expected {}, got {})",
-                        found.display(),
-                        expected,
-                        actual
-                    ));
-                }
-            }
+            verify_pdfium_path_sha256(&found)?;
             Ok(found)
         }
     }
@@ -1074,15 +1064,14 @@ pub mod worker {
                         {
                             st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
                         }
-                        if let Some(c) = st.control.pop_front() {
-                            c
-                        } else if let Some(h) = st.high.pop_front() {
-                            h
-                        } else if let Some(t) = st.text.pop_front() {
-                            t
-                        } else {
-                            st.low.pop_front().expect("checked non-empty")
-                        }
+                        let next = st
+                            .control
+                            .pop_front()
+                            .or_else(|| st.high.pop_front())
+                            .or_else(|| st.text.pop_front())
+                            .unwrap_or_else(|| st.low.pop_front().expect("checked non-empty"));
+                        drop(st);
+                        next
                     };
 
                     // Prefer out-of-process OS-sandboxed PDFium worker on desktop (Windows & Linux)
@@ -1096,7 +1085,8 @@ pub mod worker {
                             };
                             let _ = init_tx.send(Ok(status));
                             loop {
-                                match pop_next() {
+                                let job = pop_next();
+                                match job {
                                     JobPayload::Evict { doc_hash } => sandbox.evict(&doc_hash),
                                     JobPayload::Prune { keep_hashes, max_keep } => {
                                         sandbox.prune(&keep_hashes, max_keep);

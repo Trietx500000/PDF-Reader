@@ -126,18 +126,17 @@ impl<T: Send + 'static> IdleSessionCache<T> {
                         .unwrap_or_else(|e| e.into_inner());
                     wait_res.timed_out() && guard.generation == target_gen
                 };
-                if timed_out {
-                    if let Ok(mut eng) = inner.try_lock() {
-                        if eng.generation == target_gen {
+                if timed_out
+                    && let Ok(mut eng) = inner.try_lock()
+                        && eng.generation == target_gen {
                             eng.loaded = None;
+                            drop(eng);
                             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                             if st.generation == target_gen {
                                 st.watcher_running = false;
                                 break;
                             }
                         }
-                    }
-                }
             }
         });
     }
@@ -180,14 +179,13 @@ pub fn resolve_runtime_library(app: &AppHandle, custom_runtime: Option<&str>) ->
         }
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent() {
             let sibling = parent.join(file_name);
             if sibling.is_file() {
                 return Some(sibling);
             }
         }
-    }
 
     if let Ok(env_path) = std::env::var("ORT_DYLIB_PATH") {
         let p = PathBuf::from(env_path);
@@ -301,15 +299,14 @@ pub fn validate_endpoint_url(raw: &str) -> Result<String, String> {
                 "Endpoint IP address is blocked (link-local/unspecified/multicast)".to_string(),
             );
         }
-    } else if let Some(port) = parsed.port_or_known_default() {
-        if let Ok(addrs) = (host_lower.as_str(), port).to_socket_addrs() {
+    } else if let Some(port) = parsed.port_or_known_default()
+        && let Ok(addrs) = (host_lower.as_str(), port).to_socket_addrs() {
             for addr in addrs {
                 if is_blocked_endpoint_ip(addr.ip()) {
                     return Err("Endpoint resolves to a blocked IP address".to_string());
                 }
             }
         }
-    }
     Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 

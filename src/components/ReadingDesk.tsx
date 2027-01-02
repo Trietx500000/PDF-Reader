@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { FileUp } from 'lucide-react';
+import { BookOpen, FileUp, Plus } from 'lucide-react';
 import { computePageFilterStyle, getThumbnailFilterStyle } from '@/lib/themes';
 import {
   MAX_DISK_PDF_BYTES,
@@ -73,6 +73,15 @@ export const ReadingDesk: React.FC = () => {
   );
 
   const allTabs = useMemo(() => ['All', ...collections], [collections]);
+
+  const mostRecentDoc = useMemo(() => {
+    if (library.length === 0) return null;
+    let best = library[0];
+    for (let i = 1; i < library.length; i++) {
+      if (library[i].lastOpenedAt > best.lastOpenedAt) best = library[i];
+    }
+    return best;
+  }, [library]);
 
   const filteredDocs = useMemo(() => {
     const base =
@@ -312,8 +321,83 @@ export const ReadingDesk: React.FC = () => {
       <main className="flex-1 overflow-y-auto">
         <div
           className="w-full max-w-6xl mx-auto px-4 sm:px-10 pt-4 sm:pt-5"
-          style={{ paddingBottom: 'calc(4rem + var(--safe-bottom))' }}
+          style={{ paddingBottom: 'calc(5.5rem + var(--safe-bottom))' }}
         >
+          {/* Mobile "Continue Reading" Hero Card (ReadEra / Play Books / Kindle pattern) */}
+          {mostRecentDoc && activeCollection === 'All' && (
+            <section
+              aria-label="Continue reading"
+              className="md:hidden mb-5"
+            >
+              <button
+                type="button"
+                onClick={() => void openDocument(mostRecentDoc.docHash)}
+                className="folio-tactile-btn w-full p-3 flex items-center gap-3.5 text-left border folio-radius-control cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  borderColor: 'var(--divider-hairline)',
+                  boxShadow: 'var(--shadow-paper)',
+                }}
+              >
+                <div
+                  className="w-16 h-[76px] p-1 shrink-0 overflow-hidden flex items-center justify-center folio-radius-paper border"
+                  style={{
+                    backgroundColor: 'var(--bg-paper)',
+                    borderColor: 'var(--divider-hairline)',
+                    boxShadow: 'var(--shadow-cover)',
+                  }}
+                >
+                  {mostRecentDoc.thumbnailDataUrl ? (
+                    <img
+                      src={mostRecentDoc.thumbnailDataUrl}
+                      alt=""
+                      className="max-w-full max-h-full object-contain"
+                      style={{ filter: thumbFilter }}
+                    />
+                  ) : (
+                    <BookOpen size={18} style={{ color: 'var(--accent)' }} />
+                  )}
+                </div>
+
+                <div className="flex-1 min-w-0">
+                  <p
+                    className="text-[11px] font-semibold uppercase tracking-wider"
+                    style={{ color: 'var(--accent)' }}
+                  >
+                    Continue Reading
+                  </p>
+                  <p className="folio-font-reading text-[15px] font-semibold leading-snug line-clamp-2 mt-0.5">
+                    {mostRecentDoc.title}
+                  </p>
+                  <div className="mt-2 flex items-center gap-2">
+                    <div
+                      className="flex-1 h-1.5 rounded-full overflow-hidden"
+                      style={{
+                        backgroundColor:
+                          'color-mix(in srgb, var(--border-subtle) 65%, transparent)',
+                      }}
+                    >
+                      <div
+                        className="h-full rounded-full"
+                        style={{
+                          width: `${Math.max(4, Math.round(mostRecentDoc.progress * 100))}%`,
+                          backgroundColor: 'var(--accent)',
+                        }}
+                      />
+                    </div>
+                    <span
+                      className="text-[11px] font-medium tabular-nums shrink-0"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      {mostRecentDoc.format === 'epub' ? 'Ch. ' : 'p. '}
+                      {mostRecentDoc.currentPage}/{mostRecentDoc.pageCount}
+                    </span>
+                  </div>
+                </div>
+              </button>
+            </section>
+          )}
+
           <CollectionTabsBar
             allTabs={allTabs}
             activeCollection={activeCollection}
@@ -395,6 +479,23 @@ export const ReadingDesk: React.FC = () => {
           />
         </div>
       </main>
+
+      {/* Thumb-reachable Android Floating Action Button to open PDFs / EPUBs */}
+      <button
+        type="button"
+        onClick={() => void handleOpenPdfClick()}
+        disabled={importing}
+        aria-label={importing ? 'Opening document' : 'Open PDF or EPUB'}
+        className="sm:hidden folio-tactile-btn fixed right-4 z-30 h-13 px-5 flex items-center gap-2 text-sm font-semibold rounded-full folio-tray-shadow cursor-pointer active:scale-95 transition-transform"
+        style={{
+          bottom: 'calc(18px + var(--safe-bottom))',
+          backgroundColor: 'var(--accent)',
+          color: 'var(--on-accent)',
+        }}
+      >
+        <Plus size={19} strokeWidth={2.4} />
+        <span>{importing ? 'Opening…' : 'Open'}</span>
+      </button>
 
       <DeskContextMenus
         colMenu={colMenu}

@@ -31,13 +31,12 @@ fn strip_code_and_pre_blocks(lower_text: &str) -> String {
             } else {
                 None
             };
-            if let Some(close_tag) = block_end_tag {
-                if let Some(close_rel) = after.find(close_tag) {
+            if let Some(close_tag) = block_end_tag
+                && let Some(close_rel) = after.find(close_tag) {
                     out.push(' ');
                     i = pos + close_rel + close_tag.len();
                     continue;
                 }
-            }
             out.push('<');
             i = pos + 1;
         } else {

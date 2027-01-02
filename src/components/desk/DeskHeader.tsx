@@ -58,19 +58,19 @@ export const DeskHeader: React.FC<DeskHeaderProps> = ({
           </h1>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1 sm:gap-1.5">
           <button
             type="button"
             onClick={onOpenSearch}
-            className="folio-tactile-btn folio-hover h-8 px-3 sm:min-w-[190px] flex items-center justify-between gap-2 text-xs folio-radius-pill cursor-pointer"
+            className="folio-tactile-btn folio-hover h-10 w-10 sm:h-8 sm:w-auto sm:px-3 sm:min-w-[190px] sm:bg-[color-mix(in_srgb,var(--bg-surface)_84%,transparent)] flex items-center justify-center sm:justify-between gap-2 text-xs folio-radius-pill cursor-pointer"
             style={{
-              backgroundColor: 'color-mix(in srgb, var(--bg-surface) 84%, transparent)',
               color: 'var(--text-muted)',
             }}
             title="Search across all lectures and books (/ or Ctrl+Shift+F)"
+            aria-label="Search library"
           >
             <span className="flex items-center gap-2">
-              <Search size={13.5} />
+              <Search size={17} className="sm:w-[13.5px] sm:h-[13.5px]" />
               <span className="hidden sm:inline">Search library…</span>
             </span>
             <kbd
@@ -87,7 +87,7 @@ export const DeskHeader: React.FC<DeskHeaderProps> = ({
           <button
             type="button"
             onClick={onToggleComfort}
-            className="folio-tactile-btn folio-hover h-8 w-8 flex items-center justify-center text-xs font-semibold folio-radius-pill cursor-pointer"
+            className="folio-tactile-btn folio-hover h-10 w-10 sm:h-8 sm:w-8 flex items-center justify-center text-sm sm:text-xs font-semibold folio-radius-pill cursor-pointer"
             style={{
               backgroundColor: comfortOpen
                 ? 'color-mix(in srgb, var(--accent) 14%, transparent)'
@@ -104,12 +104,12 @@ export const DeskHeader: React.FC<DeskHeaderProps> = ({
           <button
             type="button"
             onClick={onOpenSettings}
-            className="folio-tactile-btn folio-hover h-8 w-8 flex items-center justify-center folio-radius-pill cursor-pointer"
+            className="folio-tactile-btn folio-hover h-10 w-10 sm:h-8 sm:w-8 flex items-center justify-center folio-radius-pill cursor-pointer"
             style={{ color: 'var(--text-muted)' }}
             title="Settings (Ctrl+,)"
             aria-label="Settings"
           >
-            <Settings size={15} />
+            <Settings size={18} className="sm:w-[15px] sm:h-[15px]" />
           </button>
 
           <input
@@ -124,7 +124,7 @@ export const DeskHeader: React.FC<DeskHeaderProps> = ({
             type="button"
             onClick={onOpenPicker}
             disabled={importing}
-            className="folio-tactile-btn h-8 px-3.5 ml-1 flex items-center gap-1.5 text-xs font-semibold folio-radius-pill cursor-pointer hover:opacity-90"
+            className="hidden sm:flex folio-tactile-btn h-8 px-3.5 ml-1 items-center gap-1.5 text-xs font-semibold folio-radius-pill cursor-pointer hover:opacity-90"
             style={{
               backgroundColor: 'var(--accent)',
               color: 'var(--on-accent)',

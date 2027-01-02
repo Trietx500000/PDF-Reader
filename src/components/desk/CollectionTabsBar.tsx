@@ -216,7 +216,7 @@ export const CollectionTabsBar: React.FC<CollectionTabsBarProps> = ({
             aria-label="Sort documents"
             value={sortBy}
             onChange={(e) => onChangeSortBy(e.target.value as DeskSortBy)}
-            className="h-7 px-2 text-xs folio-radius-control border-0 outline-none cursor-pointer"
+            className="h-9 sm:h-7 px-2.5 sm:px-2 text-xs folio-radius-control border-0 outline-none cursor-pointer"
             style={{
               backgroundColor: 'color-mix(in srgb, var(--bg-surface) 80%, transparent)',
               color: 'var(--text-ink)',
@@ -239,26 +239,26 @@ export const CollectionTabsBar: React.FC<CollectionTabsBarProps> = ({
               aria-label="Grid view"
               aria-pressed={viewMode === 'grid'}
               onClick={() => onChangeViewMode('grid')}
-              className="h-6 w-6 flex items-center justify-center folio-radius-control cursor-pointer"
+              className="h-8 w-8 sm:h-6 sm:w-6 flex items-center justify-center folio-radius-control cursor-pointer"
               style={{
                 backgroundColor: viewMode === 'grid' ? 'var(--bg-paper)' : 'transparent',
                 color: viewMode === 'grid' ? 'var(--text-ink)' : 'var(--text-muted)',
               }}
             >
-              <LayoutGrid size={13} />
+              <LayoutGrid size={14} className="sm:w-[13px] sm:h-[13px]" />
             </button>
             <button
               type="button"
               aria-label="List view"
               aria-pressed={viewMode === 'list'}
               onClick={() => onChangeViewMode('list')}
-              className="h-6 w-6 flex items-center justify-center folio-radius-control cursor-pointer"
+              className="h-8 w-8 sm:h-6 sm:w-6 flex items-center justify-center folio-radius-control cursor-pointer"
               style={{
                 backgroundColor: viewMode === 'list' ? 'var(--bg-paper)' : 'transparent',
                 color: viewMode === 'list' ? 'var(--text-ink)' : 'var(--text-muted)',
               }}
             >
-              <List size={13} />
+              <List size={14} className="sm:w-[13px] sm:h-[13px]" />
             </button>
           </div>
         </div>

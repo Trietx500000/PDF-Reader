@@ -478,13 +478,12 @@ pub fn inspect_model_directory(
             installed_bytes = installed_bytes.saturating_add(size_bytes);
         } else {
             let part_path = dir.join(format!("{}.part", f.name));
-            if let Ok(part_meta) = fs::metadata(&part_path) {
-                if part_meta.is_file() && part_meta.len() > 0 {
+            if let Ok(part_meta) = fs::metadata(&part_path)
+                && part_meta.is_file() && part_meta.len() > 0 {
                     any_exists = true;
                     installed_bytes =
                         installed_bytes.saturating_add(part_meta.len().min(f.expected_bytes));
                 }
-            }
             if f.required {
                 missing_required = true;
             }
@@ -672,8 +671,8 @@ pub async fn download_ocr_model(
             let target_path = dir.join(&file_spec.name);
 
             // Skip already-valid files cleanly so interrupted downloads can resume
-            if let Ok(meta) = fs::metadata(&target_path) {
-                if meta.is_file() && meta.len() == file_spec.expected_bytes {
+            if let Ok(meta) = fs::metadata(&target_path)
+                && meta.is_file() && meta.len() == file_spec.expected_bytes {
                     let hash_matches = match &file_spec.sha256 {
                         Some(expected) => compute_file_sha256_hex(&target_path)
                             .map(|h| h.eq_ignore_ascii_case(expected))
@@ -685,7 +684,6 @@ pub async fn download_ocr_model(
                         continue;
                     }
                 }
-            }
 
             if cancel_flag.load(Ordering::SeqCst) {
                 let _ = app_clone.emit(

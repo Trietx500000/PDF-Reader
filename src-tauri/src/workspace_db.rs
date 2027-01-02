@@ -123,11 +123,10 @@ fn canonical_cache_key(db_path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(db_path) {
         return canon;
     }
-    if let (Some(parent), Some(name)) = (db_path.parent(), db_path.file_name()) {
-        if let Ok(canon_parent) = fs::canonicalize(parent) {
+    if let (Some(parent), Some(name)) = (db_path.parent(), db_path.file_name())
+        && let Ok(canon_parent) = fs::canonicalize(parent) {
             return canon_parent.join(name);
         }
-    }
     db_path.to_path_buf()
 }
 
@@ -229,11 +228,10 @@ where
         if let Some(existing) = cache.get(&key) {
             Arc::clone(existing)
         } else {
-            if cache.len() >= MAX_CACHED_CONNS {
-                if let Some(evict_key) = cache.keys().next().cloned() {
+            if cache.len() >= MAX_CACHED_CONNS
+                && let Some(evict_key) = cache.keys().next().cloned() {
                     cache.remove(&evict_key);
                 }
-            }
             let conn = open_conn(db_path)?;
             let arc = Arc::new(Mutex::new(conn));
             cache.insert(key, Arc::clone(&arc));
@@ -675,6 +673,7 @@ pub(crate) fn register_pdf_link_cached(
     })
 }
 
+#[cfg(any(desktop, test))]
 pub(crate) fn register_pdf_links_batch(
     db_path: &Path,
     links: &[(&str, &Path, u64, i64)],

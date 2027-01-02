@@ -218,18 +218,20 @@ export const EpubViewport: React.FC<EpubViewportProps> = ({
   }, [scrollContainerRef]);
 
   // Compute paginated column geometry before navigation helpers reference pageStridePx
-  const columnGapPx = isSpread ? 56 : 40;
-  const sidePaddingPx = Math.max(16, Math.min(96, preferences.readMarginsPx));
+  const isNarrowViewport = viewportSize.w < 768;
+  const columnGapPx = isSpread ? 56 : isNarrowViewport ? 28 : 40;
+  const sidePaddingPx = isNarrowViewport
+    ? Math.max(14, Math.min(24, Math.round(preferences.readMarginsPx * 0.45)))
+    : Math.max(16, Math.min(96, preferences.readMarginsPx));
   const paginatedInnerW = useMemo(() => {
     const maxStageW = isSpread
       ? Math.min(viewportSize.w - sidePaddingPx * 2, Math.max(760, preferences.epubMeasureCh * 16.5))
-      : Math.min(viewportSize.w - sidePaddingPx * 2, Math.max(320, preferences.epubMeasureCh * 10.6));
+      : Math.min(viewportSize.w - sidePaddingPx * 2, Math.max(280, preferences.epubMeasureCh * 10.6));
     return Math.max(260, Math.round(maxStageW));
   }, [viewportSize.w, sidePaddingPx, isSpread, preferences.epubMeasureCh]);
-  const isNarrowViewport = viewportSize.w < 768;
   const paginatedInnerH = Math.max(
     240,
-    viewportSize.h - (bookZenMode ? 72 : isNarrowViewport ? 148 : 120)
+    viewportSize.h - (bookZenMode ? 56 : isNarrowViewport ? 56 : 112)
   );
   const pageStridePx = paginatedInnerW + columnGapPx;
 
@@ -629,14 +631,38 @@ export const EpubViewport: React.FC<EpubViewportProps> = ({
           if (sel && !sel.isCollapsed) return;
           const target = e.target as HTMLElement | null;
           if (target?.closest('a, button, input, textarea, [role="button"]')) return;
+          if (isPaginated && isNarrowViewport && scrollContainerRef.current) {
+            const rect = scrollContainerRef.current.getBoundingClientRect();
+            const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+            if (relX < 0.22) {
+              turnPage(isRtl ? 1 : -1);
+              return;
+            }
+            if (relX > 0.78) {
+              turnPage(isRtl ? -1 : 1);
+              return;
+            }
+          }
           if (!bookZenMode) setHudVisible(!hudVisible);
         }}
         className={`flex-1 w-full relative ${
           isPaginated ? 'overflow-hidden flex items-center justify-center' : 'overflow-y-auto'
         }`}
         style={{
-          paddingTop: isPaginated ? (bookZenMode ? 36 : 56) : bookZenMode ? 48 : 68,
-          paddingBottom: isPaginated ? (isNarrowViewport && !bookZenMode ? 84 : 52) : 108,
+          paddingTop: isNarrowViewport
+            ? 'calc(14px + var(--safe-top))'
+            : isPaginated
+              ? bookZenMode
+                ? 36
+                : 56
+              : bookZenMode
+                ? 48
+                : 68,
+          paddingBottom: isNarrowViewport
+            ? 'calc(34px + var(--safe-bottom))'
+            : isPaginated
+              ? 52
+              : 108,
         }}
       >
         {loadError ? (
@@ -760,9 +786,9 @@ export const EpubViewport: React.FC<EpubViewportProps> = ({
         )}
       </div>
 
-      {/* Edge Page Turn Controls (Single / Spread) */}
+      {/* Edge Page Turn Controls (Desktop Single / Spread — phones use tap zones & swipe) */}
       {isPaginated && pkg && (
-        <div className="pointer-events-none absolute inset-y-0 left-0 right-0 flex items-center justify-between px-3 z-20">
+        <div className="hidden md:flex pointer-events-none absolute inset-y-0 left-0 right-0 items-center justify-between px-3 z-20">
           <button
             type="button"
             disabled={isRtl ? activeSpineIndex >= pkg.spine.length - 1 && subPage >= totalSubPages - 1 : activeSpineIndex === 0 && subPage === 0}
@@ -795,10 +821,10 @@ export const EpubViewport: React.FC<EpubViewportProps> = ({
         </div>
       )}
 
-      {/* Whisper-Quiet Bottom Reading Progress Indicator (clears MobileBottomBar on phones) */}
+      {/* Whisper-Quiet Bottom Reading Progress Indicator (desktop only — mobile uses unified bottom reading footer) */}
       {pkg && chapter && !bookZenMode && (
         <div
-          className={`pointer-events-none absolute bottom-[calc(66px+var(--safe-bottom))] md:bottom-[calc(12px+var(--safe-bottom))] left-1/2 -translate-x-1/2 z-20 px-3 py-1 rounded-full text-[11px] tabular-nums whitespace-nowrap flex items-center gap-1.5 max-w-[calc(100%-24px)] transition-opacity duration-200 ${
+          className={`hidden md:flex pointer-events-none absolute bottom-[calc(12px+var(--safe-bottom))] left-1/2 -translate-x-1/2 z-20 px-3 py-1 rounded-full text-[11px] tabular-nums whitespace-nowrap items-center gap-1.5 max-w-[calc(100%-24px)] transition-opacity duration-200 ${
             hudVisible ? 'opacity-75' : 'opacity-30'
           }`}
           style={{

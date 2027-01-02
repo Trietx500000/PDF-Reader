@@ -277,10 +277,12 @@ export const createLibrarySlice: FolioSliceCreator<LibrarySlice> = (set, get) =>
     const alreadyApprovedSafe = Boolean(get().safeModeDocs[docHash]);
     const shouldQuarantine = Boolean(report && report.riskLevel === 'high' && !alreadyApprovedSafe);
 
-    // Smart Auto-Mode Detection: EPUBs always open in Read mode; landscape slide decks in Study mode; portrait books in Read mode
+    // Smart Auto-Mode Detection: on mobile phones always open in Read mode (like ReadEra/Play Books);
+    // on desktop, landscape slide decks open in Study mode and portrait books / EPUBs in Read mode.
     const isEpub = meta?.format === 'epub';
+    const isNarrowMobile = typeof window !== 'undefined' && window.innerWidth < 768;
     const isSlideDeck = !isEpub && meta ? meta.aspectRatio > 1.15 : false;
-    const autoMode: AppMode = isSlideDeck ? 'study' : 'read';
+    const autoMode: AppMode = !isNarrowMobile && isSlideDeck ? 'study' : 'read';
 
     const updatedMeta: FolioDocumentMeta | undefined = meta
       ? { ...meta, lastOpenedAt: Date.now() }
@@ -311,7 +313,10 @@ export const createLibrarySlice: FolioSliceCreator<LibrarySlice> = (set, get) =>
             return next;
           })(),
       scratchpadOpen:
-        !shouldQuarantine && isSlideDeck && s.preferences.autoOpenScratchpadForSlides,
+        !isNarrowMobile &&
+        !shouldQuarantine &&
+        isSlideDeck &&
+        s.preferences.autoOpenScratchpadForSlides,
       hudVisible: true,
       bookZenMode: false,
       selectedTextBoxId: null,

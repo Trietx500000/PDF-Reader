@@ -624,15 +624,12 @@ fn text_model_files_ready(dir: &Path) -> bool {
 }
 
 fn detect_rec_input_height(rec: &Session) -> usize {
-    if let Some(input) = rec.inputs().first() {
-        if let Some(shape) = input.dtype().tensor_shape() {
-            if let Some(&h) = shape.get(2) {
-                if (16..=96).contains(&h) {
+    if let Some(input) = rec.inputs().first()
+        && let Some(shape) = input.dtype().tensor_shape()
+            && let Some(&h) = shape.get(2)
+                && (16..=96).contains(&h) {
                     return h as usize;
                 }
-            }
-        }
-    }
     DEFAULT_REC_HEIGHT
 }
 

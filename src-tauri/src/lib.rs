@@ -56,11 +56,14 @@ use std::io::{BufRead, BufReader, Write};
 #[cfg(desktop)]
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf, Prefix};
+#[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 #[cfg(desktop)]
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+#[cfg(desktop)]
+use tauri::Emitter;
+use tauri::{AppHandle, Manager};
 
 const MAX_PDF_FILE_BYTES: u64 = 250 * 1024 * 1024;
 const MAX_PENDING_LAUNCHES: usize = 32;
@@ -77,17 +80,20 @@ struct QueuedLaunchPdf {
 
 struct LaunchFilesState(Mutex<Vec<QueuedLaunchPdf>>);
 struct ApprovedLaunchPathsState(Mutex<HashMap<String, PathBuf>>);
+#[cfg(desktop)]
 struct CloseFlushState(AtomicBool);
 
 #[cfg(desktop)]
 struct InstanceLockPathState(Mutex<Option<PathBuf>>);
 
+#[cfg(any(desktop, test))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct InstanceLockInfo {
     port: u16,
     token: String,
 }
 
+#[cfg(any(desktop, test))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ForwardLaunchMessage {
     token: String,
@@ -140,14 +146,13 @@ pub(crate) fn is_unsafe_unc_or_network_path(path: &Path) -> bool {
         return true;
     }
     for comp in path.components() {
-        if let Component::Prefix(prefix) = comp {
-            if matches!(
+        if let Component::Prefix(prefix) = comp
+            && matches!(
                 prefix.kind(),
                 Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
             ) {
                 return true;
             }
-        }
     }
     false
 }
@@ -189,8 +194,8 @@ fn percent_decode_utf8(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
                 (bytes[i + 1] as char).to_digit(16),
                 (bytes[i + 2] as char).to_digit(16),
             ) {
@@ -198,7 +203,6 @@ fn percent_decode_utf8(input: &str) -> String {
                 i += 3;
                 continue;
             }
-        }
         out.push(bytes[i]);
         i += 1;
     }
@@ -260,6 +264,7 @@ fn make_queued_launches(paths: Vec<PathBuf>) -> Vec<QueuedLaunchPdf> {
         .collect()
 }
 
+#[cfg(any(not(target_os = "android"), test))]
 fn enqueue_launch_paths(state: &LaunchFilesState, paths: Vec<PathBuf>) -> usize {
     let queued = make_queued_launches(paths);
     if queued.is_empty() {
@@ -314,18 +319,15 @@ fn read_bounded_local_pdf(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String
 
 #[cfg(desktop)]
 fn try_forward_to_existing_instance(lock_path: &Path, pdf_paths: &[PathBuf]) -> bool {
-    let raw = match fs::read_to_string(lock_path) {
-        Ok(s) => s,
-        Err(_) => return false,
+    let Ok(raw) = fs::read_to_string(lock_path) else {
+        return false;
     };
-    let lock: InstanceLockInfo = match serde_json::from_str(&raw) {
-        Ok(l) => l,
-        Err(_) => return false,
+    let Ok(lock) = serde_json::from_str::<InstanceLockInfo>(&raw) else {
+        return false;
     };
     let addr = SocketAddr::from(([127, 0, 0, 1], lock.port));
-    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
-        Ok(s) => s,
-        Err(_) => return false,
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
+        return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
@@ -338,9 +340,8 @@ fn try_forward_to_existing_instance(lock_path: &Path, pdf_paths: &[PathBuf]) -> 
             .map(|p| p.to_string_lossy().to_string())
             .collect(),
     };
-    let mut line = match serde_json::to_string(&payload) {
-        Ok(s) => s,
-        Err(_) => return false,
+    let Ok(mut line) = serde_json::to_string(&payload) else {
+        return false;
     };
     line.push('\n');
     if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
@@ -356,18 +357,16 @@ fn try_forward_to_existing_instance(lock_path: &Path, pdf_paths: &[PathBuf]) -> 
 
 #[cfg(desktop)]
 fn start_single_instance_server(app: AppHandle, lock_path: PathBuf) {
-    let token = match random_hex_token(32) {
-        Ok(t) => t,
-        Err(_) => return,
+    let Ok(token) = random_hex_token(32) else {
+        return;
     };
-    let listener = match TcpListener::bind("127.0.0.1:0") {
-        Ok(l) => l,
-        Err(_) => return,
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+        return;
     };
-    let port = match listener.local_addr() {
-        Ok(addr) => addr.port(),
-        Err(_) => return,
+    let Ok(addr) = listener.local_addr() else {
+        return;
     };
+    let port = addr.port();
 
     if let Some(parent) = lock_path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -375,26 +374,23 @@ fn start_single_instance_server(app: AppHandle, lock_path: PathBuf) {
     if let Ok(lock_json) = serde_json::to_string(&InstanceLockInfo {
         port,
         token: token.clone(),
-    }) {
-        if fs::write(&lock_path, lock_json).is_ok() {
+    })
+        && fs::write(&lock_path, lock_json).is_ok() {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
             }
         }
-    }
-    if let Some(lock_state) = app.try_state::<InstanceLockPathState>() {
-        if let Ok(mut guard) = lock_state.0.lock() {
+    if let Some(lock_state) = app.try_state::<InstanceLockPathState>()
+        && let Ok(mut guard) = lock_state.0.lock() {
             *guard = Some(lock_path);
         }
-    }
 
     std::thread::spawn(move || {
         for conn in listener.incoming() {
-            let mut stream = match conn {
-                Ok(s) => s,
-                Err(_) => continue,
+            let Ok(mut stream) = conn else {
+                continue;
             };
             let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
             let mut reader = BufReader::new((&mut stream).take(65_536));
@@ -658,9 +654,10 @@ fn apply_webview_memory_level(window: &tauri::WebviewWindow, low: bool) {
     };
     use windows_core::Interface;
 
+    // SAFETY: Runs on the WebView UI thread via Tauri's `with_webview`; COM calls target a live WebView2 controller.
     let _ = window.with_webview(move |wv| unsafe {
-        if let Ok(core) = wv.controller().CoreWebView2() {
-            if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+        if let Ok(core) = wv.controller().CoreWebView2()
+            && let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
                 let level = if low {
                     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
                 } else {
@@ -668,7 +665,6 @@ fn apply_webview_memory_level(window: &tauri::WebviewWindow, low: bool) {
                 };
                 let _ = wv19.SetMemoryUsageTargetLevel(level);
             }
-        }
     });
 }
 
@@ -693,14 +689,15 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .manage(LaunchFilesState(Mutex::new(queued_initial)))
         .manage(ApprovedLaunchPathsState(Mutex::new(HashMap::new())))
-        .manage(CloseFlushState(AtomicBool::new(false)))
         .manage(OcrDownloadState::default())
         .manage(OcrEngineState::default())
         .manage(OcrTextEngineState::default())
         .manage(PdfIngestState::default());
 
     #[cfg(desktop)]
-    let builder = builder.manage(InstanceLockPathState(Mutex::new(None)));
+    let builder = builder
+        .manage(CloseFlushState(AtomicBool::new(false)))
+        .manage(InstanceLockPathState(Mutex::new(None)));
 
     let app = builder
         .plugin(tauri_plugin_dialog::init())
@@ -770,18 +767,16 @@ pub fn run() {
                     }
                 }
                 #[cfg(target_os = "windows")]
-                if let tauri::WindowEvent::Focused(true) = event {
-                    if let Some(wv_win) = window.app_handle().get_webview_window(window.label()) {
+                if let tauri::WindowEvent::Focused(true) = event
+                    && let Some(wv_win) = window.app_handle().get_webview_window(window.label()) {
                         apply_webview_memory_level(&wv_win, false);
                     }
-                }
                 #[cfg(target_os = "windows")]
-                if let tauri::WindowEvent::Resized(_) = event {
-                    if let Some(wv_win) = window.app_handle().get_webview_window(window.label()) {
+                if let tauri::WindowEvent::Resized(_) = event
+                    && let Some(wv_win) = window.app_handle().get_webview_window(window.label()) {
                         let minimized = wv_win.is_minimized().unwrap_or(false);
                         apply_webview_memory_level(&wv_win, minimized);
                     }
-                }
             }
             let _ = (window, event);
         })
@@ -854,15 +849,12 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         #[cfg(desktop)]
-        if let tauri::RunEvent::Exit = event {
-            if let Some(lock_state) = app_handle.try_state::<InstanceLockPathState>() {
-                if let Ok(mut guard) = lock_state.0.lock() {
-                    if let Some(path) = guard.take() {
+        if let tauri::RunEvent::Exit = event
+            && let Some(lock_state) = app_handle.try_state::<InstanceLockPathState>()
+                && let Ok(mut guard) = lock_state.0.lock()
+                    && let Some(path) = guard.take() {
                         let _ = fs::remove_file(path);
                     }
-                }
-            }
-        }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let tauri::RunEvent::Opened { ref urls } = event {
             let new_paths: Vec<PathBuf> = urls

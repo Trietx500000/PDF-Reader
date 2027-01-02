@@ -515,7 +515,14 @@ export const ReaderWorkspace: React.FC<ReaderWorkspaceProps> = ({
       )}
 
       {!isQuarantined && (
-        <MobileBottomBar isEpub={isEpub} onExportPdf={handleExportPdf} />
+        <MobileBottomBar
+          isEpub={isEpub}
+          totalVisualPages={isEpub ? pageCount : pageEntries.length}
+          currentPage={currentVisual}
+          activeTitle={meta.title}
+          onJumpToPage={jumpToPage}
+          onExportPdf={handleExportPdf}
+        />
       )}
 
       {/* Pinned Reference Formula Peek Cards */}

@@ -767,14 +767,13 @@ fn inspect_sensitive_string_bytes(
                 b'd' => Some(b".dll"),
                 _ => None,
             };
-            if let Some(ext) = cand {
-                if matches_ascii_ci(&bytes[k..], ext)
+            if let Some(ext) = cand
+                && matches_ascii_ci(&bytes[k..], ext)
                     && (k + ext.len() == bytes.len()
                         || !bytes[k + ext.len()].is_ascii_alphanumeric())
                 {
                     *risky_ext_hits += 1;
                 }
-            }
         }
         k += 1;
     }
@@ -978,11 +977,10 @@ pub(super) fn scan_window_tokens(
 
         if state.in_hex_string {
             if cur == b'>' {
-                if let Some(hi) = state.hex_high_nibble.take() {
-                    if state.hex_buf.len() < MAX_SENSITIVE_HEX_BYTES {
+                if let Some(hi) = state.hex_high_nibble.take()
+                    && state.hex_buf.len() < MAX_SENSITIVE_HEX_BYTES {
                         state.hex_buf.push(hi << 4);
                     }
-                }
                 let decoded = std::mem::take(&mut state.hex_buf);
                 let ctx = state.active_string_ctx;
                 state.in_hex_string = false;
@@ -1124,15 +1122,14 @@ pub(super) fn scan_window_tokens(
                         b'd' => Some(b".dll"),
                         _ => None,
                     };
-                    if let Some(ext) = cand {
-                        if matches_ascii_ci(&chunk[i..], ext) {
+                    if let Some(ext) = cand
+                        && matches_ascii_ci(&chunk[i..], ext) {
                             let after_ok = i + ext.len() == len
                                 || !chunk[i + ext.len()].is_ascii_alphanumeric();
                             if after_ok {
                                 *risky_ext_hits += 1;
                             }
                         }
-                    }
                 }
             }
 
@@ -1253,15 +1250,13 @@ pub(super) fn scan_window_tokens(
         if cur.is_ascii_digit()
             && state.container_depth == 0
             && (state.prev_byte == 0 || is_pdf_boundary(state.prev_byte))
-        {
-            if let Some((obj_num, gen_num, end_idx)) = parse_pdf_obj_header(chunk, i) {
+            && let Some((obj_num, gen_num, end_idx)) = parse_pdf_obj_header(chunk, i) {
                 finalize_current_obj(state, counts);
                 state.current_obj_id = Some((obj_num, gen_num));
                 state.prev_byte = b'j';
                 i = end_idx;
                 continue;
             }
-        }
         if cur == b'e'
             && i + 6 <= len
             && &chunk[i..i + 6] == b"endobj"
@@ -1349,15 +1344,14 @@ pub(super) fn scan_window_tokens(
             let mut j = start;
             while j < len && name_len < name_buf.len() {
                 let b = chunk[j];
-                if b == b'#' && j + 2 < len {
-                    if let (Some(hi), Some(lo)) = (hex_val(chunk[j + 1]), hex_val(chunk[j + 2])) {
+                if b == b'#' && j + 2 < len
+                    && let (Some(hi), Some(lo)) = (hex_val(chunk[j + 1]), hex_val(chunk[j + 2])) {
                         name_buf[name_len] = (hi << 4) | lo;
                         name_len += 1;
                         had_escape = true;
                         j += 3;
                         continue;
                     }
-                }
                 if b.is_ascii_alphanumeric()
                     || b == b'_'
                     || b == b'-'

@@ -89,7 +89,7 @@ jobs:
           bun-version: latest
 
       - name: Setup Java (JDK 17)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -144,6 +144,8 @@ jobs:
         run: bun run build:fdroid
 
       - name: Cargo check (Android aarch64 — default & PDFium features)
+        env:
+          RUSTFLAGS: -D warnings
         run: |
           cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android
           cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android --features pdfium

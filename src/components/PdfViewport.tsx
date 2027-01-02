@@ -123,7 +123,13 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     baseZoom: number;
     pinching: boolean;
     targetZoom: number;
+    originX: number;
+    originY: number;
   } | null>(null);
+  const singleSwipeRef = useRef<{ x: number; y: number; time: number } | null>(null);
+  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+  const singleTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const suppressNextClickRef = useRef(false);
 
   useEffect(() => {
     setAspectOverrides(new Map());
@@ -178,6 +184,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     return () => ro.disconnect();
   }, [scrollContainerRef]);
 
+  const isNarrowViewport = containerWidth < 768;
   const isSpread =
     mode === 'read' &&
     preferences.readLayout === 'spread' &&
@@ -185,19 +192,27 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
 
   const isSinglePage = mode === 'read' && preferences.readLayout === 'single';
   const isContinuous = !isSinglePage && !isSpread;
-  const paddingTopPx = mode === 'read' ? 56 : containerWidth >= 640 ? 32 : 24;
+  const paddingTopPx = isNarrowViewport
+    ? mode === 'read'
+      ? 10
+      : 12
+    : mode === 'read'
+      ? 56
+      : 32;
 
-  const horizontalMargin =
-    mode === 'read'
+  const horizontalMargin = isNarrowViewport
+    ? 4
+    : mode === 'read'
       ? Math.min(preferences.readMarginsPx, Math.max(8, Math.floor(containerWidth * 0.08)))
       : 12;
   const basePageWidth = useMemo(() => {
-    const available = Math.max(260, containerWidth - horizontalMargin * 2 - 16);
+    const gutterAllowance = isNarrowViewport ? 0 : 16;
+    const available = Math.max(260, containerWidth - horizontalMargin * 2 - gutterAllowance);
     if (isSpread) {
       return Math.min(540, Math.floor((available - 20) / 2)) * zoom;
     }
     return Math.min(820, available) * zoom;
-  }, [containerWidth, horizontalMargin, isSpread, zoom]);
+  }, [containerWidth, horizontalMargin, isNarrowViewport, isSpread, zoom]);
 
   const entryKeys = useMemo(() => pageEntries.map((e) => e.key), [pageEntries]);
   const insertedAspects = useMemo(() => {
@@ -231,12 +246,20 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
         keys: entryKeys,
         defaultAspectRatio,
         pageWidthPx: Math.round(basePageWidth),
-        gapPx: 24,
+        gapPx: isNarrowViewport ? 10 : 24,
         aspectOverrides,
         insertedAspects,
         entryAspects,
       }),
-    [entryKeys, defaultAspectRatio, basePageWidth, aspectOverrides, insertedAspects, entryAspects]
+    [
+      entryKeys,
+      defaultAspectRatio,
+      basePageWidth,
+      isNarrowViewport,
+      aspectOverrides,
+      insertedAspects,
+      entryAspects,
+    ]
   );
 
   const stackLayoutRef = useRef(stackLayout);
@@ -375,12 +398,14 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
       }
     }
 
-    const { pageNum, scrollPageOffset } = findCenterPageAndOffset(
+    const detected = findCenterPageAndOffset(
       stackLayout,
       nextTop,
       vpH,
       paddingTopPx
     );
+    const pageNum = nextTop <= 16 ? 1 : detected.pageNum;
+    const scrollPageOffset = nextTop <= 16 ? 0 : detected.scrollPageOffset;
     pdfEngine.setPriorityFocusPage(docHash, pageNum);
     setCurrentPage(docHash, pageNum, pageEntries.length, scrollPageOffset);
   }, [
@@ -523,12 +548,12 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     }
     lastScrollTimeRef.current = now;
 
-    // Auto-retract HUD in Read mode only when visibility actually flips
-    if (mode === 'read' && preferences.autoHideTopBarInRead) {
+    // Auto-retract HUD in Read mode when scrolling down (always on narrow/mobile screens)
+    if (mode === 'read' && (preferences.autoHideTopBarInRead || isNarrowViewport)) {
       const currentlyVisible = useFolioStore.getState().hudVisible;
       if (st > lastScrollTop.current + 12 && st > 40) {
         if (currentlyVisible) setHudVisible(false);
-      } else if (st < lastScrollTop.current - 16 || st < 20) {
+      } else if (!isNarrowViewport && (st < lastScrollTop.current - 16 || st < 20)) {
         if (!currentlyVisible) setHudVisible(true);
       }
     }
@@ -548,12 +573,14 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
         el.clientHeight,
         paddingTopPx
       );
-      const { pageNum, scrollPageOffset } = findCenterPageAndOffset(
+      const detected = findCenterPageAndOffset(
         stackLayoutRef.current,
         st,
         el.clientHeight,
         paddingTopPx
       );
+      const pageNum = st <= 16 ? 1 : detected.pageNum;
+      const scrollPageOffset = st <= 16 ? 0 : detected.scrollPageOffset;
       pdfEngine.setPriorityFocusPage(docHash, pageNum);
       if (pageNum !== lastReportedPageRef.current) {
         lastReportedPageRef.current = pageNum;
@@ -798,97 +825,269 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     };
   }, [scrollContainerRef, docHash, isContinuous, paddingTopPx, setZoom]);
 
-  // Two-finger tap to Undo / three-finger tap to Redo + smooth two-finger pinch-to-zoom on touchscreens
-  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length === 2 || e.touches.length === 3) {
-      twoFingerTouchStart.current = {
-        time: Date.now(),
-        count: e.touches.length,
-        moved: false,
-      };
-    }
-    if (e.touches.length === 2) {
-      const dx = e.touches[0].clientX - e.touches[1].clientX;
-      const dy = e.touches[0].clientY - e.touches[1].clientY;
-      const dist = Math.hypot(dx, dy);
-      if (dist > 10) {
-        pinchGestureRef.current = {
-          startDist: dist,
-          baseZoom: zoom,
-          pinching: false,
-          targetZoom: zoom,
+  // Native non-passive touch listeners so two-finger pinch zooms ONLY the PDF
+  // (preventing Android WebView from zooming the app chrome) and single-page swipe works smoothly.
+  useEffect(() => {
+    const root = scrollContainerRef.current;
+    if (!root) return;
+
+    const resetPreview = () => {
+      const stack = pagesStackRef.current;
+      if (stack) {
+        stack.style.transform = '';
+        stack.style.transformOrigin = '';
+        stack.style.willChange = '';
+      }
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length === 2 || e.touches.length === 3) {
+        twoFingerTouchStart.current = {
+          time: Date.now(),
+          count: e.touches.length,
+          moved: false,
         };
       }
-    } else if (e.touches.length !== 2 && pinchGestureRef.current) {
-      pinchGestureRef.current = null;
-      if (pagesStackRef.current) {
-        pagesStackRef.current.style.transform = '';
-        pagesStackRef.current.style.transformOrigin = '';
-        pagesStackRef.current.style.willChange = '';
+      if (e.touches.length === 1 && isSinglePage && zoom <= 1.05) {
+        singleSwipeRef.current = {
+          x: e.touches[0].clientX,
+          y: e.touches[0].clientY,
+          time: Date.now(),
+        };
+      } else {
+        singleSwipeRef.current = null;
       }
-    }
-  };
-  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length >= 2) {
-      twoFingerTouchStart.current.moved = true;
-    }
-    if (e.touches.length === 2 && pinchGestureRef.current) {
-      const dx = e.touches[0].clientX - e.touches[1].clientX;
-      const dy = e.touches[0].clientY - e.touches[1].clientY;
-      const dist = Math.hypot(dx, dy);
-      const pg = pinchGestureRef.current;
-      if (Math.abs(dist - pg.startDist) > 12) {
-        if (!pg.pinching && isContinuous && scrollContainerRef.current) {
-          const root = scrollContainerRef.current;
+
+      if (e.touches.length === 2) {
+        const dx = e.touches[0].clientX - e.touches[1].clientX;
+        const dy = e.touches[0].clientY - e.touches[1].clientY;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 10 && pagesStackRef.current) {
+          const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
           const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-          const rootRect = root.getBoundingClientRect();
+          const stackRect = pagesStackRef.current.getBoundingClientRect();
+          const currentZoom = useFolioStore.getState().sidecars[docHash]?.zoom ?? 1;
+          pinchGestureRef.current = {
+            startDist: dist,
+            baseZoom: currentZoom,
+            pinching: false,
+            targetZoom: currentZoom,
+            originX: midX - stackRect.left,
+            originY: midY - stackRect.top,
+          };
+        }
+      } else if (pinchGestureRef.current) {
+        pinchGestureRef.current = null;
+        resetPreview();
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length >= 2) {
+        twoFingerTouchStart.current.moved = true;
+      }
+      if (e.touches.length === 2 && pinchGestureRef.current) {
+        // Prevent Android/iOS WebView from natively zooming the whole UI chrome
+        e.preventDefault();
+        const dx = e.touches[0].clientX - e.touches[1].clientX;
+        const dy = e.touches[0].clientY - e.touches[1].clientY;
+        const dist = Math.hypot(dx, dy);
+        const pg = pinchGestureRef.current;
+        if (Math.abs(dist - pg.startDist) > 10) {
+          if (!pg.pinching) {
+            const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+            const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+            const rootRect = root.getBoundingClientRect();
+            if (isContinuous) {
+              anchorRef.current = captureScrollAnchor(
+                stackLayoutRef.current,
+                root.scrollTop,
+                root.clientHeight,
+                paddingTopPx,
+                Math.max(0, Math.min(root.clientHeight, midY - rootRect.top))
+              );
+            }
+            if (pagesStackRef.current) {
+              const stackRect = pagesStackRef.current.getBoundingClientRect();
+              if (stackRect.width > 0) {
+                pendingCursorXRef.current = {
+                  clientX: midX,
+                  fracX: (midX - stackRect.left) / stackRect.width,
+                };
+              }
+            }
+          }
+          pg.pinching = true;
+          const scale = dist / pg.startDist;
+          const nextZoom = Math.max(0.5, Math.min(4, Number((pg.baseZoom * scale).toFixed(2))));
+          pg.targetZoom = nextZoom;
+          if (pagesStackRef.current) {
+            const stack = pagesStackRef.current;
+            const previewScale = nextZoom / Math.max(0.01, pg.baseZoom);
+            stack.style.willChange = 'transform';
+            stack.style.transformOrigin = `${pg.originX}px ${pg.originY}px`;
+            stack.style.transform = `scale(${previewScale})`;
+          }
+        }
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length < 2 && pinchGestureRef.current) {
+        const pg = pinchGestureRef.current;
+        pinchGestureRef.current = null;
+        resetPreview();
+        if (pg.pinching && Math.abs(pg.targetZoom - pg.baseZoom) >= 0.02) {
+          suppressNextClickRef.current = true;
+          setZoom(docHash, pg.targetZoom);
+          twoFingerTouchStart.current.count = 0;
+          return;
+        }
+      }
+
+      if (singleSwipeRef.current && e.changedTouches.length === 1 && e.touches.length === 0) {
+        const start = singleSwipeRef.current;
+        singleSwipeRef.current = null;
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed) {
+          const dx = e.changedTouches[0].clientX - start.x;
+          const dy = e.changedTouches[0].clientY - start.y;
+          const elapsed = Date.now() - start.time;
+          if (elapsed < 600 && Math.abs(dx) > 54 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+            suppressNextClickRef.current = true;
+            const cur = useFolioStore.getState().sidecars[docHash]?.currentPage ?? 1;
+            const next = dx < 0 ? Math.min(pageEntries.length, cur + 1) : Math.max(1, cur - 1);
+            if (next !== cur) setCurrentPage(docHash, next, pageEntries.length);
+            return;
+          }
+        }
+      }
+
+      if (
+        preferences.twoFingerTapUndo &&
+        !twoFingerTouchStart.current.moved &&
+        Date.now() - twoFingerTouchStart.current.time < 320 &&
+        e.touches.length === 0
+      ) {
+        if (twoFingerTouchStart.current.count === 2) undo();
+        else if (twoFingerTouchStart.current.count === 3) redo();
+        twoFingerTouchStart.current.count = 0;
+      }
+    };
+
+    root.addEventListener('touchstart', onTouchStart, { passive: true });
+    root.addEventListener('touchmove', onTouchMove, { passive: false });
+    root.addEventListener('touchend', onTouchEnd, { passive: true });
+    root.addEventListener('touchcancel', onTouchEnd, { passive: true });
+    return () => {
+      root.removeEventListener('touchstart', onTouchStart);
+      root.removeEventListener('touchmove', onTouchMove);
+      root.removeEventListener('touchend', onTouchEnd);
+      root.removeEventListener('touchcancel', onTouchEnd);
+      if (singleTapTimerRef.current) {
+        clearTimeout(singleTapTimerRef.current);
+        singleTapTimerRef.current = null;
+      }
+      resetPreview();
+    };
+  }, [
+    scrollContainerRef,
+    docHash,
+    isContinuous,
+    isSinglePage,
+    zoom,
+    paddingTopPx,
+    pageEntries.length,
+    preferences.twoFingerTapUndo,
+    setCurrentPage,
+    setZoom,
+    undo,
+    redo,
+  ]);
+
+  const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (suppressNextClickRef.current) {
+      suppressNextClickRef.current = false;
+      return;
+    }
+    if (selectionInfo && window.getSelection()?.isCollapsed) {
+      setSelectionInfo(null);
+      return;
+    }
+    if (mode !== 'read') return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('a, button, input, textarea, select, [role="button"], [data-note-card]')) {
+      return;
+    }
+
+    const root = scrollContainerRef.current;
+    const rect = root?.getBoundingClientRect();
+    const clickX = e.clientX;
+    const clickY = e.clientY;
+
+    // On touch/narrow screens, support double-tap-to-zoom (1.0x <-> 1.85x) & 3-zone tap navigation
+    if (isNarrowViewport && rect && root) {
+      const now = Date.now();
+      const prevTap = lastTapRef.current;
+      if (
+        prevTap &&
+        now - prevTap.time < 280 &&
+        Math.hypot(clickX - prevTap.x, clickY - prevTap.y) < 36
+      ) {
+        lastTapRef.current = null;
+        if (singleTapTimerRef.current) {
+          clearTimeout(singleTapTimerRef.current);
+          singleTapTimerRef.current = null;
+        }
+        const curZoom = useFolioStore.getState().sidecars[docHash]?.zoom ?? 1;
+        const nextZoom = curZoom > 1.25 ? 1 : 1.85;
+        if (isContinuous) {
           anchorRef.current = captureScrollAnchor(
             stackLayoutRef.current,
             root.scrollTop,
             root.clientHeight,
             paddingTopPx,
-            Math.max(0, Math.min(root.clientHeight, midY - rootRect.top))
+            Math.max(0, Math.min(root.clientHeight, clickY - rect.top))
           );
         }
-        pg.pinching = true;
-        const scale = dist / pg.startDist;
-        const nextZoom = Math.max(0.5, Math.min(4, Number((pg.baseZoom * scale).toFixed(2))));
-        pg.targetZoom = nextZoom;
-        if (pagesStackRef.current) {
-          const stack = pagesStackRef.current;
-          const previewScale = nextZoom / Math.max(0.01, pg.baseZoom);
-          stack.style.willChange = 'transform';
-          stack.style.transformOrigin = 'center top';
-          stack.style.transform = `scale(${previewScale})`;
+        if (nextZoom > 1 && pagesStackRef.current) {
+          const stackRect = pagesStackRef.current.getBoundingClientRect();
+          if (stackRect.width > 0) {
+            pendingCursorXRef.current = {
+              clientX: rect.left + rect.width / 2,
+              fracX: Math.max(0, Math.min(1, (clickX - stackRect.left) / stackRect.width)),
+            };
+          }
         }
-      }
-    }
-  };
-  const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length < 2 && pinchGestureRef.current) {
-      const pg = pinchGestureRef.current;
-      pinchGestureRef.current = null;
-      if (pagesStackRef.current) {
-        pagesStackRef.current.style.transform = '';
-        pagesStackRef.current.style.transformOrigin = '';
-        pagesStackRef.current.style.willChange = '';
-      }
-      if (pg.pinching && Math.abs(pg.targetZoom - pg.baseZoom) >= 0.02) {
-        setZoom(docHash, pg.targetZoom);
-        twoFingerTouchStart.current.count = 0;
+        setZoom(docHash, nextZoom);
         return;
       }
+
+      lastTapRef.current = { time: now, x: clickX, y: clickY };
+      if (singleTapTimerRef.current) clearTimeout(singleTapTimerRef.current);
+      const relX = (clickX - rect.left) / Math.max(1, rect.width);
+      singleTapTimerRef.current = setTimeout(() => {
+        singleTapTimerRef.current = null;
+        const curZoom = useFolioStore.getState().sidecars[docHash]?.zoom ?? 1;
+        if (isSinglePage && curZoom <= 1.05 && relX < 0.22) {
+          const cur = useFolioStore.getState().sidecars[docHash]?.currentPage ?? 1;
+          if (cur > 1) setCurrentPage(docHash, cur - 1, pageEntries.length);
+        } else if (isSinglePage && curZoom <= 1.05 && relX > 0.78) {
+          const cur = useFolioStore.getState().sidecars[docHash]?.currentPage ?? 1;
+          if (cur < pageEntries.length) setCurrentPage(docHash, cur + 1, pageEntries.length);
+        } else {
+          const curHud = useFolioStore.getState().hudVisible;
+          setHudVisible(!curHud);
+        }
+      }, 210);
+      return;
     }
-    if (
-      preferences.twoFingerTapUndo &&
-      !twoFingerTouchStart.current.moved &&
-      Date.now() - twoFingerTouchStart.current.time < 320 &&
-      e.touches.length === 0
-    ) {
-      if (twoFingerTouchStart.current.count === 2) undo();
-      else if (twoFingerTouchStart.current.count === 3) redo();
-      twoFingerTouchStart.current.count = 0;
-    }
+
+    // Desktop click toggles HUD cleanly in Read mode
+    const curHud = useFolioStore.getState().hudVisible;
+    setHudVisible(!curHud);
   };
 
   return (
@@ -898,24 +1097,26 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
-        onTouchStart={handleTouchStart}
-        onTouchMove={handleTouchMove}
-        onTouchEnd={handleTouchEnd}
-        onClick={() => {
-          if (mode === 'read') setHudVisible(true);
-          if (selectionInfo && window.getSelection()?.isCollapsed) {
-            setSelectionInfo(null);
-          }
-        }}
+        onClick={handleViewportClick}
         className={`flex-1 overflow-y-scroll overflow-x-auto pb-28 ${
-          mode === 'read' ? 'pt-14 sm:pt-16' : 'py-6 sm:py-8'
+          isNarrowViewport
+            ? 'pt-2.5'
+            : mode === 'read'
+              ? 'pt-14 sm:pt-16'
+              : 'py-6 sm:py-8'
         }`}
         style={{
+          paddingTop: isNarrowViewport
+            ? 'calc(10px + var(--safe-top))'
+            : undefined,
           paddingLeft: horizontalMargin,
           paddingRight: horizontalMargin,
-          paddingBottom: 'calc(7rem + var(--safe-bottom))',
+          paddingBottom: isNarrowViewport
+            ? 'calc(5rem + var(--safe-bottom))'
+            : 'calc(7rem + var(--safe-bottom))',
           backgroundColor: 'var(--bg-desk)',
-          scrollbarGutter: 'stable',
+          scrollbarGutter: isNarrowViewport ? 'auto' : 'stable',
+          touchAction: 'pan-x pan-y',
         }}
       >
         <div
@@ -923,7 +1124,9 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
           className={
             isSpread
               ? 'flex items-start justify-center gap-5 min-w-fit mx-auto'
-              : 'flex flex-col items-center gap-6 min-w-fit mx-auto'
+              : isNarrowViewport
+                ? 'flex flex-col items-center gap-2.5 min-w-fit mx-auto'
+                : 'flex flex-col items-center gap-6 min-w-fit mx-auto'
           }
         >
           {isContinuous && virtualWindow && virtualWindow.startIdx > 0 && (
@@ -997,9 +1200,9 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
         </div>
       </div>
 
-      {/* Quiet Edge-Hover Page Turn Controls (Single / Spread) */}
+      {/* Quiet Edge-Hover Page Turn Controls (Desktop Single / Spread — phones use tap zones & swipe) */}
       {(isSinglePage || isSpread) && (
-        <div className="pointer-events-none absolute inset-y-0 left-0 right-0 flex items-center justify-between px-3 z-20">
+        <div className="hidden md:flex pointer-events-none absolute inset-y-0 left-0 right-0 items-center justify-between px-3 z-20">
           <button
             type="button"
             disabled={currentPage <= 1}
@@ -1044,15 +1247,17 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
         </div>
       )}
 
-      {/* Quiet Bottom-Right Zoom Pill (visible on desktop, and on mobile when zoomed; lifts above bottom toolbar when stage is narrow) */}
+      {/* Quiet Bottom-Right Zoom Pill (desktop always; mobile only when zoomed in/out with quick 100% reset) */}
       <div
         className={`${
-          Math.abs(zoom - 1) >= 0.02 ? 'flex' : 'hidden md:flex'
+          Math.abs(zoom - 1) >= 0.03 ? 'flex' : 'hidden md:flex'
         } absolute right-3 md:right-4 ${
-          mode !== 'read' && containerWidth < 680
-            ? 'bottom-[calc(68px+var(--safe-bottom))]'
-            : 'bottom-[calc(68px+var(--safe-bottom))] md:bottom-[calc(16px+var(--safe-bottom))]'
-        } z-20 items-center gap-0.5 px-1.5 py-1 border folio-radius-control folio-tray-shadow text-xs tabular-nums transition-opacity duration-200 ${
+          mode === 'read' && !hudVisible
+            ? 'bottom-[calc(34px+var(--safe-bottom))] md:bottom-[calc(16px+var(--safe-bottom))]'
+            : mode !== 'read' && containerWidth < 680
+              ? 'bottom-[calc(114px+var(--safe-bottom))]'
+              : 'bottom-[calc(126px+var(--safe-bottom))] md:bottom-[calc(16px+var(--safe-bottom))]'
+        } z-20 items-center gap-0.5 px-1.5 py-1 border folio-radius-control folio-tray-shadow text-xs tabular-nums transition-[opacity,bottom] duration-200 ${
           bookZenMode
             ? 'opacity-0 pointer-events-none'
             : mode === 'read' && !hudVisible && Math.abs(zoom - 1) < 0.02

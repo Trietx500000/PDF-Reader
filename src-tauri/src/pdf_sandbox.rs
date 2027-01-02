@@ -15,63 +15,84 @@
 //!   the parent over an anonymous binary IPC pipe.
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 use std::collections::{HashMap, VecDeque};
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 use std::fs::File;
-#[cfg(any(feature = "pdfium", test))]
+#[cfg(any(
+    all(feature = "pdfium", any(target_os = "windows", target_os = "linux")),
+    test
+))]
 use std::io::{self, Read, Seek, SeekFrom, Write};
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 use std::path::{Path, PathBuf};
 
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 use crate::pdf_native::{
     NativeClipRect, NativeDocInfo, NativeExtractedPageText, NativeOpticalPaint, NativeOutlineEntry,
     NativePageMeta, NativeTextSpan,
 };
 
 pub const SANDBOX_WORKER_ARG: &str = "--pdf-sandbox-worker";
-#[cfg(any(feature = "pdfium", test))]
+#[cfg(any(
+    all(feature = "pdfium", any(target_os = "windows", target_os = "linux")),
+    test
+))]
 const MAX_FRAME_BYTES: usize = 96 * 1024 * 1024;
-#[cfg(any(feature = "pdfium", test))]
+#[cfg(any(
+    all(feature = "pdfium", any(target_os = "windows", target_os = "linux")),
+    test
+))]
 const MAX_BROKER_READ_BYTES: usize = 256 * 1024;
-#[cfg(any(feature = "pdfium", test))]
+#[cfg(any(
+    all(feature = "pdfium", any(target_os = "windows", target_os = "linux")),
+    test
+))]
 const READER_BLOCK_BYTES: usize = 64 * 1024;
-#[cfg(any(feature = "pdfium", test))]
+#[cfg(any(
+    all(feature = "pdfium", any(target_os = "windows", target_os = "linux")),
+    test
+))]
 const READER_CACHE_SLOTS: usize = 8;
-#[cfg(any(feature = "pdfium", test))]
+#[cfg(any(
+    all(feature = "pdfium", any(target_os = "windows", target_os = "linux")),
+    test
+))]
 const READER_DIRECT_BYPASS_BYTES: usize = 128 * 1024;
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 const MAX_BROKER_OPEN_FILES: usize = 4;
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 const MAX_CRASH_RETRIES_PER_DOC: u8 = 2;
 
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 const CMD_DOC_INFO: u8 = 1;
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 const CMD_PAGE_META: u8 = 2;
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 const CMD_RENDER_RGBA: u8 = 3;
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 const CMD_TEXT_SPANS: u8 = 4;
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 const CMD_OUTLINE: u8 = 5;
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 const CMD_EXTRACT_PAGE_TEXT: u8 = 6;
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 const CMD_EVICT: u8 = 7;
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 const CMD_PRUNE: u8 = 8;
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 const CMD_PING: u8 = 9;
 
-#[cfg(any(feature = "pdfium", test))]
+#[cfg(any(
+    all(feature = "pdfium", any(target_os = "windows", target_os = "linux")),
+    test
+))]
 const TAG_RESP_OK: u8 = 0x01;
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 const TAG_RESP_ERR: u8 = 0x02;
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 const TAG_READ_RANGE: u8 = 0x80;
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 const TAG_READ_DATA: u8 = 0x81;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,7 +103,10 @@ pub struct PdfSandboxStatus {
     pub details: Vec<String>,
 }
 
-#[cfg(any(feature = "pdfium", test))]
+#[cfg(any(
+    all(feature = "pdfium", any(target_os = "windows", target_os = "linux")),
+    test
+))]
 fn write_frame<W: Write>(w: &mut W, tag: u8, payload: &[u8]) -> io::Result<()> {
     if payload.len() > MAX_FRAME_BYTES {
         return Err(io::Error::new(
@@ -100,7 +124,10 @@ fn write_frame<W: Write>(w: &mut W, tag: u8, payload: &[u8]) -> io::Result<()> {
     w.flush()
 }
 
-#[cfg(any(feature = "pdfium", test))]
+#[cfg(any(
+    all(feature = "pdfium", any(target_os = "windows", target_os = "linux")),
+    test
+))]
 fn read_frame<R: Read>(r: &mut R) -> io::Result<(u8, Vec<u8>)> {
     let mut header = [0u8; 5];
     r.read_exact(&mut header)?;
@@ -119,14 +146,14 @@ fn read_frame<R: Read>(r: &mut R) -> io::Result<(u8, Vec<u8>)> {
     Ok((tag, buf))
 }
 
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 #[derive(Serialize, Deserialize)]
 struct DocOpenArgs {
     doc_id: u64,
     file_len: u64,
 }
 
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 #[derive(Serialize, Deserialize)]
 struct PageMetaArgs {
     doc_id: u64,
@@ -134,7 +161,7 @@ struct PageMetaArgs {
     page_num: usize,
 }
 
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 #[derive(Serialize, Deserialize)]
 struct RenderRgbaArgs {
     doc_id: u64,
@@ -148,7 +175,7 @@ struct RenderRgbaArgs {
     safe_mode: bool,
 }
 
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 #[derive(Serialize, Deserialize)]
 struct TextSpansArgs {
     doc_id: u64,
@@ -157,27 +184,27 @@ struct TextSpansArgs {
     rotation_deg: i32,
 }
 
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 #[derive(Serialize, Deserialize)]
 struct ExtractPageTextArgs {
     doc_id: u64,
     page_num: usize,
 }
 
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 #[derive(Serialize, Deserialize)]
 struct EvictArgs {
     doc_id: u64,
 }
 
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 #[derive(Serialize, Deserialize)]
 struct PruneArgs {
     keep_ids: Vec<u64>,
     max_keep: usize,
 }
 
-#[cfg(feature = "pdfium")]
+#[cfg(all(feature = "pdfium", any(target_os = "windows", target_os = "linux")))]
 #[derive(Serialize, Deserialize)]
 struct PingReply {
     details: Vec<String>,
@@ -499,6 +526,7 @@ mod win_os {
 
     impl Drop for SpawnedSandboxProcess {
         fn drop(&mut self) {
+            // SAFETY: Handles were owned by `SpawnedSandboxProcess` and non-null/valid before closing on drop.
             unsafe {
                 if !self.h_process.is_null() && self.h_process != INVALID_HANDLE_VALUE {
                     let _ = TerminateProcess(self.h_process, 1);
@@ -531,6 +559,7 @@ mod win_os {
     }
 
     fn create_low_il_restricted_token() -> Result<HANDLE, String> {
+        // SAFETY: Calls Win32 token APIs with valid stack out-pointers and closes intermediate handles on all paths.
         unsafe {
             let mut cur_token: HANDLE = ptr::null_mut();
             if OpenProcessToken(
@@ -607,6 +636,7 @@ mod win_os {
     }
 
     fn create_hardened_job() -> Result<HANDLE, String> {
+        // SAFETY: Initializes POD Win32 job structs, calls `SetInformationJobObject` with exact sizes, and closes handle on failure.
         unsafe {
             let h_job = CreateJobObjectW(ptr::null(), ptr::null());
             if h_job.is_null() {
@@ -676,6 +706,7 @@ mod win_os {
         let name = to_wide_nul(OsStr::new("folio.pdfium.sandbox"));
         let display = to_wide_nul(OsStr::new("Folio PDF Sandbox"));
         let desc = to_wide_nul(OsStr::new("Zero-capability PDFium renderer sandbox"));
+        // SAFETY: All NUL-terminated UTF-16 string pointers stay alive for the synchronous AppContainer API calls.
         unsafe {
             let mut sid: *mut c_void = ptr::null_mut();
             let hr = CreateAppContainerProfile(
@@ -708,6 +739,7 @@ mod win_os {
         lib_path: &Path,
         use_appcontainer: bool,
     ) -> Result<SpawnedSandboxProcess, String> {
+        // SAFETY: Manages Win32 pipes, attributes, startup info, and process/job handles with cleanup on every error path.
         unsafe {
             let mut token: HANDLE = ptr::null_mut();
             let mut ac_sid: *mut c_void = ptr::null_mut();
@@ -952,6 +984,7 @@ mod win_os {
     /// Detaches private IPC stdin/stdout handles from Win32 standard handles so no C++
     /// library (`pdfium.dll` / Skia) can corrupt the binary pipe with accidental stdout logs.
     pub fn detach_private_stdio() -> Result<(File, File), String> {
+        // SAFETY: Duplicates valid inherited Win32 stdin/stdout handles once before wrapping in owned `std::fs::File`.
         unsafe {
             let cur = GetCurrentProcess();
             let raw_in = GetStdHandle(STD_INPUT_HANDLE);
@@ -1005,6 +1038,7 @@ mod win_os {
             "Explicit Handle Whitelist & Minimal Environment Block".to_string(),
             "Brokered Pipe-Only PDF Reads (No File Paths Exposed)".to_string(),
         ];
+        // SAFETY: Passes properly sized POD mitigation policy values to `SetProcessMitigationPolicy`.
         unsafe {
             let dyn_code: DWORD = 0x1; // ProhibitDynamicCode
             if SetProcessMitigationPolicy(
@@ -1392,12 +1426,18 @@ mod linux_os {
 // Aligned 8-Slot SIEVE BlockCachedReader (fail-closed for PDFium FPDF_FILEACCESS)
 // ---------------------------------------------------------------------------
 
-#[cfg(any(feature = "pdfium", test))]
+#[cfg(any(
+    all(feature = "pdfium", any(target_os = "windows", target_os = "linux")),
+    test
+))]
 trait RangeFetcher: Send {
     fn fetch_range(&mut self, offset: u64, want: usize) -> io::Result<Vec<u8>>;
 }
 
-#[cfg(any(feature = "pdfium", test))]
+#[cfg(any(
+    all(feature = "pdfium", any(target_os = "windows", target_os = "linux")),
+    test
+))]
 #[derive(Default)]
 struct ReaderCacheSlot {
     occupied: bool,
@@ -1417,7 +1457,10 @@ struct ReaderCacheSlot {
 ///   xref tables, `/Pages` tree nodes, shared fonts, and active page streams stay hot.
 /// - Large streaming reads (>= 128 KiB) bypass the block cache so giant images never
 ///   evict hot structural blocks.
-#[cfg(any(feature = "pdfium", test))]
+#[cfg(any(
+    all(feature = "pdfium", any(target_os = "windows", target_os = "linux")),
+    test
+))]
 struct BlockCachedReader<F: RangeFetcher> {
     file_len: u64,
     pos: u64,
@@ -1426,7 +1469,10 @@ struct BlockCachedReader<F: RangeFetcher> {
     fetcher: F,
 }
 
-#[cfg(any(feature = "pdfium", test))]
+#[cfg(any(
+    all(feature = "pdfium", any(target_os = "windows", target_os = "linux")),
+    test
+))]
 impl<F: RangeFetcher> BlockCachedReader<F> {
     fn new(file_len: u64, fetcher: F) -> Self {
         Self {
@@ -1471,7 +1517,10 @@ impl<F: RangeFetcher> BlockCachedReader<F> {
     }
 }
 
-#[cfg(any(feature = "pdfium", test))]
+#[cfg(any(
+    all(feature = "pdfium", any(target_os = "windows", target_os = "linux")),
+    test
+))]
 impl<F: RangeFetcher> Read for BlockCachedReader<F> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() || self.pos >= self.file_len {
@@ -1536,7 +1585,10 @@ impl<F: RangeFetcher> Read for BlockCachedReader<F> {
     }
 }
 
-#[cfg(any(feature = "pdfium", test))]
+#[cfg(any(
+    all(feature = "pdfium", any(target_os = "windows", target_os = "linux")),
+    test
+))]
 impl<F: RangeFetcher> Seek for BlockCachedReader<F> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let next: i128 = match pos {
@@ -1952,13 +2004,12 @@ impl SandboxClient {
     }
 
     fn register_doc(&mut self, doc_hash: &str, path: &Path) -> Result<(u64, u64), String> {
-        if let Some(&id) = self.hash_to_id.get(doc_hash) {
-            if let Some((_, len)) = self.open_files.get(&id) {
+        if let Some(&id) = self.hash_to_id.get(doc_hash)
+            && let Some((_, len)) = self.open_files.get(&id) {
                 self.open_order.retain(|&x| x != id);
                 self.open_order.push_back(id);
                 return Ok((id, *len));
             }
-        }
         let file = File::open(path).map_err(|e| format!("Failed opening PDF for broker: {}", e))?;
         let len = file
             .metadata()
@@ -2007,8 +2058,8 @@ impl SandboxClient {
         }
         // Bounded 1x auto-respawn recovery on actual worker process crash for self-contained commands.
         // Guarded by a per-doc_id circuit breaker so adversarial crashing PDFs cannot amplify spawns.
-        if self.proc.is_none() {
-            if let Some(doc_id) = retryable_doc_id {
+        if self.proc.is_none()
+            && let Some(doc_id) = retryable_doc_id {
                 let count = self.crash_retries.entry(doc_id).or_insert(0);
                 if *count < MAX_CRASH_RETRIES_PER_DOC {
                     *count += 1;
@@ -2020,7 +2071,6 @@ impl SandboxClient {
                     return retry_res;
                 }
             }
-        }
         res
     }
 
@@ -2210,14 +2260,13 @@ impl SandboxClient {
     }
 
     pub fn evict(&mut self, doc_hash: &str) {
-        if let Some(&doc_id) = self.hash_to_id.get(doc_hash) {
-            if self.safe_mode_doc_ids.contains(&doc_id) {
+        if let Some(&doc_id) = self.hash_to_id.get(doc_hash)
+            && self.safe_mode_doc_ids.contains(&doc_id) {
                 // Recycle the sandbox process when a Safe View (high-risk) PDF closes
                 // so a compromised worker cannot inspect subsequent clean documents.
                 self.recycle();
                 return;
             }
-        }
         if let Some(doc_id) = self.hash_to_id.remove(doc_hash) {
             self.open_files.remove(&doc_id);
             self.open_order.retain(|&id| id != doc_id);
@@ -2393,11 +2442,10 @@ trailer << /Size 6 /Root 1 0 R >>\nstartxref\n403\n%%EOF\n";
     impl RangeFetcher for MemRangeFetcher {
         fn fetch_range(&mut self, offset: u64, want: usize) -> io::Result<Vec<u8>> {
             self.fetches += 1;
-            if let Some(limit) = self.truncate_after {
-                if self.fetches > limit {
+            if let Some(limit) = self.truncate_after
+                && self.fetches > limit {
                     return Ok(Vec::new()); // Simulate mid-file broker truncation
                 }
-            }
             let start = (offset as usize).min(self.data.len());
             let end = start.saturating_add(want.min(MAX_BROKER_READ_BYTES)).min(self.data.len());
             Ok(self.data[start..end].to_vec())

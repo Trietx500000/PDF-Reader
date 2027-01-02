@@ -235,7 +235,7 @@ export const TocSidebar: React.FC<TocSidebarProps> = ({
 
       <aside
         aria-label="Contents, Pages, and Notes"
-        className="fixed lg:static inset-y-0 left-0 w-[264px] lg:w-[228px] shrink-0 h-full border-r flex flex-col z-[48] lg:z-20 select-none folio-tray-shadow lg:shadow-none"
+        className="fixed lg:static inset-y-0 left-0 w-[84vw] max-w-[340px] lg:w-[228px] shrink-0 h-full border-r flex flex-col z-[48] lg:z-20 select-none folio-tray-shadow lg:shadow-none"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--divider-hairline)',

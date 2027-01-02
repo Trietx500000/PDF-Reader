@@ -206,8 +206,8 @@ fn build_report(input: ScanReportInput) -> PdfSecurityReport {
             obfuscated_names,
         );
     }
-    if let Some(&c) = counts.get("jbig2") {
-        if pdf_version.is_none() || !has_eof || trailing_bytes > 1024 || obfuscated_names > 0 {
+    if let Some(&c) = counts.get("jbig2")
+        && (pdf_version.is_none() || !has_eof || trailing_bytes > 1024 || obfuscated_names > 0) {
             push(
                 "jbig2_suspicious_structure",
                 "high",
@@ -216,7 +216,6 @@ fn build_report(input: ScanReportInput) -> PdfSecurityReport {
                 c,
             );
         }
-    }
     if let Some(&c) = counts.get("xfa") {
         push(
             "xfa",

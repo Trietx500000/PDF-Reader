@@ -1,9 +1,8 @@
+#[cfg(any(desktop, test))]
+use crate::workspace_db::register_pdf_links_batch;
 use crate::{
     is_unsafe_unc_or_network_path, random_hex_token, take_approved_path, validate_doc_hash,
-    workspace_db::{
-        register_pdf_link_cached, register_pdf_links_batch, resolve_linked_pdf_cached,
-        workspace_db_path,
-    },
+    workspace_db::{register_pdf_link_cached, resolve_linked_pdf_cached, workspace_db_path},
     ApprovedLaunchPathsState,
 };
 use serde::Serialize;
@@ -13,6 +12,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+#[cfg(any(desktop, test))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
@@ -612,29 +612,26 @@ pub async fn ingest_picked_uri(
             if is_unsafe_unc_or_network_path(p) {
                 return Err("Network/UNC PDF paths are not permitted".to_string());
             }
-            if let Ok(sym_meta) = fs::symlink_metadata(p) {
-                if sym_meta.file_type().is_symlink() {
+            if let Ok(sym_meta) = fs::symlink_metadata(p)
+                && sym_meta.file_type().is_symlink() {
                     return Err("Symlink PDF paths are not permitted".to_string());
                 }
-            }
         }
         FilePath::Url(ref url) => {
             let scheme = url.scheme();
             if scheme != "content" && scheme != "file" {
                 return Err(format!("Unsupported document URI scheme: {}", scheme));
             }
-            if scheme == "file" {
-                if let Ok(local_path) = url.to_file_path() {
+            if scheme == "file"
+                && let Ok(local_path) = url.to_file_path() {
                     if is_unsafe_unc_or_network_path(&local_path) {
                         return Err("Network/UNC PDF paths are not permitted".to_string());
                     }
-                    if let Ok(sym_meta) = fs::symlink_metadata(&local_path) {
-                        if sym_meta.file_type().is_symlink() {
+                    if let Ok(sym_meta) = fs::symlink_metadata(&local_path)
+                        && sym_meta.file_type().is_symlink() {
                             return Err("Symlink PDF paths are not permitted".to_string());
                         }
-                    }
                 }
-            }
         }
     }
 
@@ -830,11 +827,10 @@ pub async fn pick_and_ingest_desktop_pdfs(
 pub(crate) fn resolve_pdf_source_path(app: &AppHandle, doc_hash: &str) -> Result<Option<(PathBuf, u64)>, String> {
     let dir = pdf_store_dir(app)?;
     let managed = pdf_disk_path_in(&dir, doc_hash)?;
-    if let Ok(meta) = fs::symlink_metadata(&managed) {
-        if !meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0 {
+    if let Ok(meta) = fs::symlink_metadata(&managed)
+        && !meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0 {
             return Ok(Some((managed, meta.len())));
         }
-    }
     let db = workspace_db_path(app)?;
     resolve_linked_pdf_cached(&db, doc_hash)
 }

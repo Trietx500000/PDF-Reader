@@ -139,8 +139,8 @@ impl MixTexTokenizer {
 
         let mut bos_id = 0i64;
         let mut eos_ids: HashSet<i64> = [2, 25678].into_iter().collect();
-        if let Ok(cfg_raw) = fs::read_to_string(dir.join("config.json")) {
-            if let Ok(cfg) = serde_json::from_str::<Value>(&cfg_raw) {
+        if let Ok(cfg_raw) = fs::read_to_string(dir.join("config.json"))
+            && let Ok(cfg) = serde_json::from_str::<Value>(&cfg_raw) {
                 if let Some(id) = cfg.get("decoder_start_token_id").and_then(|v| v.as_i64()) {
                     bos_id = id;
                 }
@@ -148,14 +148,11 @@ impl MixTexTokenizer {
                     eos_ids.insert(id);
                 }
             }
-        }
-        if let Ok(gen_raw) = fs::read_to_string(dir.join("generation_config.json")) {
-            if let Ok(gen_cfg) = serde_json::from_str::<Value>(&gen_raw) {
-                if let Some(id) = gen_cfg.get("eos_token_id").and_then(|v| v.as_i64()) {
+        if let Ok(gen_raw) = fs::read_to_string(dir.join("generation_config.json"))
+            && let Ok(gen_cfg) = serde_json::from_str::<Value>(&gen_raw)
+                && let Some(id) = gen_cfg.get("eos_token_id").and_then(|v| v.as_i64()) {
                     eos_ids.insert(id);
                 }
-            }
-        }
 
         Ok(Self {
             id_to_token,
@@ -669,8 +666,9 @@ pub async fn test_ocr_endpoint(endpoint_url: String) -> Result<u16, String> {
     let url = validate_endpoint_url(&endpoint_url)?;
     tauri::async_runtime::spawn_blocking(move || {
         let agent = build_http_agent(4, 5, 0);
-        match agent.get(&url).call() {
-            Ok(resp) => Ok(resp.status()),
+        let resp = agent.get(&url).call();
+        match resp {
+            Ok(r) => Ok(r.status()),
             Err(ureq::Error::Status(code, _)) => Ok(code),
             Err(err) => Err(format!("Could not reach endpoint: {}", err)),
         }

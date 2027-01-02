@@ -205,11 +205,14 @@ export const DocumentShelf: React.FC<DocumentShelfProps> = ({
                     onOpenDocument(doc.docHash);
                   }
                 }}
-                className={`relative w-full ${
-                  doc.aspectRatio > 1.15 ? 'aspect-[4/3]' : 'aspect-[3/4]'
+                className={`relative w-full aspect-[3/4] ${
+                  doc.aspectRatio > 1.15 ? 'sm:aspect-[4/3]' : ''
                 } flex items-center justify-center transition-transform duration-150 group-hover:-translate-y-0.5 folio-radius-paper cursor-pointer overflow-hidden`}
                 style={{
-                  backgroundColor: doc.thumbnailDataUrl ? 'transparent' : 'var(--bg-paper)',
+                  backgroundColor:
+                    doc.thumbnailDataUrl && doc.aspectRatio <= 1.15
+                      ? 'transparent'
+                      : 'var(--bg-paper)',
                   boxShadow: 'var(--shadow-cover)',
                 }}
               >
@@ -290,7 +293,7 @@ export const DocumentShelf: React.FC<DocumentShelfProps> = ({
                     const r = e.currentTarget.getBoundingClientRect();
                     onOpenDocMenu(doc.docHash, r.right, r.bottom + 4);
                   }}
-                  className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity absolute top-2 right-2 w-6 h-6 flex items-center justify-center rounded-full cursor-pointer"
+                  className="hidden sm:flex opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity absolute top-2 right-2 w-6 h-6 items-center justify-center rounded-full cursor-pointer"
                   style={{
                     backgroundColor:
                       'color-mix(in srgb, var(--bg-surface) 92%, transparent)',
@@ -324,29 +327,45 @@ export const DocumentShelf: React.FC<DocumentShelfProps> = ({
                 )}
               </div>
 
-              <button
-                type="button"
-                onClick={() => onOpenDocument(doc.docHash)}
-                className="mt-2 text-left cursor-pointer"
-              >
-                <p className="folio-font-reading text-[13.5px] font-medium leading-snug line-clamp-2">
-                  {doc.title}
-                </p>
-                <p
-                  className="mt-0.5 text-xs tabular-nums truncate"
-                  style={{ color: 'var(--text-muted)' }}
+              <div className="mt-2 flex items-start justify-between gap-1">
+                <button
+                  type="button"
+                  onClick={() => onOpenDocument(doc.docHash)}
+                  className="flex-1 min-w-0 text-left cursor-pointer"
                 >
-                  {doc.format === 'epub' && doc.author ? `${doc.author} · ` : ''}
-                  {pct > 0 ? `${pct}% · ` : ''}
-                  {formatRelativeTime(doc.lastOpenedAt)}
-                </p>
-              </button>
+                  <p className="folio-font-reading text-[13.5px] font-medium leading-snug line-clamp-2">
+                    {doc.title}
+                  </p>
+                  <p
+                    className="mt-0.5 text-xs tabular-nums truncate"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {doc.format === 'epub' && doc.author ? `${doc.author} · ` : ''}
+                    {pct > 0 ? `${pct}% · ` : ''}
+                    {formatRelativeTime(doc.lastOpenedAt)}
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const r = e.currentTarget.getBoundingClientRect();
+                    onOpenDocMenu(doc.docHash, r.right, r.bottom + 4);
+                  }}
+                  className="sm:hidden folio-hover -mr-1.5 -mt-0.5 w-8 h-8 shrink-0 flex items-center justify-center rounded-full cursor-pointer"
+                  style={{ color: 'var(--text-muted)' }}
+                  aria-label={`Actions for ${doc.title}`}
+                >
+                  <MoreHorizontal size={16} />
+                </button>
+              </div>
             </div>
           );
         })}
 
         {filteredDocs.length <= 3 && (
-          <div className="flex flex-col">
+          <div className="hidden sm:flex flex-col">
             <button
               type="button"
               onClick={onOpenPicker}

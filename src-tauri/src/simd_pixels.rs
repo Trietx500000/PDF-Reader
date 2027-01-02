@@ -92,7 +92,9 @@ unsafe fn apply_optical_params_avx2(rgba: &mut [u8], p: &Q12OpticalParams) {
 
     let mut offset = 0usize;
     while offset < simd_bytes {
+        // SAFETY: `offset < simd_bytes` and `simd_bytes = len & !31`, so `ptr.add(offset)` is valid for a 32-byte unaligned load/store within `rgba`.
         let p_ptr = unsafe { ptr.add(offset) }.cast::<__m256i>();
+        // SAFETY: Unaligned AVX2 load within the verified 32-byte slice window.
         let raw = unsafe { _mm256_loadu_si256(p_ptr) };
 
         let sr = _mm256_and_si256(raw, mask_ff);
@@ -177,6 +179,7 @@ unsafe fn apply_optical_params_avx2(rgba: &mut [u8], p: &Q12OpticalParams) {
             _mm256_or_si256(r, _mm256_slli_epi32(g, 8)),
             _mm256_or_si256(_mm256_slli_epi32(bl, 16), alpha_ff),
         );
+        // SAFETY: `p_ptr` points within the 32-byte aligned remaining window of mutable slice `rgba`.
         unsafe { _mm256_storeu_si256(p_ptr, packed) };
         offset += 32;
     }

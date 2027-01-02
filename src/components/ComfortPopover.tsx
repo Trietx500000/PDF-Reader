@@ -114,7 +114,7 @@ const ComfortPopoverInner: React.FC = () => {
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="relative w-full md:w-[330px] max-h-[85dvh] overflow-y-auto p-4 pb-[calc(1rem+var(--safe-bottom))] md:pb-4 border rounded-t-[10px] md:folio-radius-ui"
+        className="relative w-full md:w-[330px] max-h-[85dvh] overflow-y-auto p-4 pb-[calc(1.25rem+var(--safe-bottom))] md:pb-4 border-t md:border rounded-t-[20px] md:folio-radius-ui"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',
@@ -122,16 +122,22 @@ const ComfortPopoverInner: React.FC = () => {
           boxShadow: 'var(--shadow-float)',
         }}
       >
+        <div className="md:hidden flex justify-center -mt-1.5 mb-2.5" aria-hidden="true">
+          <span
+            className="w-9 h-1 rounded-full"
+            style={{ backgroundColor: 'var(--border-subtle)' }}
+          />
+        </div>
         <div className="flex items-center justify-between mb-3">
-          <span className="text-xs font-semibold tracking-tight">Paper Look &amp; Comfort</span>
+          <span className="text-sm md:text-xs font-semibold tracking-tight">Paper Look &amp; Comfort</span>
           <button
             type="button"
             onClick={() => setComfortOpen(false)}
-            className="w-6 h-6 flex items-center justify-center folio-radius-ui cursor-pointer"
+            className="folio-hover w-9 h-9 md:w-6 md:h-6 flex items-center justify-center folio-radius-pill cursor-pointer"
             style={{ color: 'var(--text-muted)' }}
             aria-label="Close Paper Look popover"
           >
-            <X size={14} />
+            <X size={16} className="md:w-3.5 md:h-3.5" />
           </button>
         </div>
 

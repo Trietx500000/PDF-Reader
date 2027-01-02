@@ -76,8 +76,8 @@ fn percent_decode_str(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
                 (bytes[i + 1] as char).to_digit(16),
                 (bytes[i + 2] as char).to_digit(16),
             ) {
@@ -85,7 +85,6 @@ fn percent_decode_str(input: &str) -> String {
                 i += 3;
                 continue;
             }
-        }
         out.push(bytes[i]);
         i += 1;
     }
@@ -189,8 +188,8 @@ fn find_zip_entry_ci_with_map(
     let map = lower_map.get_or_insert_with(|| {
         let mut m = HashMap::with_capacity(archive.len());
         for i in 0..archive.len() {
-            if let Ok(e) = archive.by_index(i) {
-                let name = e.name().to_string();
+            let entry_name = archive.by_index(i).ok().map(|e| e.name().to_string());
+            if let Some(name) = entry_name {
                 m.entry(name.to_ascii_lowercase()).or_insert(name);
             }
         }
@@ -736,8 +735,8 @@ fn parse_opf_package(archive: &mut ZipArchive<File>) -> Result<EpubPackageInfo, 
         if let (Some(id), Some(raw_href)) = (
             parse_xml_attr(attrs, "id"),
             parse_xml_attr(attrs, "href"),
-        ) {
-            if let Some(resolved) = resolve_relative_zip_path(opf_dir, &raw_href) {
+        )
+            && let Some(resolved) = resolve_relative_zip_path(opf_dir, &raw_href) {
                 let media_type = parse_xml_attr(attrs, "media-type").unwrap_or_default();
                 let properties = parse_xml_attr(attrs, "properties").unwrap_or_default();
                 let prop_tokens: Vec<&str> = properties.split_whitespace().collect();
@@ -766,27 +765,23 @@ fn parse_opf_package(archive: &mut ZipArchive<File>) -> Result<EpubPackageInfo, 
                     },
                 );
             }
-        }
         scan = after + gt_rel + 1;
     }
 
-    if cover_path.is_none() {
-        if let Some(cid) = cover_meta_id {
-            if let Some(item) = manifest.get(&cid) {
-                if item.media_type.starts_with("image/") {
+    if cover_path.is_none()
+        && let Some(cid) = cover_meta_id
+            && let Some(item) = manifest.get(&cid)
+                && item.media_type.starts_with("image/") {
                     cover_path = Some(item.href.clone());
                 }
-            }
-        }
-    }
 
     let mut direction = "ltr".to_string();
     let mut spine_toc_id = ncx_id_fallback;
     let mut spine: Vec<EpubSpineItem> = Vec::new();
     let mut seen_spine = HashSet::new();
 
-    if let Some(spine_start) = find_open_tag(&o_lower, "<spine", 0) {
-        if let Some(gt_rel) = o_lower[spine_start..].find('>') {
+    if let Some(spine_start) = find_open_tag(&o_lower, "<spine", 0)
+        && let Some(gt_rel) = o_lower[spine_start..].find('>') {
             let spine_attrs = &opf_xml[spine_start + 6..spine_start + gt_rel];
             if parse_xml_attr(spine_attrs, "page-progression-direction")
                 .is_some_and(|d| d.eq_ignore_ascii_case("rtl"))
@@ -815,8 +810,8 @@ fn parse_opf_package(archive: &mut ZipArchive<File>) -> Result<EpubPackageInfo, 
                 if let Some(idref) = parse_xml_attr(attrs, "idref") {
                     let linear = !parse_xml_attr(attrs, "linear")
                         .is_some_and(|l| l.eq_ignore_ascii_case("no"));
-                    if let Some(item) = manifest.get(&idref) {
-                        if seen_spine.insert(item.id.clone()) && !item.properties.contains("nav") {
+                    if let Some(item) = manifest.get(&idref)
+                        && seen_spine.insert(item.id.clone()) && !item.properties.contains("nav") {
                             spine.push(EpubSpineItem {
                                 id: item.id.clone(),
                                 href: item.href.clone(),
@@ -824,12 +819,10 @@ fn parse_opf_package(archive: &mut ZipArchive<File>) -> Result<EpubPackageInfo, 
                                 linear,
                             });
                         }
-                    }
                 }
                 s_pos = p + igt + 1;
             }
         }
-    }
 
     if spine.is_empty() {
         for item in manifest.values() {
@@ -855,26 +848,22 @@ fn parse_opf_package(archive: &mut ZipArchive<File>) -> Result<EpubPackageInfo, 
         .collect();
 
     let mut toc: Vec<EpubTocEntry> = Vec::new();
-    if let Some(nav_href) = nav_path {
-        if let Ok((actual_nav, nav_bytes)) =
+    if let Some(nav_href) = nav_path
+        && let Ok((actual_nav, nav_bytes)) =
             find_zip_entry_ci(archive, &nav_href, MAX_XML_ENTRY_BYTES)
         {
             let nav_xml = String::from_utf8_lossy(&nav_bytes);
             toc = parse_epub3_nav_toc(&nav_xml, dir_of(&actual_nav), &spine_index_by_path);
         }
-    }
-    if toc.is_empty() {
-        if let Some(ncx_id) = spine_toc_id {
-            if let Some(ncx_item) = manifest.get(&ncx_id) {
-                if let Ok((actual_ncx, ncx_bytes)) =
+    if toc.is_empty()
+        && let Some(ncx_id) = spine_toc_id
+            && let Some(ncx_item) = manifest.get(&ncx_id)
+                && let Ok((actual_ncx, ncx_bytes)) =
                     find_zip_entry_ci(archive, &ncx_item.href, MAX_XML_ENTRY_BYTES)
                 {
                     let ncx_xml = String::from_utf8_lossy(&ncx_bytes);
                     toc = parse_ncx_toc(&ncx_xml, dir_of(&actual_ncx), &spine_index_by_path);
                 }
-            }
-        }
-    }
     if toc.is_empty() {
         toc = spine
             .iter()

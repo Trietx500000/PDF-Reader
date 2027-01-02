@@ -169,9 +169,15 @@ export const TopBar: React.FC<TopBarProps> = ({
     const report = s.securityReports[s.activeDocHash];
     return Boolean(report && report.riskLevel !== 'safe');
   });
+  const isNarrowScreen =
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false;
   const useFixedOverlay = mode === 'read' && !hasVisibleSecurityBanner;
   const autoRetract =
-    useFixedOverlay && preferences.autoHideTopBarInRead && !hudVisible && !moreOpen && !editingPage;
+    useFixedOverlay &&
+    (preferences.autoHideTopBarInRead || isNarrowScreen) &&
+    !hudVisible &&
+    !moreOpen &&
+    !editingPage;
 
   const handleToggleScratchpad = () => {
     if (!isEpub && mode === 'read') setMode('study');
@@ -194,41 +200,44 @@ export const TopBar: React.FC<TopBarProps> = ({
         onFocusCapture={() => {
           if (mode === 'read') setHudVisible(true);
         }}
-        className="w-full shrink-0 z-30 border-b transition-[transform,opacity] duration-200 flex items-center justify-between px-3 sm:px-4"
+        className="w-full shrink-0 z-30 border-b transition-[transform,opacity] duration-200 flex items-center justify-between px-1.5 sm:px-3 md:px-4"
         {...dragProps}
         style={{
           backgroundColor: 'var(--bg-chrome)',
           borderColor: 'var(--divider-hairline)',
           color: 'var(--text-ink)',
           paddingTop: 'var(--safe-top)',
-          minHeight: 'calc(42px + var(--safe-top))',
+          minHeight: 'calc(50px + var(--safe-top))',
           transform: autoRetract ? 'translateY(-100%)' : 'translateY(0)',
           opacity: autoRetract ? 0 : 1,
+          pointerEvents: autoRetract ? 'none' : 'auto',
           position: useFixedOverlay ? 'fixed' : 'relative',
           top: 0,
           left: 0,
           right: 0,
         }}
       >
-        {/* Left: Desk Back + Sidebar Toggle + Document Tabs */}
-        <div className="flex items-center gap-1 min-w-0">
+        {/* Left: Desk Back + Desktop Sidebar Toggle + Document Tabs */}
+        <div className="flex items-center gap-0.5 md:gap-1 min-w-0 shrink-0">
           <button
             type="button"
             onClick={goToDesk}
-            className="folio-tactile-btn folio-hover h-8 px-2 flex items-center gap-1 text-xs font-medium folio-radius-pill cursor-pointer shrink-0"
-            style={{ color: 'var(--text-muted)' }}
+            className="folio-tactile-btn folio-hover h-10 w-10 md:h-8 md:w-auto md:px-2 flex items-center justify-center md:justify-start gap-1 text-xs font-medium folio-radius-pill cursor-pointer shrink-0"
+            style={{ color: 'var(--text-ink)' }}
             title="Back to Reading Desk"
             aria-label="Back to Reading Desk"
           >
-            <ArrowLeft size={15} />
-            <span className="hidden md:inline">Desk</span>
+            <ArrowLeft size={18} className="md:w-[15px] md:h-[15px]" />
+            <span className="hidden md:inline" style={{ color: 'var(--text-muted)' }}>
+              Desk
+            </span>
           </button>
 
           <button
             type="button"
             onClick={() => setTocOpen(!tocOpen)}
             aria-pressed={tocOpen}
-            className="folio-tactile-btn folio-hover h-8 w-8 flex items-center justify-center folio-radius-pill cursor-pointer shrink-0"
+            className="folio-tactile-btn folio-hover hidden md:flex h-8 w-8 items-center justify-center folio-radius-pill cursor-pointer shrink-0"
             style={{
               backgroundColor: tocOpen
                 ? 'color-mix(in srgb, var(--accent) 14%, transparent)'
@@ -256,13 +265,13 @@ export const TopBar: React.FC<TopBarProps> = ({
           )}
         </div>
 
-        {/* Center: Quiet Title + Tabular Page Counter + Bookmark */}
+        {/* Center: Book/PDF Title (always visible on mobile!) + Desktop Page Counter + Bookmark */}
         <div
-          className="flex items-center justify-center gap-1.5 min-w-0 px-2 flex-1"
+          className="flex items-center justify-start md:justify-center gap-1.5 min-w-0 px-1.5 md:px-2 flex-1"
           {...dragProps}
         >
           <span
-            className="hidden sm:inline text-[13px] font-medium truncate max-w-[220px] md:max-w-[340px]"
+            className="text-[14px] md:text-[13px] font-medium truncate min-w-0 flex-1 md:flex-initial md:max-w-[340px]"
             style={{ color: 'var(--text-ink)' }}
             {...dragProps}
           >
@@ -294,7 +303,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                   }
                 }}
                 onBlur={() => setEditingPage(false)}
-                className="w-20 h-6 px-2 text-center text-xs tabular-nums border folio-radius-pill outline-none"
+                className="w-20 h-7 md:h-6 px-2 text-center text-xs tabular-nums border folio-radius-pill outline-none"
                 style={{
                   backgroundColor: 'var(--bg-paper)',
                   borderColor: 'var(--accent)',
@@ -308,7 +317,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 setPageInput(String(currentPage));
                 setEditingPage(true);
               }}
-              className="folio-hover px-2 py-0.5 text-xs tabular-nums whitespace-nowrap shrink-0 folio-radius-pill cursor-pointer transition-colors"
+              className="hidden md:inline-flex folio-hover px-2 py-0.5 text-xs tabular-nums whitespace-nowrap shrink-0 folio-radius-pill cursor-pointer transition-colors"
               style={{ color: 'var(--text-muted)' }}
               title={isEpub ? 'Click to jump to chapter' : 'Click to jump to page (Ctrl+G)'}
             >
@@ -322,7 +331,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               type="button"
               onClick={() => toggleBookmark(activeDocHash, currentPage)}
               aria-pressed={isBookmarked}
-              className="folio-tactile-btn folio-hover hidden sm:flex h-7 w-7 items-center justify-center folio-radius-pill cursor-pointer"
+              className="folio-tactile-btn folio-hover hidden md:flex h-7 w-7 items-center justify-center folio-radius-pill cursor-pointer"
               style={{ color: isBookmarked ? 'var(--ink-correct)' : 'var(--text-muted)' }}
               title={
                 isBookmarked
@@ -338,8 +347,30 @@ export const TopBar: React.FC<TopBarProps> = ({
           )}
         </div>
 
-        {/* Right: Mode Pill + Scratchpad + Search + Aa + Overflow + WindowControls */}
-        <div className="flex items-center gap-1 shrink-0">
+        {/* Right: Mobile Search + Bookmark + More / Desktop Mode Pill + Scratchpad + Search + Aa + Overflow */}
+        <div className="flex items-center gap-0.5 md:gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => openSearch(false)}
+            className="folio-tactile-btn folio-hover flex md:hidden h-10 w-10 items-center justify-center folio-radius-pill cursor-pointer"
+            style={{ color: 'var(--text-ink)' }}
+            aria-label="Search document"
+          >
+            <Search size={18} />
+          </button>
+
+          {activeDocHash && (
+            <button
+              type="button"
+              onClick={() => toggleBookmark(activeDocHash, currentPage)}
+              aria-pressed={isBookmarked}
+              className="folio-tactile-btn folio-hover flex md:hidden h-10 w-10 items-center justify-center folio-radius-pill cursor-pointer"
+              style={{ color: isBookmarked ? 'var(--ink-correct)' : 'var(--text-ink)' }}
+              aria-label={isEpub ? 'Toggle chapter bookmark' : 'Toggle page bookmark'}
+            >
+              <Bookmark size={18} fill={isBookmarked ? 'currentColor' : 'none'} />
+            </button>
+          )}
           {!isEpub && screenshotMode && (
             <button
               type="button"
@@ -444,13 +475,13 @@ export const TopBar: React.FC<TopBarProps> = ({
               aria-expanded={moreOpen}
               aria-label="Document tools and export"
               title="Tools & Export"
-              className="folio-tactile-btn folio-hover h-8 w-8 flex items-center justify-center folio-radius-pill cursor-pointer"
+              className="folio-tactile-btn folio-hover h-10 w-10 md:h-8 md:w-8 flex items-center justify-center folio-radius-pill cursor-pointer"
               style={{
                 backgroundColor: moreOpen ? 'var(--surface-hover)' : 'transparent',
                 color: moreOpen ? 'var(--text-ink)' : 'var(--text-muted)',
               }}
             >
-              <MoreHorizontal size={16} />
+              <MoreHorizontal size={18} className="md:w-4 md:h-4" />
             </button>
 
             {moreOpen && (
