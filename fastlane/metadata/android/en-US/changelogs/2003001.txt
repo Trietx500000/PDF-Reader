@@ -1,0 +1,3 @@
+• Fixed Android PDF & EPUB opening: added Rust zero-RAM content:// URI streaming ingest, SAF MIME picker & fallback, and full Tauri filesystem capability scopes.
+• Added automatic PDFium -> PDF.js fallback at import and page-render time when native PDFium cannot open a file on device.
+• Hardened mobile & tablet responsive layouts (100dvh, safe-area insets, pinch-to-zoom, swipe EPUB pagination, adaptive Scratchpad drawer, and mobile toolbar controls).

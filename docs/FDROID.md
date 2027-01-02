@@ -24,9 +24,9 @@ Folio includes built-in support for reproducible, 100% source-built F-Droid (`fd
 Ensure the repository at `https://github.com/Trietx500000/PDF-Reader` is **public**, then tag the release and grab the 40-character commit hash:
 
 ```bash
-git tag -a v2.3.0 -m "Folio v2.3.0"
+git tag -a v2.3.1 -m "Folio v2.3.1"
 git push origin main --tags
-git rev-parse v2.3.0^{commit}
+git rev-parse v2.3.1^{commit}
 ```
 
 ### 2. Fork `fdroiddata` & Add `metadata/app.folio.reader.yml`
@@ -35,7 +35,7 @@ git rev-parse v2.3.0^{commit}
    ```bash
    git checkout -b app.folio.reader
    ```
-3. Create `metadata/app.folio.reader.yml` and paste the recipe below (replacing `<40_CHAR_COMMIT_SHA_OF_v2.3.0>` with the output of `git rev-parse v2.3.0^{commit}`):
+3. Create `metadata/app.folio.reader.yml` and paste the recipe below (replacing `<40_CHAR_COMMIT_SHA_OF_v2.3.1>` with the output of `git rev-parse v2.3.1^{commit}`):
 
 ```yaml
 Categories:
@@ -54,9 +54,9 @@ RepoType: git
 Repo: https://github.com/Trietx500000/PDF-Reader.git
 
 Builds:
-  - versionName: 2.3.0
-    versionCode: 2003000
-    commit: <40_CHAR_COMMIT_SHA_OF_v2.3.0>
+  - versionName: 2.3.1
+    versionCode: 2003001
+    commit: <40_CHAR_COMMIT_SHA_OF_v2.3.1>
     output: src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
     srclibs:
       - rustup@1.27.1
@@ -96,8 +96,8 @@ Builds:
 AutoUpdateMode: Version
 UpdateCheckMode: Tags
 UpdateCheckData: src-tauri/tauri.conf.json|"versionCode":\s*(\d+)|.|src-tauri/tauri.conf.json|"version":\s*"([^"]+)"
-CurrentVersion: 2.3.0
-CurrentVersionCode: 2003000
+CurrentVersion: 2.3.1
+CurrentVersionCode: 2003001
 ```
 
 ### 3. Validate Locally (Optional) & Open Merge Request

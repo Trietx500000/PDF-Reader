@@ -1,6 +1,6 @@
 # Folio — Warm Tactile Academic PDF Reader, Study & Homework Studio
 
-Folio (**v2.3.0**, [MIT Licensed](LICENSE)) is a cross-platform (Windows, macOS, Linux, Android APK, F-Droid-ready source build, and offline-installable PWA) PDF & EPUB reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
+Folio (**v2.3.1**, [MIT Licensed](LICENSE)) is a cross-platform (Windows, macOS, Linux, Android APK, F-Droid-ready source build, and offline-installable PWA) PDF & EPUB reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
 
 ---
 
@@ -168,14 +168,21 @@ Folio includes Fastlane store metadata (`fastlane/metadata/android/en-US/`) and 
 - **CI (`.github/workflows/ci.yml`):** Runs `audit:paths`, `bun test`, `bun run build` (`tsc --noEmit && vite build`), and `cargo test` across Ubuntu (`ubuntu-22.04`), Windows (`windows-latest`), and macOS (`macos-latest`) on every push and PR to `main`.
 - **Desktop Release Installers (`.github/workflows/release.yml`):** Builds Windows (`.msi`, `-setup.exe`), macOS Universal Apple Silicon + Intel (`.dmg`, `.app.tar.gz`), and Linux (`.deb`, `.rpm`, `.AppImage`), and publishes them to GitHub Releases on `v*` tags (supporting optional Apple/Tauri signing secrets when present):
   ```bash
-  git tag -a v2.3.0 -m "Folio v2.3.0"
-  git push origin v2.3.0
+  git tag -a v2.3.1 -m "Folio v2.3.1"
+  git push origin v2.3.1
   ```
   Or run **Release Desktop Installers -> Run workflow** manually to build and upload installer workflow artifacts.
 
 ---
 
 ## Release Notes
+
+### v2.3.1
+
+**Fixed & Improved**
+- **Android PDF & EPUB Opening Architecture:** Added Rust `ingest_picked_uri` (`content://` and local path zero-WebView-RAM streaming), MIME-based Android SAF picker options with unfiltered fallback, required `tauri-plugin-fs` capability scopes (`stat`, `open`, `read`, `seek`, `read-file`, `write-file`), `libc++_shared.so` bundling check in `android-apk.yml`, and automatic PDFium → PDF.js fallback at both import and page render time.
+- **Mobile & Tablet Responsive Layouts:** Updated root containers and modals for `100dvh`, notch/gesture safe areas (`--safe-top`, `--safe-bottom`), pinch-to-zoom, horizontal EPUB swipe pagination, responsive Sketchpad drawer sizing, and clean phone/tablet toolbar controls.
+- **Android CI Guardrails:** Added an `android-check` job in `.github/workflows/ci.yml` validating `build:fdroid` and `aarch64-linux-android` cross-compilation (`default` and `--features pdfium`).
 
 ### v2.3.0
 
