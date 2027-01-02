@@ -52,8 +52,10 @@ jobs:
             NDK_PATH="${ANDROID_HOME}/ndk/27.2.12479018"
           fi
 
-          echo "NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+          {
+            echo "NDK_HOME=${NDK_PATH}"
+            echo "ANDROID_NDK_HOME=${NDK_PATH}"
+          } >> "$GITHUB_ENV"
 
           TOOLCHAIN_BIN="${NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           if [ -x "${TOOLCHAIN_BIN}/aarch64-linux-android24-clang" ]; then
@@ -62,9 +64,11 @@ jobs:
             CC_BIN="$(find "${TOOLCHAIN_BIN}" -maxdepth 1 -name 'aarch64-linux-android*-clang' | sort -V | head -n 1)"
           fi
 
-          echo "CC_aarch64_linux_android=${CC_BIN}" >> "$GITHUB_ENV"
-          echo "AR_aarch64_linux_android=${TOOLCHAIN_BIN}/llvm-ar" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${CC_BIN}" >> "$GITHUB_ENV"
+          {
+            echo "CC_aarch64_linux_android=${CC_BIN}"
+            echo "AR_aarch64_linux_android=${TOOLCHAIN_BIN}/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${CC_BIN}"
+          } >> "$GITHUB_ENV"
 
       - name: Setup Rust toolchain (aarch64-linux-android)
         uses: dtolnay/rust-toolchain@stable
