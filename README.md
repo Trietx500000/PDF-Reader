@@ -1,6 +1,6 @@
 # Folio — Warm Tactile Academic PDF Reader, Study & Homework Studio
 
-Folio (**v2.2.1**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF & EPUB reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
+Folio (**v2.3.0**, [MIT Licensed](LICENSE)) is a cross-platform (Windows, macOS, Linux, Android APK, F-Droid-ready source build, and offline-installable PWA) PDF & EPUB reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
 
 ---
 
@@ -158,6 +158,9 @@ bun run tauri android dev
 bun run tauri android build -- --apk
 ```
 
+### F-Droid Reproducible Source Build (`VITE_FDROID=1`)
+Folio includes Fastlane store metadata (`fastlane/metadata/android/en-US/`) and a dedicated privacy/FOSS config (`src-tauri/tauri.fdroid.conf.json`) that builds 100% from source using `npm` + `pdfjs-dist` (no prebuilt native blobs) and strips external Google Fonts connections on startup. See [docs/FDROID.md](docs/FDROID.md) for the complete `fdroiddata` recipe and submission steps.
+
 ---
 
 ## Automated CI & Releases (GitHub Actions)
@@ -165,14 +168,20 @@ bun run tauri android build -- --apk
 - **CI (`.github/workflows/ci.yml`):** Runs `audit:paths`, `bun test`, `bun run build` (`tsc --noEmit && vite build`), and `cargo test` across Ubuntu (`ubuntu-22.04`), Windows (`windows-latest`), and macOS (`macos-latest`) on every push and PR to `main`.
 - **Desktop Release Installers (`.github/workflows/release.yml`):** Builds Windows (`.msi`, `-setup.exe`), macOS Universal Apple Silicon + Intel (`.dmg`, `.app.tar.gz`), and Linux (`.deb`, `.rpm`, `.AppImage`), and publishes them to GitHub Releases on `v*` tags (supporting optional Apple/Tauri signing secrets when present):
   ```bash
-  git tag -a v2.2.1 -m "Folio v2.2.1"
-  git push origin v2.2.1
+  git tag -a v2.3.0 -m "Folio v2.3.0"
+  git push origin v2.3.0
   ```
   Or run **Release Desktop Installers -> Run workflow** manually to build and upload installer workflow artifacts.
 
 ---
 
 ## Release Notes
+
+### v2.3.0
+
+**Added & Hardened**
+- **Open-Source Licensing & F-Droid Readiness:** Added root [LICENSE](LICENSE) (`MIT`), SPDX license declarations in `package.json` and `src-tauri/Cargo.toml`, pinned Android `minSdkVersion = 24` and `versionCode = 2003000` in `src-tauri/tauri.conf.json`, added complete Fastlane metadata (`fastlane/metadata/android/en-US/`), and documented the `fdroiddata` build recipe in [docs/FDROID.md](docs/FDROID.md).
+- **Privacy Build Mode (`VITE_FDROID=1` & `tauri.fdroid.conf.json`):** Added `fdroidPrivacyPlugin()` in `vite.config.ts` and `src-tauri/tauri.fdroid.conf.json` so F-Droid builds make zero startup requests to `fonts.googleapis.com` / `fonts.gstatic.com` while keeping Google Fonts enabled on standard Desktop, Web, and GitHub Release builds; compile-time `#[cfg(...)]`-gated desktop ONNX Runtime archive URLs out of Android binaries.
 
 ### v2.2.1
 
@@ -388,6 +397,8 @@ bun run tauri android build -- --apk
 │   ├── store/            # Zustand store composed from slices (library, sidecar, ui, security, save scheduler)
 │   ├── styles/           # Tailwind v4, KaTeX, tactile stationery CSS tokens & paper templates
 │   └── types/            # TypeScript schema for sidecars, fonts & preferences
+├── docs/                 # Packaging & F-Droid submission guide (FDROID.md)
+├── fastlane/             # F-Droid / Fastlane Android store metadata, icon, screenshots & changelogs
 ├── src-tauri/
 │   ├── src/              # Tauri v2 backend (lib.rs, pdf_native.rs, pdf_sandbox.rs, epub_native.rs,
 │   │                     # pdf_store.rs, search_index.rs, simd_pixels.rs, workspace_db.rs,
@@ -396,8 +407,10 @@ bun run tauri android build -- --apk
 │   ├── tests/            # Rust integration tests (rust_challenger.rs) & perf_bench.rs benchmarks
 │   ├── Cargo.toml        # Rust crate config (rusqlite bundled, tauri plugins)
 │   ├── tauri.conf.json   # Tauri v2 cross-platform app & bundle config
+│   ├── tauri.fdroid.conf.json # F-Droid source-only npm + strict offline CSP override
 │   └── tauri.macos.conf.json # macOS overrides (native window decorations)
 ├── tests/                # Unit test suites (bun test: security, encryption, exporter, toolbar, shortcuts, themes, store, search, storage, fonts, math XSS, cross-platform parity, adversarial regressions)
+├── LICENSE               # MIT open-source license
 ├── index.html            # PWA metadata & Google Fonts stylesheet
 └── vite.config.ts        # Vite + Tailwind v4 + Workbox PWA configuration
 ```

@@ -586,6 +586,9 @@ pub struct PickedPdfOutcome {
 }
 
 #[cfg(any(desktop, test))]
+type IngestSlotOutcome = Result<(LaunchIngestedPdf, Option<(PathBuf, i64)>), String>;
+
+#[cfg(any(desktop, test))]
 fn ingest_picked_paths_parallel(
     paths: &[PathBuf],
     dir: &Path,
@@ -594,7 +597,7 @@ fn ingest_picked_paths_parallel(
     use_db_cache: bool,
 ) -> Result<Vec<PickedPdfOutcome>, String> {
     let total = paths.len();
-    let slots: Vec<Mutex<Option<Result<(LaunchIngestedPdf, Option<(PathBuf, i64)>), String>>>> =
+    let slots: Vec<Mutex<Option<IngestSlotOutcome>>> =
         (0..total).map(|_| Mutex::new(None)).collect();
     let next_idx = AtomicUsize::new(0);
     let worker_count = std::thread::available_parallelism()

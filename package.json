@@ -1,6 +1,7 @@
 {
   "name": "folio",
-  "version": "2.2.1",
+  "version": "2.3.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,6 +11,7 @@
     "test": "bun test",
     "test:ci": "bun test --randomize",
     "typecheck": "tsc --noEmit",
+    "build:fdroid": "tsc --noEmit && vite build --mode fdroid",
     "tauri": "tauri",
     "audit:paths": "bun scripts/audit-paths.ts",
     "verify:ci": "bun scripts/verify-ci.ts"

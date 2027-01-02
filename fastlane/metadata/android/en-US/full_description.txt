@@ -1,0 +1,10 @@
+Folio is a calm, offline-first PDF & EPUB 2/3 reader, academic study workspace, and non-destructive document annotator built around low-glare stationery aesthetics.
+
+Features:
+• Fast PDF & EPUB 2/3 Reading: Virtualized 10,000+ page continuous, single-page, and two-page spread layouts, table of contents, bookmarks, RTL support, and instant full-text SQLite FTS5 search.
+• Non-Destructive Sidecar Annotations: Original files are never modified in place. Highlights, freehand vector ink, multiply highlighter, Markdown + KaTeX sticky notes, Formula Peek cards, and inserted study sheets are saved cleanly alongside your library.
+• Pull-Out Study Scratchpad: Side-by-side or bottom-sheet scratchpad with dot, grid, ruled, Cornell, and blank paper templates.
+• Homework & Form Editor: Typewriter text boxes with baseline snapping, live KaTeX math blocks, stamps, color-sampling whiteouts, pasted images, and page organization (reorder, rotate, extract).
+• 10 Low-Glare Themes & 5 Paper Looks: Warm Washi, Kindle E-Ink, Penguin Classic, Moleskine Ivory, Swiss Grid, Kyoto Moss, Nordic Fjord, Obsidian Espresso, Tokyo Midnight, and Cyanotype — paired with Original, Warm Paper, Smart Dark, Grayscale, and Clean Scans filters.
+• Export Studio & Workspace Backups: Export flattened PDFs with optional AES-256 / AES-128 password encryption, custom page ranges, watermarks, PNG/ZIP bundles, and portable workspace .zip backups.
+• Privacy & Pre-Parse Security Gate: Deep static inspection before opening untrusted PDFs or EPUBs, with Quarantine Gate and Safe View. Zero accounts, zero ads, zero analytics or telemetry.

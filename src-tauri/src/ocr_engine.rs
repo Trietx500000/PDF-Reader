@@ -254,33 +254,40 @@ fn model_files_ready(dir: &Path) -> bool {
 }
 
 fn runtime_download_spec() -> Option<(&'static str, bool, &'static str)> {
-    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        Some((
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        return Some((
             "https://github.com/microsoft/onnxruntime/releases/download/v1.23.0/onnxruntime-win-x64-1.23.0.zip",
             true,
             "72c23470310ec79a7d42d27fe9d257e6c98540c73fa5a1db1f67f538c6c16f2f",
-        ))
-    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        Some((
+        ));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        return Some((
             "https://github.com/microsoft/onnxruntime/releases/download/v1.23.0/onnxruntime-linux-x64-1.23.0.tgz",
             false,
             "b6deea7f2e22c10c043019f294a0ea4d2a6c0ae52a009c34847640db75ec5580",
-        ))
-    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Some((
+        ));
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        return Some((
             "https://github.com/microsoft/onnxruntime/releases/download/v1.23.0/onnxruntime-osx-arm64-1.23.0.tgz",
             false,
             "8182db0ebb5caa21036a3c78178f17fabb98a7916bdab454467c8f4cf34bcfdf",
-        ))
-    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        Some((
+        ));
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        return Some((
             "https://github.com/microsoft/onnxruntime/releases/download/v1.23.0/onnxruntime-osx-x86_64-1.23.0.tgz",
             false,
             "a8e43edcaa349cbfc51578a7fc61ea2b88793ccf077b4bc65aca58999d20cf0f",
-        ))
-    } else {
-        None
+        ));
     }
+    #[allow(unreachable_code)]
+    None
 }
 
 fn extract_latex_from_endpoint_body(body: &str) -> String {

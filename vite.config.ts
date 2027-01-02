@@ -102,11 +102,41 @@ function pdfjsStandardFontsPlugin(): Plugin {
   };
 }
 
-export default defineConfig({
+function isFdroidBuildMode(mode?: string): boolean {
+  return (
+    mode === 'fdroid' ||
+    process.env.VITE_FDROID === '1' ||
+    process.env.VITE_FDROID === 'true'
+  );
+}
+
+/**
+ * Strips remote Google Fonts `<link>` / `<noscript>` tags when building the
+ * F-Droid flavor (`--mode fdroid` or `VITE_FDROID=1`) so startup makes zero
+ * connections to `fonts.googleapis.com` or `fonts.gstatic.com`, while keeping
+ * Google Fonts intact on standard Desktop, Web, and GitHub Release builds.
+ */
+function fdroidPrivacyPlugin(fdroidMode: boolean): Plugin {
+  return {
+    name: 'folio-fdroid-privacy',
+    transformIndexHtml(html) {
+      if (!fdroidMode) return html;
+      return html
+        .replace(/<noscript>[\s\S]*?fonts\.googleapis\.com[\s\S]*?<\/noscript>\s*/gi, '')
+        .replace(/<link[^>]*fonts\.googleapis\.com[^>]*>\s*/gi, '')
+        .replace(/<link[^>]*fonts\.gstatic\.com[^>]*>\s*/gi, '');
+    },
+  };
+}
+
+export default defineConfig(({ mode }) => {
+  const isFdroidBuild = isFdroidBuildMode(mode);
+  return {
   plugins: [
     react(),
     tailwindcss(),
     pdfjsStandardFontsPlugin(),
+    fdroidPrivacyPlugin(isFdroidBuild),
     VitePWA({
       registerType: 'autoUpdate',
       injectRegister: null,
@@ -159,33 +189,35 @@ export default defineConfig({
         cleanupOutdatedCaches: true,
         clientsClaim: true,
         skipWaiting: true,
-        runtimeCaching: [
-          {
-            urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
-            handler: 'StaleWhileRevalidate',
-            options: {
-              cacheName: 'google-fonts-stylesheets',
-              expiration: {
-                maxEntries: 10,
-                maxAgeSeconds: 60 * 60 * 24 * 365,
+        runtimeCaching: isFdroidBuild
+          ? []
+          : [
+              {
+                urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
+                handler: 'StaleWhileRevalidate',
+                options: {
+                  cacheName: 'google-fonts-stylesheets',
+                  expiration: {
+                    maxEntries: 10,
+                    maxAgeSeconds: 60 * 60 * 24 * 365,
+                  },
+                },
               },
-            },
-          },
-          {
-            urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
-            handler: 'CacheFirst',
-            options: {
-              cacheName: 'google-fonts-webfonts',
-              expiration: {
-                maxEntries: 100,
-                maxAgeSeconds: 60 * 60 * 24 * 365,
+              {
+                urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
+                handler: 'CacheFirst',
+                options: {
+                  cacheName: 'google-fonts-webfonts',
+                  expiration: {
+                    maxEntries: 100,
+                    maxAgeSeconds: 60 * 60 * 24 * 365,
+                  },
+                  cacheableResponse: {
+                    statuses: [0, 200],
+                  },
+                },
               },
-              cacheableResponse: {
-                statuses: [0, 200],
-              },
-            },
-          },
-        ],
+            ],
       },
     }),
     tauriSwCleanupPlugin(),
@@ -233,4 +265,5 @@ export default defineConfig({
       },
     },
   },
+  };
 });

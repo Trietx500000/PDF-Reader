@@ -215,7 +215,39 @@ function checkVersionSync(): void {
   if (unique.size !== 1 || !pkg.version) {
     fail(`Version mismatch detected: ${JSON.stringify(versions, null, 2)}`);
   }
-  console.log(`[verify:ci]    All manifests aligned at v${pkg.version}`);
+
+  const semverParts = String(pkg.version)
+    .split('.')
+    .map((n: string) => Number(n));
+  if (semverParts.length !== 3 || semverParts.some((n: number) => !Number.isInteger(n) || n < 0)) {
+    fail(`Invalid semver "${pkg.version}" in package.json`);
+  }
+  const expectedVersionCode =
+    semverParts[0] * 1_000_000 + semverParts[1] * 1_000 + semverParts[2];
+  const actualVersionCode = tauriConf?.bundle?.android?.versionCode;
+  if (actualVersionCode !== expectedVersionCode) {
+    fail(
+      `Android versionCode mismatch in src-tauri/tauri.conf.json: expected ${expectedVersionCode} for v${pkg.version}, got ${actualVersionCode}`
+    );
+  }
+
+  const fastlaneDir = path.join(ROOT, 'fastlane', 'metadata', 'android', 'en-US');
+  const changelogFile = path.join(fastlaneDir, 'changelogs', `${expectedVersionCode}.txt`);
+  if (!fs.existsSync(changelogFile)) {
+    fail(
+      `Missing Fastlane changelog for versionCode ${expectedVersionCode}: fastlane/metadata/android/en-US/changelogs/${expectedVersionCode}.txt`
+    );
+  }
+  const changelogBytes = fs.readFileSync(changelogFile).byteLength;
+  if (changelogBytes === 0 || changelogBytes > 500) {
+    fail(
+      `Fastlane changelog ${expectedVersionCode}.txt must be 1..500 UTF-8 bytes (got ${changelogBytes})`
+    );
+  }
+
+  console.log(
+    `[verify:ci]    All manifests aligned at v${pkg.version} (Android versionCode ${expectedVersionCode})`
+  );
 }
 
 function checkTauriPlatformResources(): void {
