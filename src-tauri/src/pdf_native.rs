@@ -372,9 +372,12 @@ pub mod worker {
     };
     use crate::pdf_sandbox::PdfSandboxStatus;
     use pdfium_render::prelude::*;
+    #[cfg(not(target_os = "android"))]
     use sha2::{Digest, Sha256};
     use std::collections::{HashMap, HashSet, VecDeque};
+    #[cfg(not(target_os = "android"))]
     use std::fs::File;
+    #[cfg(not(target_os = "android"))]
     use std::io::Read;
     use std::path::{Path, PathBuf};
     use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
