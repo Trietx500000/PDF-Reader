@@ -7,6 +7,18 @@ on:
     branches: [main]
 
 jobs:
+  lint-workflows:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Run actionlint (YAML, expressions & shellcheck)
+        shell: bash
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash | bash -s -- latest /tmp
+          /tmp/actionlint
+
   verify:
     strategy:
       fail-fast: false

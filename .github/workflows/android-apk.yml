@@ -59,7 +59,7 @@ jobs:
           if [ -x "${TOOLCHAIN_BIN}/aarch64-linux-android24-clang" ]; then
             CC_BIN="${TOOLCHAIN_BIN}/aarch64-linux-android24-clang"
           else
-            CC_BIN="$(ls "${TOOLCHAIN_BIN}"/aarch64-linux-android*-clang | sort -V | head -n 1)"
+            CC_BIN="$(find "${TOOLCHAIN_BIN}" -maxdepth 1 -name 'aarch64-linux-android*-clang' | sort -V | head -n 1)"
           fi
 
           echo "CC_aarch64_linux_android=${CC_BIN}" >> "$GITHUB_ENV"
@@ -110,7 +110,7 @@ jobs:
             exit 1
           fi
 
-          BUILD_TOOLS_DIR="$(ls -d "${ANDROID_HOME}/build-tools"/* | sort -V | tail -n 1)"
+          BUILD_TOOLS_DIR="$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
           if [ -n "${ANDROID_KEY_BASE64}" ] && [ -n "${ANDROID_KEY_ALIAS}" ] && [ -n "${ANDROID_KEY_PASSWORD}" ]; then
             echo "${ANDROID_KEY_BASE64}" | base64 -d > "${RUNNER_TEMP}/folio-release.jks"
             KEY_ALIAS="${ANDROID_KEY_ALIAS}"
@@ -150,6 +150,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           APK_PATH="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1)"
           if [ -z "${APK_PATH}" ]; then
@@ -158,7 +159,7 @@ jobs:
           fi
           OUT_APK="${RUNNER_TEMP}/Folio-${GITHUB_REF_NAME}-android.apk"
           cp "${APK_PATH}" "${OUT_APK}"
-          for i in $(seq 1 18); do
+          for _ in $(seq 1 18); do
             if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
               break
             fi

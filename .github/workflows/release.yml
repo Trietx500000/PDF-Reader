@@ -35,6 +35,20 @@ jobs:
           bun test --randomize
           bun run build
 
+      - name: Ensure single draft GitHub Release exists (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
+            gh release create "${{ github.ref_name }}" \
+              --draft \
+              --title "Folio ${{ github.ref_name }}" \
+              --notes 'Cross-platform desktop installers for Folio (Windows `.msi`/`.exe`, macOS Universal Apple Silicon + Intel `.dmg`, Linux `.deb`/`.rpm`/`.AppImage`).'
+          fi
+
   build-installers:
     needs: preflight
     strategy:
@@ -170,7 +184,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Publish GitHub Release after all desktop installers succeed
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release edit "${{ github.ref_name }}" -R "${{ github.repository }}" --draft=false
+          gh release view "${{ github.ref_name }}" --json assets --jq '.assets[].name'
+          gh release edit "${{ github.ref_name }}" --draft=false

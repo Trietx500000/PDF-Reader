@@ -5,6 +5,177 @@ import { spawnSync } from 'node:child_process';
 const ROOT = process.cwd();
 const checksOnly = process.argv.includes('--checks-only');
 
+export interface WorkflowLintIssue {
+  file: string;
+  job?: string;
+  message: string;
+}
+
+/**
+ * Lightweight, zero-dependency static validator for `.github/workflows/*.yml`.
+ * Catches real CI/release failure modes locally before pushing:
+ *  - Unbalanced `${{ ... }}` expressions
+ *  - Invalid `needs:` references (typo or missing job)
+ *  - `gh` CLI invoked in a job without `actions/checkout`, `GH_REPO`, or `-R`/`--repo`
+ *  - `gh release` / `tauri-action` without `contents: write` permission or token env
+ */
+export function lintWorkflowContent(file: string, content: string): WorkflowLintIssue[] {
+  const issues: WorkflowLintIssue[] = [];
+  const lines = content.split(/\r?\n/);
+
+  // 1. Check balanced `${{` / `}}` expressions per line
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const opens = (line.match(/\$\{\{/g) ?? []).length;
+    const closes = (line.match(/\}\}/g) ?? []).length;
+    if (opens > closes) {
+      issues.push({ file, message: `Line ${i + 1}: unclosed \${{ expression` });
+    }
+  }
+
+  // 2. Parse top-level permissions and jobs map
+  let hasTopLevelContentsWrite = /permissions:\s*\r?\n(?:\s+#.*\r?\n)*\s+contents:\s*write/.test(
+    content
+  );
+  if (/permissions:\s*write-all/.test(content)) {
+    hasTopLevelContentsWrite = true;
+  }
+
+  const jobsStart = lines.findIndex((l) => /^jobs:\s*$/.test(l));
+  if (jobsStart === -1) {
+    issues.push({ file, message: 'Missing top-level `jobs:` section' });
+    return issues;
+  }
+
+  interface ParsedJob {
+    name: string;
+    body: string;
+    needs: string[];
+  }
+
+  const jobs: ParsedJob[] = [];
+  let currentJob: { name: string; lines: string[] } | null = null;
+
+  for (let i = jobsStart + 1; i < lines.length; i++) {
+    const line = lines[i];
+    // Next top-level YAML key ends `jobs:`
+    if (/^[A-Za-z0-9_-]+:/.test(line)) {
+      break;
+    }
+    const jobHeader = line.match(/^  ([A-Za-z0-9_-]+):\s*$/);
+    if (jobHeader) {
+      if (currentJob) {
+        jobs.push({
+          name: currentJob.name,
+          body: currentJob.lines.join('\n'),
+          needs: [],
+        });
+      }
+      currentJob = { name: jobHeader[1], lines: [] };
+      continue;
+    }
+    if (currentJob) {
+      currentJob.lines.push(line);
+    }
+  }
+  if (currentJob) {
+    jobs.push({
+      name: currentJob.name,
+      body: currentJob.lines.join('\n'),
+      needs: [],
+    });
+  }
+
+  if (jobs.length === 0) {
+    issues.push({ file, message: '`jobs:` section defines no jobs' });
+    return issues;
+  }
+
+  const jobNames = new Set(jobs.map((j) => j.name));
+
+  for (const job of jobs) {
+    // Parse `needs:` (single string, inline array `[a, b]`, or multi-line `- a`)
+    const needsInline = job.body.match(/^    needs:\s*\[([^\]]+)\]/m);
+    const needsSingle = job.body.match(/^    needs:\s*([A-Za-z0-9_-]+)\s*$/m);
+    if (needsInline) {
+      job.needs = needsInline[1]
+        .split(',')
+        .map((s) => s.trim().replace(/^['"]|['"]$/g, ''))
+        .filter(Boolean);
+    } else if (needsSingle) {
+      job.needs = [needsSingle[1]];
+    } else {
+      const needsBlock = job.body.match(/^    needs:\s*\n((?:      -\s*[A-Za-z0-9_-]+\s*\n?)+)/m);
+      if (needsBlock) {
+        job.needs = Array.from(needsBlock[1].matchAll(/-\s*([A-Za-z0-9_-]+)/g)).map((m) => m[1]);
+      }
+    }
+
+    for (const dep of job.needs) {
+      if (!jobNames.has(dep)) {
+        issues.push({
+          file,
+          job: job.name,
+          message: `Job "${job.name}" references unknown needs target "${dep}"`,
+        });
+      }
+      if (dep === job.name) {
+        issues.push({
+          file,
+          job: job.name,
+          message: `Job "${job.name}" cannot depend on itself in needs`,
+        });
+      }
+    }
+
+    // Check `gh` CLI usage inside this job
+    const ghLines = job.body
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => !l.startsWith('#') && /(?:^|\s|&&|\|\||;|\()gh\s+[a-z]/.test(l));
+
+    if (ghLines.length > 0) {
+      const hasCheckout = /uses:\s*actions\/checkout@/.test(job.body);
+      const hasGhRepoEnv = /\bGH_REPO:\s*\S+/.test(job.body);
+      const allExplicitRepo = ghLines.every((l) => /\s(?:-R|--repo)(?:\s|=)\S+/.test(l));
+      if (!hasCheckout && !hasGhRepoEnv && !allExplicitRepo) {
+        issues.push({
+          file,
+          job: job.name,
+          message: `Job "${job.name}" invokes \`gh\` without actions/checkout, GH_REPO env, or -R/--repo on every command`,
+        });
+      }
+    }
+
+    // Check release writes have `contents: write` + token
+    const writesRelease =
+      /\bgh\s+release\s+(?:create|edit|upload|delete)\b/.test(job.body) ||
+      /uses:\s*tauri-apps\/tauri-action@/.test(job.body);
+    if (writesRelease) {
+      const hasJobContentsWrite = /permissions:\s*\r?\n(?:\s+#.*\r?\n)*\s+contents:\s*write/.test(
+        job.body
+      );
+      if (!hasTopLevelContentsWrite && !hasJobContentsWrite) {
+        issues.push({
+          file,
+          job: job.name,
+          message: `Job "${job.name}" modifies GitHub Releases without \`permissions: contents: write\``,
+        });
+      }
+      const hasToken = /\b(?:GH_TOKEN|GITHUB_TOKEN):\s*\S+/.test(job.body);
+      if (!hasToken) {
+        issues.push({
+          file,
+          job: job.name,
+          message: `Job "${job.name}" modifies GitHub Releases without GH_TOKEN or GITHUB_TOKEN in env`,
+        });
+      }
+    }
+  }
+
+  return issues;
+}
+
 function fail(msg: string): never {
   console.error(`\n[verify:ci] FAILED: ${msg}`);
   process.exit(1);
@@ -74,19 +245,29 @@ function checkTauriPlatformResources(): void {
   console.log(`[verify:ci]    Verified ${confFiles.length} platform config(s)`);
 }
 
-checkVersionSync();
-checkTauriPlatformResources();
+function checkWorkflows(): void {
+  console.log('[verify:ci] -> GitHub Actions workflow static lint');
+  const wfDir = path.join(ROOT, '.github', 'workflows');
+  if (!fs.existsSync(wfDir)) return;
+  const files = fs
+    .readdirSync(wfDir)
+    .filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'))
+    .sort();
 
-if (checksOnly) {
-  console.log('\n[verify:ci] Static checks passed.');
-  process.exit(0);
+  const allIssues: WorkflowLintIssue[] = [];
+  for (const file of files) {
+    const content = fs.readFileSync(path.join(wfDir, file), 'utf8');
+    allIssues.push(...lintWorkflowContent(`.github/workflows/${file}`, content));
+  }
+
+  if (allIssues.length > 0) {
+    const details = allIssues
+      .map((i) => `  - ${i.file}${i.job ? ` (${i.job})` : ''}: ${i.message}`)
+      .join('\n');
+    fail(`Workflow lint found ${allIssues.length} issue(s):\n${details}`);
+  }
+  console.log(`[verify:ci]    Verified ${files.length} workflow file(s)`);
 }
-
-const bunCmd = process.execPath;
-runStep('Path portability audit', bunCmd, ['run', 'audit:paths']);
-runStep('Frontend unit tests (randomized pass 1)', bunCmd, ['test', '--randomize']);
-runStep('Frontend unit tests (randomized pass 2)', bunCmd, ['test', '--randomize']);
-runStep('TypeScript check & Vite build', bunCmd, ['run', 'build']);
 
 function findWindowsVcvars(): string | null {
   if (process.platform !== 'win32' || process.env.VCINSTALLDIR) return null;
@@ -114,27 +295,44 @@ function findWindowsVcvars(): string | null {
   return fs.existsSync(vcvars) ? vcvars : null;
 }
 
-const cargoProbe = spawnSync('cargo', ['--version'], { stdio: 'ignore' });
-if (cargoProbe.status === 0) {
-  const vcvars = findWindowsVcvars();
-  if (vcvars) {
-    console.log('\n[verify:ci] -> Cargo check (lib + tests, default via MSVC env)');
-    const res = spawnSync(
-      `call "${vcvars}" >nul && cargo check --manifest-path src-tauri/Cargo.toml --tests`,
-      { cwd: ROOT, stdio: 'inherit', shell: true }
-    );
-    if (res.error) fail(`Cargo check: ${res.error.message}`);
-    if (res.status !== 0) fail(`Cargo check exited with code ${res.status}`);
-  } else {
-    runStep('Cargo check (lib + tests, default)', 'cargo', [
-      'check',
-      '--manifest-path',
-      'src-tauri/Cargo.toml',
-      '--tests',
-    ]);
-  }
-} else {
-  console.warn('[verify:ci] cargo not found on PATH; skipping Rust check.');
-}
+if (import.meta.main) {
+  checkVersionSync();
+  checkTauriPlatformResources();
+  checkWorkflows();
 
-console.log('\n[verify:ci] All pre-push checks passed.');
+  if (checksOnly) {
+    console.log('\n[verify:ci] Static checks passed.');
+    process.exit(0);
+  }
+
+  const bunCmd = process.execPath;
+  runStep('Path portability audit', bunCmd, ['run', 'audit:paths']);
+  runStep('Frontend unit tests (randomized pass 1)', bunCmd, ['test', '--randomize']);
+  runStep('Frontend unit tests (randomized pass 2)', bunCmd, ['test', '--randomize']);
+  runStep('TypeScript check & Vite build', bunCmd, ['run', 'build']);
+
+  const cargoProbe = spawnSync('cargo', ['--version'], { stdio: 'ignore' });
+  if (cargoProbe.status === 0) {
+    const vcvars = findWindowsVcvars();
+    if (vcvars) {
+      console.log('\n[verify:ci] -> Cargo check (lib + tests, default via MSVC env)');
+      const res = spawnSync(
+        `call "${vcvars}" >nul && cargo check --manifest-path src-tauri/Cargo.toml --tests`,
+        { cwd: ROOT, stdio: 'inherit', shell: true }
+      );
+      if (res.error) fail(`Cargo check: ${res.error.message}`);
+      if (res.status !== 0) fail(`Cargo check exited with code ${res.status}`);
+    } else {
+      runStep('Cargo check (lib + tests, default)', 'cargo', [
+        'check',
+        '--manifest-path',
+        'src-tauri/Cargo.toml',
+        '--tests',
+      ]);
+    }
+  } else {
+    console.warn('[verify:ci] cargo not found on PATH; skipping Rust check.');
+  }
+
+  console.log('\n[verify:ci] All pre-push checks passed.');
+}
