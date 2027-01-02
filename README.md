@@ -1,6 +1,6 @@
 # Folio — Warm Tactile Academic PDF Reader, Study & Homework Studio
 
-Folio (**v2.1.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF & EPUB reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
+Folio (**v2.2.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF & EPUB reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
 
 ---
 
@@ -165,8 +165,8 @@ bun run tauri android build -- --apk
 - **CI (`.github/workflows/ci.yml`):** Runs `audit:paths`, `bun test`, `bun run build` (`tsc --noEmit && vite build`), and `cargo test` across Ubuntu (`ubuntu-22.04`), Windows (`windows-latest`), and macOS (`macos-latest`) on every push and PR to `main`.
 - **Desktop Release Installers (`.github/workflows/release.yml`):** Builds Windows (`.msi`, `-setup.exe`), macOS Universal Apple Silicon + Intel (`.dmg`, `.app.tar.gz`), and Linux (`.deb`, `.rpm`, `.AppImage`), and publishes them to GitHub Releases on `v*` tags (supporting optional Apple/Tauri signing secrets when present):
   ```bash
-  git tag -a v2.1.0 -m "Folio v2.1.0"
-  git push origin v2.1.0
+  git tag -a v2.2.0 -m "Folio v2.2.0"
+  git push origin v2.2.0
   ```
   Or run **Release Desktop Installers -> Run workflow** manually to build and upload installer workflow artifacts.
 
@@ -174,7 +174,7 @@ bun run tauri android build -- --apk
 
 ## Release Notes
 
-### Unreleased
+### v2.2.0
 
 **Performance** (measured with the benchmark scripts above, before → after)
 - Web search, warm global query (`p50`): `2.523 ms` → `0.009 ms`; single-document query: `0.138 ms` → `0.004 ms`.
