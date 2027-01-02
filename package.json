@@ -1,6 +1,6 @@
 {
   "name": "folio",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,9 +8,11 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "bun test",
+    "test:ci": "bun test --randomize",
     "typecheck": "tsc --noEmit",
     "tauri": "tauri",
-    "audit:paths": "bun scripts/audit-paths.ts"
+    "audit:paths": "bun scripts/audit-paths.ts",
+    "verify:ci": "bun scripts/verify-ci.ts"
   },
   "dependencies": {
     "@pdf-lib/fontkit": "^1.1.1",

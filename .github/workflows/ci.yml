@@ -41,11 +41,13 @@ jobs:
       - name: Install frontend dependencies
         run: bun install --frozen-lockfile
 
-      - name: Path portability audit
-        run: bun run audit:paths
+      - name: Path portability audit & manifest checks
+        run: |
+          bun run audit:paths
+          bun scripts/verify-ci.ts --checks-only
 
-      - name: Frontend unit tests
-        run: bun test
+      - name: Frontend unit tests (randomized order)
+        run: bun test --randomize
 
       - name: TypeScript check & Vite production build
         run: bun run build

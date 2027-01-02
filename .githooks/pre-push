@@ -1,0 +1,8 @@
+#!/bin/sh
+if [ "${FOLIO_SKIP_PREPUSH:-0}" = "1" ]; then
+  echo "[pre-push] Skipped via FOLIO_SKIP_PREPUSH=1"
+  exit 0
+fi
+
+echo "[pre-push] Running bun run verify:ci..."
+bun run verify:ci

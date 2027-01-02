@@ -165,6 +165,6 @@ jobs:
             sleep 10
           done
           if ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release create "${GITHUB_REF_NAME}" --title "Folio ${GITHUB_REF_NAME}" --notes "Release artifacts for Folio ${GITHUB_REF_NAME}." || true
+            gh release create "${GITHUB_REF_NAME}" --draft --title "Folio ${GITHUB_REF_NAME}" --notes "Release artifacts for Folio ${GITHUB_REF_NAME}." || true
           fi
           gh release upload "${GITHUB_REF_NAME}" "${OUT_APK}" --clobber

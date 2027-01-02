@@ -1,6 +1,6 @@
 # Folio — Warm Tactile Academic PDF Reader, Study & Homework Studio
 
-Folio (**v2.2.0**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF & EPUB reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
+Folio (**v2.2.1**) is a cross-platform (Windows, macOS, Linux, Android APK, and offline-installable PWA) PDF & EPUB reader, lecture study workspace, homework editor, and comfortable book reader designed around calm, low-glare stationery aesthetics.
 
 ---
 
@@ -165,14 +165,21 @@ bun run tauri android build -- --apk
 - **CI (`.github/workflows/ci.yml`):** Runs `audit:paths`, `bun test`, `bun run build` (`tsc --noEmit && vite build`), and `cargo test` across Ubuntu (`ubuntu-22.04`), Windows (`windows-latest`), and macOS (`macos-latest`) on every push and PR to `main`.
 - **Desktop Release Installers (`.github/workflows/release.yml`):** Builds Windows (`.msi`, `-setup.exe`), macOS Universal Apple Silicon + Intel (`.dmg`, `.app.tar.gz`), and Linux (`.deb`, `.rpm`, `.AppImage`), and publishes them to GitHub Releases on `v*` tags (supporting optional Apple/Tauri signing secrets when present):
   ```bash
-  git tag -a v2.2.0 -m "Folio v2.2.0"
-  git push origin v2.2.0
+  git tag -a v2.2.1 -m "Folio v2.2.1"
+  git push origin v2.2.1
   ```
   Or run **Release Desktop Installers -> Run workflow** manually to build and upload installer workflow artifacts.
 
 ---
 
 ## Release Notes
+
+### v2.2.1
+
+**Fixed & Hardened**
+- **Dynamic Tauri platform resources (`build.rs`):** `src-tauri/build.rs` now reads `bundle.resources` directly from `tauri.<os>.conf.json` so non-`pdfium` builds/tests on macOS, Linux, and Windows never drift or fail on missing placeholder files.
+- **Test isolation & randomized CI:** `idbAdapter.openDb()` now invalidates its cached promise when `globalThis.indexedDB` changes; `bun test --randomize` is enabled locally (`bun run test:ci`) and in CI to catch OS-dependent test-order leaks.
+- **Pre-push & release guardrails:** Added `bun run verify:ci` (manifest version sync, `.gitignore` resource coverage, path audit, randomized tests, Vite build, and `cargo check --tests`), `.githooks/pre-push`, and a draft-until-all-platforms-pass gate in `release.yml` + `android-apk.yml`.
 
 ### v2.2.0
 

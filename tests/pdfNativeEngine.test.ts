@@ -56,6 +56,18 @@ mock.module('@tauri-apps/api/core', () => ({
       dv.setUint32(4, 16, true);
       return buf;
     }
+    const internals = (
+      globalThis as unknown as {
+        window?: {
+          __TAURI_INTERNALS__?: {
+            invoke?: (c: string, a?: Record<string, unknown>) => Promise<unknown>;
+          };
+        };
+      }
+    ).window?.__TAURI_INTERNALS__;
+    if (internals?.invoke) {
+      return internals.invoke(cmd, args);
+    }
     return null;
   },
 }));
