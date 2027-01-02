@@ -10,6 +10,7 @@ fn main() {
     let desktop_pdfium_res = match target_os.as_str() {
         "windows" => Some("resources/pdfium.dll"),
         "linux" => Some("resources/libpdfium.so"),
+        "macos" => Some("resources/libpdfium.dylib"),
         _ => None,
     };
 

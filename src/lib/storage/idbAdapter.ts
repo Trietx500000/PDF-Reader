@@ -23,9 +23,12 @@ export async function invokeTauri<T>(
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null;
+let dbFactory: IDBFactory | null = null;
 
 export function openDb(): Promise<IDBDatabase> {
-  if (dbPromise) return dbPromise;
+  const currentFactory = typeof indexedDB !== 'undefined' ? indexedDB : null;
+  if (dbPromise && dbFactory === currentFactory) return dbPromise;
+  dbFactory = currentFactory;
   dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
