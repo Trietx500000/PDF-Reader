@@ -1,0 +1,3 @@
+• Native mobile reader UI: phones open in Read mode with edge-to-edge 96% width pages, 2-finger pinch-to-zoom, double-tap zoom, and 3-zone tap/swipe navigation.
+• Added ReadEra-style sliding TopBar, 2-row Bottom Bar with page scrubber & undo-jump chip, Xodo-style mobile Annotate dock, and Continue Reading hero card.
+• Updated to Rust 2024 edition, rusqlite 0.44, and fixed Android -D warnings build checks.
